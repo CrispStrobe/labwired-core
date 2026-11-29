@@ -22,7 +22,7 @@ on:
       - main
     # ready_for_review: a draft run is the LIGHT lane (see `draft-light` names
     # below); marking the PR ready must start the full lane.
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   schedule:
     # Nightly full integrity + feature gates (02:30 UTC).
     - cron: "30 2 * * *"
@@ -56,7 +56,7 @@ on:
 # and every `v0-rust-core-ci-*` entry was on a `refs/pull/N/merge` ref. Not one
 # on main.
 concurrency:
-  group: core-ci-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.event_name) }}
+  group: core-ci-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.event_name) }}-${{ github.event.action == 'labeled' && github.event.label.name || 'code' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -2081,7 +2081,10 @@ jobs:
   pr-workspace-tests:
     name: pr-workspace-tests (shard ${{ matrix.shard }})
     if: >
-      github.event_name == 'pull_request' ||
+      (github.event_name == 'pull_request' &&
+       (contains(github.event.pull_request.labels.*.name, 'ci:full') ||
+        contains(github.event.pull_request.labels.*.name, 'ci:workspace')) &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:full' || github.event.label.name == 'ci:workspace')) ||
       (github.event_name == 'workflow_dispatch' && inputs.run_workspace_shards == true)
     runs-on: ubuntu-24.04
     # Sized generously until the first real runs say otherwise — the nightly
@@ -2266,7 +2269,10 @@ jobs:
     # cancelled.
     if: >
       always() &&
-      (github.event_name == 'pull_request' ||
+      ((github.event_name == 'pull_request' &&
+       (contains(github.event.pull_request.labels.*.name, 'ci:full') ||
+        contains(github.event.pull_request.labels.*.name, 'ci:workspace')) &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:full' || github.event.label.name == 'ci:workspace')) ||
        (github.event_name == 'workflow_dispatch' && inputs.run_workspace_shards == true))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
