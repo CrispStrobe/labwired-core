@@ -1123,7 +1123,24 @@ impl SystemBus {
             guard.extend(bytes.iter().copied());
         }
         self.collect_scheduled_events(index);
+        self.reconcile_irq_levels_after_write(index);
         Ok(bytes.len())
+    }
+
+    /// Reconcile legacy RXDRDY after a host has filled shared nRF52 RX queues.
+    /// No guest register access or periodic polling is needed to wake the IRQ.
+    pub fn reconcile_nrf52_uart_rx(&self) {
+        use crate::peripherals::nrf52::uarte::Nrf52Uarte;
+
+        for (index, peripheral) in self.peripherals.iter().enumerate() {
+            if peripheral
+                .dev
+                .as_any()
+                .is_some_and(|dev| dev.is::<Nrf52Uarte>())
+            {
+                self.reconcile_irq_levels_after_write(index);
+            }
+        }
     }
 
     /// Give `bytes` to the far side of the external device `device` that is

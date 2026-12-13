@@ -442,6 +442,11 @@ impl WasmSimulator {
                 guard.extend(data.iter());
             }
         }
+        if !data.is_empty() {
+            if let Some(machine) = &self.machine {
+                machine.bus.reconcile_nrf52_uart_rx();
+            }
+        }
     }
 
     /// Bytes accepted into SEGGER RTT down-channel 0, the buffer
