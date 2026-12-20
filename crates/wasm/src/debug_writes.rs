@@ -193,6 +193,29 @@ mod tests {
     const B_SELF: u16 = 0xE7FE;
 
     #[test]
+    fn extended_exit_stops_wasm_stepping_across_calls() {
+        let mut sim = arm_with(&[
+            0x2020, // movs r0, #SYS_EXIT_EXTENDED
+            0xA102, // adr r1, exit_block
+            0xBEAB, // bkpt #0xab
+            0x2263, // movs r2, #99 (must never retire)
+            B_SELF,
+            0xBF00, // align exit_block to four bytes
+            0x0026, 0x0002, // ADP_Stopped_ApplicationExit
+            42, 0,
+        ]);
+        assert_eq!(sim.firmware_exit_code(), None);
+        assert!(sim.step_batch(1000).unwrap() > 0);
+        assert_eq!(sim.firmware_exit_code(), Some(42));
+        assert_eq!(sim.get_pc(), 6);
+        assert_eq!(sim.step_batch(1000).unwrap(), 0);
+        sim.step_single().unwrap();
+        sim.step(1000).unwrap();
+        assert_eq!(sim.get_pc(), 6);
+        assert_eq!(sim.get_register(2).unwrap(), 0);
+    }
+
+    #[test]
     fn a_memory_write_reads_back() {
         let mut sim = arm_with(&[B_SELF]);
         sim.write_memory(0x2000_0010, &[0xDE, 0xAD]).unwrap();
