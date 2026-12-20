@@ -199,8 +199,7 @@ mod tests {
             0xA102, // adr r1, exit_block
             0xBEAB, // bkpt #0xab
             0x2263, // movs r2, #99 (must never retire)
-            B_SELF,
-            0xBF00, // align exit_block to four bytes
+            B_SELF, 0xBF00, // align exit_block to four bytes
             0x0026, 0x0002, // ADP_Stopped_ApplicationExit
             42, 0,
         ]);
