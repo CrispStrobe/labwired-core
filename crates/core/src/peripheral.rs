@@ -1352,6 +1352,12 @@ pub trait Peripheral: std::fmt::Debug + Send {
         None
     }
 
+    /// Whether a host write to the shared RX queue can change this UART's IRQ
+    /// level before the next peripheral tick.
+    fn host_uart_rx_affects_irq(&self) -> bool {
+        false
+    }
+
     /// Deliver bytes from this UART's external peer through the model's own
     /// RX path (an STM32 USART holds them on the wire until UE and RE are
     /// set). Default `None` = no such path; the bus falls back to
