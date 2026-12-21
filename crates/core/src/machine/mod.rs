@@ -244,6 +244,19 @@ pub struct AdvanceReport {
 }
 
 impl AdvanceReport {
+    /// Report a previously observed firmware exit without advancing the machine.
+    pub fn stopped_firmware(code: u32) -> Self {
+        Self::new(
+            AdvanceStop::FirmwareExit { code },
+            0,
+            InstructionWork::default(),
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+
     /// Builds a complete report without an intermediate partial state.
     pub(crate) fn new(
         stop: AdvanceStop,
