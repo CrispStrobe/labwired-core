@@ -1979,7 +1979,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Select changes affecting the XIAO guest
+      - name: Select changes affecting the XIAO and chip smoke guests
         id: scope
         env:
           EVENT: ${{ github.event_name }}
@@ -1990,11 +1990,14 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
-            if grep -Eq '^(crates/|configs/|examples/seeed-xiao-nrf52840-sense/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/core-ci\.yml$)' <<< "$changed"; then
+            if grep -Eq \
+                -e '^(crates/|configs/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/core-ci\.yml$)' \
+                -e '^examples/(seeed-xiao-nrf52840-sense|atmega(168|644p|1284p)-io|esp32s31-io|esp8266-uart-smoke|kw41z-iot-activity|ch32v307vct6)/' \
+                -e '^tests/fixtures/(avr/atmega(168|644p|1284p)-|kw41z-lcd-activity|esp8266-uart-smoke)' <<< "$changed"; then
               echo "run=true" >> "$GITHUB_OUTPUT"
             else
               echo "run=false" >> "$GITHUB_OUTPUT"
-              echo "No source or XIAO input changed; source guest not required."
+              echo "No source or selected guest input changed."
             fi
           fi
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -2043,6 +2046,22 @@ jobs:
           path: xiao-guest-evidence/
           if-no-files-found: error
           retention-days: 2
+
+      # Share the existing event-scheduler CLI on PRs and manual runs.
+      # Keep each guest's results separate from the XIAO evidence.
+      - name: Exercise additional shipped chip profiles
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          examples/esp32s31-io/build.sh
+          export LABWIRED_ESP32S31_ROM=''
+          target/debug/labwired test --script examples/esp32s31-io/io-smoke.yaml --output-dir out/chips/esp32s31
+          target/debug/labwired test --script examples/atmega168-io/io-smoke.yaml --output-dir out/chips/atmega168
+          target/debug/labwired test --script examples/atmega644p-io/io-smoke.yaml --output-dir out/chips/atmega644p
+          target/debug/labwired test --script examples/atmega1284p-io/io-smoke.yaml --output-dir out/chips/atmega1284p
+          target/debug/labwired test --script examples/esp8266-uart-smoke/io-smoke.yaml --output-dir out/chips/esp8266
+          target/debug/labwired test --script examples/kw41z-iot-activity/stimulus-shake.yaml --output-dir out/chips/mkw41z4
+          target/debug/labwired test --script examples/ch32v307vct6/evt-r1-blink-smoke.yaml --output-dir out/chips/ch32v307vct6
 
   xtensa-flash-boot:
     name: xtensa-flash-boot

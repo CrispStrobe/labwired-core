@@ -771,3 +771,50 @@ def test_committed_workflow_matrix_is_computed_not_listed():
     assert unrun == []
     assert {c for c in proofs} >= {"stm32f103", "esp32"}
     assert len(plan.simulated_board_ids()) >= 20
+
+
+def test_chip_smoke_step_runs_real_script_paths_and_propagates_errors(tmp_path):
+    """Probe the actual shell step without running any simulated guest."""
+    cc.set_root(REPO_ROOT)
+    jobs = cc.load_yaml(REPO_ROOT / ".github/workflows/core-ci.yml")["jobs"]
+    steps = jobs["xiao-source-guest"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Exercise additional shipped chip profiles")
+    assert step["if"] == "steps.scope.outputs.run == 'true'"
+    assert not step.get("continue-on-error")
+    build = tmp_path / "examples/esp32s31-io/build.sh"
+    cli = tmp_path / "target/debug/labwired"
+    for tool in (build, cli):
+        tool.parent.mkdir(parents=True)
+    build.write_text("#!/bin/sh\ntouch target/esp32s31-io.elf\n")
+    cli.write_text("""#!/bin/sh
+set -eu
+test "$1" = test && test "$2" = --script && test "$4" = --output-dir || exit 2
+test -f target/esp32s31-io.elf
+test "$LABWIRED_ESP32S31_ROM" = ""
+echo "$3 $5" >> calls
+if test -f reject && test "$5" = out/chips/atmega644p; then exit 29; fi
+""")
+    for tool in (build, cli):
+        tool.chmod(0o755)
+    cmd = ["bash", "-c", step["run"]]
+    subprocess.run(cmd, cwd=tmp_path, check=True)
+    calls = tmp_path / "calls"
+    rows = [line.split() for line in calls.read_text().splitlines()]
+    chips = set()
+    for path, output in rows:
+        script = REPO_ROOT / path
+        chip = cc.chip_of_script(script)
+        assert output == f"out/chips/{chip}"
+        assert chip not in chips
+        chips.add(chip)
+        doc = cc.load_yaml(script)
+        assert doc["assertions"]
+        firmware = (script.parent / doc["inputs"]["firmware"]).resolve()
+        if chip == "esp32s31":
+            assert firmware == REPO_ROOT / "target/esp32s31-io.elf"
+        else:
+            assert firmware.read_bytes()[:4] == b"\x7fELF"
+    assert chips == {"atmega168", "atmega644p", "atmega1284p", "esp32s31",
+                     "esp8266", "mkw41z4", "ch32v307vct6"}
+    (tmp_path / "reject").touch()
+    assert subprocess.run(cmd, cwd=tmp_path).returncode == 29
