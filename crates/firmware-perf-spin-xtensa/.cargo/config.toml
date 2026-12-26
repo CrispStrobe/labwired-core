@@ -6,17 +6,23 @@
 # targets have no precompiled core, so build-std is mandatory, and esp-hal
 # placement comes from linkall.x. The perf gate passes --target explicitly (one
 # per Xtensa part), so no [build] target is pinned here.
+#
+# The simulator's fast-boot paths seed the stack and windowed ABI state. This
+# fixture needs no HAL startup, so enter its loop directly from the ELF header.
+# This also avoids the runtime Reset's split assembly tail on newer ESP Rust.
 
 [target.xtensa-esp32-none-elf]
 rustflags = [
   "-C", "link-arg=-Tlinkall.x",
   "-C", "link-arg=-nostartfiles",
+  "-C", "link-arg=-Wl,--entry=main",
 ]
 
 [target.xtensa-esp32s3-none-elf]
 rustflags = [
   "-C", "link-arg=-Tlinkall.x",
   "-C", "link-arg=-nostartfiles",
+  "-C", "link-arg=-Wl,--entry=main",
 ]
 
 [unstable]

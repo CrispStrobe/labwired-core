@@ -558,6 +558,10 @@ impl Peripheral for Nrf52Uarte {
         Some(self.irq_asserted())
     }
 
+    fn host_uart_rx_affects_irq(&self) -> bool {
+        true
+    }
+
     /// Not in the per-cycle walk: no time-driven `tick()` / `tick_elapsed()`.
     /// EasyDMA completion rides the dual-path scheduler + bus_tick engines.
     ///
