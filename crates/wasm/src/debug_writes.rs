@@ -246,6 +246,33 @@ mod tests {
     }
 
     #[test]
+    fn firmware_exit_stops_legacy_ipi_before_handshake_and_jit() {
+        // Use the ARM semihost instruction to produce an actual latched exit
+        // and attach the same optional bridge used by the legacy ESP32 loop.
+        let mut sim = arm_with(&[0x2018, 0x2100, 0xBEAB, 0x2263, B_SELF]);
+        let addr = 0x2000_0010;
+        sim.esp32_ipi = Some(Esp32IpiBridge {
+            handshake_bytes: vec![addr],
+            ..Default::default()
+        });
+        sim.step_with_esp32_aids(8).unwrap();
+        assert_eq!(sim.read_memory(addr, 1).unwrap(), vec![1]);
+        assert_eq!(sim.firmware_exit_code().unwrap(), Some(1));
+        assert_eq!(sim.get_pc().unwrap(), 6);
+        assert_eq!(sim.get_register(2).unwrap(), 0);
+
+        sim.write_memory(addr, &[0x5a]).unwrap();
+        let stopped_at = sim.machine().total_cycles;
+        sim.set_jit_enabled(true);
+        assert!(sim.jit_browser_enabled);
+        sim.step_with_esp32_aids(1).unwrap();
+        assert_eq!(sim.read_memory(addr, 1).unwrap(), vec![0x5a]);
+        assert!(sim.jit_browser_cache.is_none());
+        assert_eq!(sim.machine().total_cycles, stopped_at);
+        assert_eq!(sim.firmware_exit_code().unwrap(), Some(1));
+    }
+
+    #[test]
     fn a_memory_write_reads_back() {
         let mut sim = arm_with(&[B_SELF]);
         sim.write_memory(0x2000_0010, &[0xDE, 0xAD]).unwrap();

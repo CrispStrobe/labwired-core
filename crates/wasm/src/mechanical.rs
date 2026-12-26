@@ -163,7 +163,11 @@ impl WasmSimulator {
                 if current >= target {
                     break;
                 }
-                self.service_esp32_singlecore_ipi(index % 10_000 == 0);
+                // Keep reporting FirmwareExit through the shared executor,
+                // without acknowledging an interrupt or refreshing guest RAM.
+                if self.firmware_exit_code.is_none() {
+                    self.service_esp32_singlecore_ipi(index % 10_000 == 0);
+                }
                 let report = self
                     .advance_machine_at_mechanical_frontier(
                         AdvanceRequest::single().with_cycle_limit(target - current),
@@ -499,6 +503,15 @@ peripherals: []
                 .unwrap(),
             1
         );
+
+        // A stopped node still reports the stop, and leaves the handshake
+        // byte and mechanical frontier exactly where the caller left them.
+        sim.machine().bus.write_u8(0x3ffb0000, 0x5a).unwrap();
+        sim.firmware_exit_code = Some(42);
+        let error = sim.step_external_mechanical_to_s(4, 100).unwrap_err();
+        assert!(error.contains("FirmwareExit"), "{error}");
+        assert_eq!(sim.machine().bus.read_u8(0x3ffb0000).unwrap(), 0x5a);
+        assert_eq!(sim.machine().total_cycles, 3);
     }
     #[test]
     fn multi_cycle_instruction_timing_is_refused_before_any_instruction() {

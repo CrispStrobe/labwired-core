@@ -2115,6 +2115,10 @@ impl WasmSimulator {
     /// animates.
     #[wasm_bindgen]
     pub fn step_batch_profile(&mut self, max_cycles: u32) -> Result<JsValue, JsValue> {
+        // The direct JIT path bypasses advance_machine's coupling check.
+        // Refuse before resetting counters or invalidating snapshot replay.
+        self.ensure_uncoupled_stepping()
+            .map_err(AdvanceFailure::into_js)?;
         self.untracked("advanced by a profiling run");
         let t0 = perf_now();
         let machine = self.machine();
@@ -2493,6 +2497,11 @@ impl WasmSimulator {
             return self.step_batch_unrecorded(cycles).map(|_| ());
         }
         for i in 0..cycles {
+            // The bridge and JIT both mutate the guest before advance_machine
+            // can report a latched exit, including on the next loop iteration.
+            if self.firmware_exit_code.is_some() {
+                break;
+            }
             self.service_esp32_singlecore_ipi(i % 10_000 == 0);
 
             // #124 Phase 4: browser-side JIT fast-path. Runs BEFORE
