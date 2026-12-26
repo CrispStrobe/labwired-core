@@ -72,8 +72,15 @@ fn sys_exit_extended<B: Bus + ?Sized>(bus: &B, block: u32) -> Option<u32> {
         return None;
     }
     let status_address = block.checked_add(4)?;
-    let reason = bus.read_u32(u64::from(block)).ok()?;
-    let status = bus.read_u32(u64::from(status_address)).ok()?;
+    // A bad guest pointer returns the semihost error without latching an exit.
+    let reason = match bus.read_u32(u64::from(block)) {
+        Ok(word) => word,
+        Err(_) => return None,
+    };
+    let status = match bus.read_u32(u64::from(status_address)) {
+        Ok(word) => word,
+        Err(_) => return None,
+    };
     Some(if reason == ADP_STOPPED_APPLICATION_EXIT {
         status
     } else {

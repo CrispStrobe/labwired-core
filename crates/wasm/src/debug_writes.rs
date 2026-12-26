@@ -203,15 +203,22 @@ mod tests {
             0x0026, 0x0002, // ADP_Stopped_ApplicationExit
             42, 0,
         ]);
+        let before = sim.take_runtime_snapshot().unwrap();
         assert_eq!(sim.firmware_exit_code(), None);
         assert!(sim.step_batch(1000).unwrap() > 0);
         assert_eq!(sim.firmware_exit_code(), Some(42));
-        assert_eq!(sim.get_pc(), 6);
+        assert_eq!(sim.get_pc().unwrap(), 6);
         assert_eq!(sim.step_batch(1000).unwrap(), 0);
         sim.step_single().unwrap();
         sim.step(1000).unwrap();
-        assert_eq!(sim.get_pc(), 6);
+        assert_eq!(sim.get_pc().unwrap(), 6);
         assert_eq!(sim.get_register(2).unwrap(), 0);
+        sim.apply_runtime_snapshot(&before).unwrap();
+        assert_eq!(sim.firmware_exit_code(), None);
+        assert_eq!(sim.get_pc().unwrap(), 0);
+        sim.step(3).unwrap();
+        assert_eq!(sim.firmware_exit_code(), Some(42));
+        assert_eq!(sim.get_pc().unwrap(), 6);
     }
 
     #[test]
