@@ -213,6 +213,30 @@ mod tests {
         sim.step(1000).unwrap();
         assert_eq!(sim.get_pc().unwrap(), 6);
         assert_eq!(sim.get_register(2).unwrap(), 0);
+        // A stopped guest must not enter the browser compiler or charge
+        // another scheduling quantum through the shared co-simulation path.
+        let stopped_at = sim.machine().total_cycles;
+        sim.set_jit_enabled(true);
+        assert!(sim.jit_browser_enabled);
+        assert_eq!(sim.step_batch(1000).unwrap(), 0);
+        assert!(sim.jit_browser_cache.is_none());
+        sim.set_jit_enabled(false);
+        let Ok(report) = sim.advance_machine_at_mechanical_frontier(AdvanceRequest::single())
+        else {
+            panic!("a stopped guest should report its exit");
+        };
+        assert_eq!(
+            report.stop,
+            labwired_core::AdvanceStop::FirmwareExit { code: 42 }
+        );
+        assert_eq!(report.fuel_consumed, 0);
+        assert_eq!(report.primary_steps, 0);
+        assert_eq!(report.secondary_steps, 0);
+        assert_eq!(report.elapsed_cycles, 0);
+        assert_eq!(report.cpu_batches, 0);
+        assert_eq!(sim.machine().total_cycles, stopped_at);
+        assert_eq!(sim.get_pc().unwrap(), 6);
+
         sim.apply_runtime_snapshot(&before).unwrap();
         assert_eq!(sim.firmware_exit_code(), None);
         assert_eq!(sim.get_pc().unwrap(), 0);
