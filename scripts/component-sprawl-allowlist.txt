@@ -48,3 +48,10 @@ supply_domain/spi.rs
 tca9548a.rs
 tiol112.rs
 ydlidar.rs
+# Present unchanged on fork main 390f0529 before the initial inventory.
+dht22.rs
+gt911.rs
+h_bridge_motor.rs
+rgb_panel.rs
+st7701.rs
+st7735_color.rs

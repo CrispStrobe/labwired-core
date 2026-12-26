@@ -33,9 +33,6 @@ pub mod declarative_spi;
 pub mod declarative_stepper;
 pub mod declarative_transceiver;
 pub mod declarative_uart;
-pub mod gt911;
-// Frozen pre-migration timing oracle; absent from production builds. Historical
-// hook/readback members are preserved so parity does not redefine the reference.
 #[cfg_attr(
     not(feature = "flex-script"),
     path = "declarative_wasm_block_unavailable.rs"
@@ -43,12 +40,15 @@ pub mod gt911;
 pub(crate) mod declarative_wasm_block;
 #[cfg(feature = "flex-script")]
 mod declarative_wasm_sandbox;
+// Frozen pre-migration timing oracle; absent from production builds. Historical
+// hook/readback members are preserved so parity does not redefine the reference.
 #[cfg(test)]
 #[allow(dead_code)]
 pub mod dht22;
 pub mod dvp_sensor;
 pub mod esp32c3_esp_at;
 pub mod gpio_schedule;
+pub mod gt911;
 pub mod h_bridge_motor;
 pub mod i2c_factory;
 pub mod i80_panel;

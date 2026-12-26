@@ -59,7 +59,6 @@ pub static KITS: &[&'static dyn PeripheralKit] = &[
     &components::declarative_display::RM67162_KIT,
     &components::declarative_display::ST7789_KIT,
     &components::declarative_display::ST7735R_MEMORY_SIMULATION_KIT,
-    &components::inmp441::INMP441_KIT,
     &components::declarative_i2s::INMP441_KIT,
     &components::ili9341_parallel::ILI9341_PARALLEL_KIT,
     &components::st7701::ST7701_KIT,

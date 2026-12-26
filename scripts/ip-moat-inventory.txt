@@ -160,3 +160,5 @@ crates/core/tests/fixtures/analog_ngspice/regulator_ldo_load_step_lm7805.txt
 crates/core/tests/fixtures/analog_ngspice/regulator_lm317_divider.txt
 crates/core/tests/fixtures/analog_ngspice/tvs_clamp_smaj5v0a.txt
 crates/core/tests/fixtures/analog_ngspice/zener_regulator_1n4733a.txt
+# Present unchanged on fork main 390f0529 before the initial inventory.
+configs/devices/st7735r-memory-simulation.yaml
