@@ -796,7 +796,10 @@ jobs:
   # Separate feature graphs compile independently so neither displaces the
   # other's tests at the 20-minute execution wall. The protected aggregate
   # below requires both jobs to succeed, including this bare workspace command.
+  # Avoid reserving test runners on a failed source or Clippy check.
+  # The always-running aggregate still requires both workers to succeed.
   pr-default-members-lib:
+    needs: pr-gate
     name: pr-default-members-lib
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04  # fork pin: PR lanes stay on the 24.04 image
@@ -860,6 +863,7 @@ jobs:
   # putting both feature graphs in one allocation hit 20 minutes after both
   # lib suites passed, before the guest/survival tail could run.
   pr-core-feature-off-tests:
+    needs: pr-gate
     name: pr-core-feature-off-tests
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
@@ -1711,6 +1715,7 @@ jobs:
   # `pr-default-members-lib` (the CLI's default features enable
   # event-scheduler) and by `browser-layer`.
   pr-scheduler-observable:
+    needs: pr-gate
     name: pr-scheduler-observable
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
@@ -1965,6 +1970,7 @@ jobs:
         run: scripts/ci/lab-smoke-from-source.sh target/debug/labwired
 
   xiao-source-guest:
+    needs: pr-gate
     name: xiao-source-guest
     if: github.repository == 'CrispStrobe/labwired-core' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
@@ -2079,6 +2085,7 @@ jobs:
   # Pull requests retain the workspace ratchet. On manual dispatch, select
   # `run_workspace_shards` to run these shards instead of `core-full`.
   pr-workspace-tests:
+    needs: pr-gate
     name: pr-workspace-tests (shard ${{ matrix.shard }})
     if: >
       (github.event_name == 'pull_request' &&

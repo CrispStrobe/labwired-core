@@ -15,12 +15,12 @@ in the engine first, followed by an explicit qualified consumer pin.
 
 The sync candidate combines fork main `390f0529` with upstream `7a608457`.
 It carries the upstream semihosting API and exercises snapshot restore and
-repeat exit. Compare with #320 before landing either version.
+repeat exit. PR #324 includes the full history and regression tests of #320.
 
 1. Qualify the exact candidate with Core CI, workspace shards and Core Perf.
    Check both instruction-cost modes, real-time factor and the Pico retirement
-   ratio separately. Review the compact `throughput-summary` artifact within
-   30 days. It records source identity and both available status reports.
+   ratio separately. The job summary records source identity, status hashes and
+   Pico counts. Retrieve the detailed board report within two days.
 2. Run the source-built SAMD native game and verify active input, display
    updates and recovery in the browser consumer before changing its engine pin.
    Idle throughput alone cannot establish input latency or frame delivery.

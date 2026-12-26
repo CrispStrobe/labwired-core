@@ -241,16 +241,16 @@ jobs:
           git rev-parse HEAD > measured-source.txt
           git cat-file commit HEAD | sed -n '/^$/q; /^tree /p; /^parent /p' >> measured-source.txt
           sha256sum scripts/perf/{board_perf.py,board_rtx.py,board_rtf.py,baselines.json,rtf_baselines.json} >> measured-source.txt
-      - name: Upload compact measurement evidence
-        if: always() && hashFiles('measured-source.txt') != ''
-        uses: actions/upload-artifact@v5
-        with:
-          name: throughput-summary-${{ github.run_attempt }}
-          retention-days: 30
-          path: |
-            measured-source.txt
-            perf-status.json
-            rtx-status.json
+          for report in perf-status.json rtx-status.json; do
+            if test -f "$report"; then sha256sum "$report" >> measured-source.txt; fi
+          done
+          {
+            echo '### Measurement source and status hashes'
+            echo '```'
+            cat measured-source.txt
+            echo '```'
+            python3 scripts/perf/measurement_summary.py
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@v5
@@ -258,6 +258,7 @@ jobs:
           retention-days: 2
           name: board-throughput-report
           path: |
+            measured-source.txt
             perf-report.txt
             perf-status.json
             rtx-report.txt

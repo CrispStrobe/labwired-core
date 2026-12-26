@@ -54,12 +54,6 @@ jobs:
           workspaces: |
             . -> target
           save-if: false
-      # Clippy runs in the background while the source ratchets run. Library
-      # and binary targets only: `--all-targets` adds ~1 min of test and bench
-      # code; that is checked nightly and by the old pr-gate until the switch.
-      - name: Start clippy (default-members)
-        run: |
-          (cargo clippy --locked -- -D warnings > "$RUNNER_TEMP/clippy.log" 2>&1; echo $? > "$RUNNER_TEMP/clippy.rc") &
       - name: Source ratchets
         run: |
           set -euo pipefail
@@ -88,8 +82,7 @@ jobs:
           if [ "${#tests[@]}" -eq 0 ]; then echo "no changed CI script has a test; nothing to run"; exit 0; fi
           python3 -m pip install --quiet pytest pyyaml
           python3 -m pytest -q $(printf '%s\n' "${tests[@]}" | sort -u)
-      - name: Wait for clippy
-        run: |
-          while [ ! -f "$RUNNER_TEMP/clippy.rc" ]; do sleep 2; done
-          tail -n 60 "$RUNNER_TEMP/clippy.log"
-          exit "$(cat "$RUNNER_TEMP/clippy.rc")"
+      # Let the runner propagate Cargo's exit code. A background shell with
+      # errexit could exit before writing clippy.rc and stall until timeout.
+      - name: Clippy (locked default-members)
+        run: cargo clippy --locked -- -D warnings

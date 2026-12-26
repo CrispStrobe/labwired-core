@@ -609,3 +609,27 @@ def test_nonvacuous_original_internal_compiler_error_is_also_retained(nonvacuous
     result, calls, lists, artifacts, _ = nonvacuous_fixture(messages=messages, compile_status=101)
     assert result.returncode == 101 and result.stderr == "original cargo stderr\n" + rendered
     assert len(calls) == 1 and lists == [] and artifacts == []
+
+
+def test_expensive_pr_workers_wait_for_source_gate():
+    jobs = core_workflow_jobs()
+    for worker in ("pr-default-members-lib", "pr-core-feature-off-tests",
+                   "pr-workspace-tests", "pr-scheduler-observable", "xiao-source-guest"):
+        assert jobs[worker]["needs"] == "pr-gate"
+        assert "always()" not in jobs[worker]["if"]
+    for aggregate in ("pr-core-feature-off", "pr-workspace-tests-aggregate"):
+        assert "always()" in jobs[aggregate]["if"]
+
+
+def test_imported_nightly_inherits_upstream_schedule_guard():
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/core-upstream-nightly.yml").read_text())
+    jobs = workflow["jobs"]
+    guard = "github.event_name != 'schedule' || github.repository == 'w1ne/labwired-core'"
+    assert guard in jobs["release-runner-contract"]["if"]
+    assert guard in jobs["pr-core-feature-off"]["if"]
+    for name, job in jobs.items():
+        if name not in {"release-runner-contract", "pr-core-feature-off", "report"}:
+            assert job["needs"] == "release-runner-contract"
+            assert "always()" not in job["if"]
+            assert "workflow_dispatch" in job["if"]

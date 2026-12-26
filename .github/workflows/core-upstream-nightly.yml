@@ -1,6 +1,7 @@
 name: Upstream engine qualification
 
-# PR-only. Every job here gates a merge (or is a worker its aggregate checks).
+# Inherit the release contract's upstream-only cron guard for every worker.
+# Manual runs in forks still exercise the complete upstream suite.
 # Post-merge backstops (core-integrity, scheduler-observable lanes, runner-image
 # smoke, core-full) and the main-branch cache warm run in core-nightly.yml.
 on:
@@ -72,6 +73,7 @@ jobs:
   # still asserted — it just is not a merge gate. Do not re-add a `--check`
   # step here.
   pr-gate:
+    needs: release-runner-contract
     # Draft runs do LESS work than a full run, so they must never report the
     # required context name `pr-gate` (a stale green would survive
     # ready_for_review until the full run finishes). A draft renders a
@@ -483,6 +485,7 @@ jobs:
   # other's tests at the 20-minute execution wall. The protected aggregate
   # below requires both jobs to succeed, including this bare workspace command.
   pr-default-members-lib:
+    needs: release-runner-contract
     name: pr-default-members-lib
     # Heavy test lane: skipped on draft PRs, runs on ready_for_review.
     if: >
@@ -517,6 +520,7 @@ jobs:
   # ngspice reference before its eventual retirement. Keep this suite in its
   # own job so its CLI build does not consume the already time-sensitive pr-gate.
   pr-ngspice-differential:
+    needs: release-runner-contract
     name: pr-ngspice-differential
     if: >
       !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
@@ -569,6 +573,7 @@ jobs:
   # putting both feature graphs in one allocation hit 20 minutes after both
   # lib suites passed, before the guest/survival tail could run.
   pr-core-feature-off-tests:
+    needs: release-runner-contract
     name: pr-core-feature-off-tests
     # Heavy test lane: skipped on draft PRs, runs on ready_for_review.
     if: >
@@ -728,6 +733,7 @@ jobs:
   # Native measurements run alongside the library jobs. The protected
   # aggregate below admits the PR only after this workflow's explicit verdict.
   pr-performance:
+    needs: release-runner-contract
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
@@ -739,6 +745,7 @@ jobs:
   # target directory, not the shared cache, so that `run.sh` links the replay
   # against exactly one `serde`, `serde_json` and `libm` from this build.
   pr-ieee802154-world:
+    needs: release-runner-contract
     name: pr-ieee802154-world
     if: >
       !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
@@ -794,6 +801,7 @@ jobs:
 
   # Keep the release ROM boot out of the time-constrained pr-gate job.
   pr-oled-routing:
+    needs: release-runner-contract
     if: >
       !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -820,6 +828,7 @@ jobs:
   # assertion. A required PR job, so a descriptor regression cannot wait for
   # a nightly run. Aggregated by `pr-core-feature-off`.
   pr-silabs-firmware:
+    needs: release-runner-contract
     name: pr-silabs-firmware
     if: >
       !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
@@ -880,6 +889,7 @@ jobs:
 
   # Compile both firmware variants from source and assert their distinct results.
   pr-nrf52-rng-firmware:
+    needs: release-runner-contract
     name: pr-nrf52-rng-firmware
     if: >
       !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
@@ -919,6 +929,7 @@ jobs:
     needs: [pr-default-members-lib, pr-core-feature-off-tests, pr-ngspice-differential, pr-performance, pr-oled-routing, pr-ieee802154-world, pr-silabs-firmware, pr-nrf52-rng-firmware]
     if: >
       always() &&
+      (github.event_name != 'schedule' || github.repository == 'w1ne/labwired-core') &&
       !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -976,6 +987,7 @@ jobs:
   # browser never builds — this lane is the faithful one. It does not replace
   # the integrity run; both stay.
   browser-layer:
+    needs: release-runner-contract
     # Lightened on drafts => different name (see pr-gate).
     name: ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft) && 'browser-layer (draft-light)' || 'browser-layer' }}
     # Split out of `pr-gate` on 2026-08-21, which is what the note above that
