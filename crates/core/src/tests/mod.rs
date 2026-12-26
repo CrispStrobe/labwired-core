@@ -63,8 +63,6 @@ pub mod logic_capture_differential;
 #[cfg(test)]
 pub mod riscv_cycle_counter_pulse_in;
 
-#[cfg(test)]
-pub mod bench_spi_engine;
 pub mod esp32_i2c_waveform;
 pub mod esp32_ledc_waveform;
 pub mod esp32_pcnt_inputs;
@@ -97,8 +95,6 @@ pub mod out_of_line_test_modules;
 pub mod peripheral_reachability;
 #[cfg(test)]
 pub mod peripheral_reset_request;
-#[cfg(test)]
-pub mod pre_merge_lane_covers_browser;
 #[cfg(test)]
 pub mod rp2040;
 #[cfg(test)]
@@ -161,3 +157,5 @@ pub mod xtensa_memory_contract;
 pub mod xtensa_waiti_resume;
 #[cfg(test)]
 pub mod yaml_owned_base_contract;
+
+mod pre_merge_lane_covers_browser;

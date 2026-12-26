@@ -8,6 +8,7 @@ models:
   - crates/core/src/cpu/xtensa_lx7.rs
   - crates/core/src/decoder/xtensa.rs
   - configs/chips/esp32.yaml
+  - crates/core/src/peripherals/esp32/io_mux.rs
   # 2026-09-21, model_paths_drift_gate: models this board REGISTERS that
   # its list omitted, so they were invisible to the drift digest. This
   # board records no silicon capture, so there is no "silicon-verified"
@@ -38,6 +39,7 @@ models:
   # STG=2/3 reset actions are not performed. No silicon capture.
   - crates/core/src/peripherals/esp32/timg.rs
   - crates/core/src/peripherals/esp32/twai.rs
+  - crates/core/src/peripherals/esp_twai.rs
   - crates/core/src/peripherals/esp32/uart.rs
   # 2026-10-16: the RTC IO MUX / RTC GPIO model (`rtcio`, was a round-trip
   # stub), shared with the S3. No silicon capture on this board.

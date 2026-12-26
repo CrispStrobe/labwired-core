@@ -27,3 +27,4 @@ models:
 - crates/firmware-sam-e70-xplained-smoke
 - configs/chips/same70q21b.yaml
 - configs/systems/sam-e70-xplained.yaml
+- crates/core/src/peripherals/sam/afec.rs

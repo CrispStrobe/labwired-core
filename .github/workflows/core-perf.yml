@@ -234,6 +234,23 @@ jobs:
           python3 scripts/perf/board_perf.py --require-all \
             --status-json perf-status.json 2>&1 | tee -a perf-report.txt
 
+      - name: Retain measurement summaries and source identity
+        if: always() && hashFiles('perf-status.json', 'rtx-status.json') != ''
+        run: |
+          # Read raw parent headers even on a depth-one checkout.
+          git rev-parse HEAD > measured-source.txt
+          git cat-file commit HEAD | sed -n '/^$/q; /^tree /p; /^parent /p' >> measured-source.txt
+          sha256sum scripts/perf/{board_perf.py,board_rtx.py,board_rtf.py,baselines.json,rtf_baselines.json} >> measured-source.txt
+      - name: Upload compact measurement evidence
+        if: always() && hashFiles('measured-source.txt') != ''
+        uses: actions/upload-artifact@v5
+        with:
+          name: throughput-summary-${{ github.run_attempt }}
+          retention-days: 30
+          path: |
+            measured-source.txt
+            perf-status.json
+            rtx-status.json
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@v5

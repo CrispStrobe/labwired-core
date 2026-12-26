@@ -38,6 +38,9 @@ pub struct FlexManifest {
     /// modeled here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spi_buses: Vec<FlexSpiBus>,
+    /// Functional 8N1 UART links over the existing declarative serial models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uart_buses: Vec<FlexUartBus>,
     /// The text output the firmware writes through `labwired.console_write`,
     /// where target firmware prints over a UART or a USB serial port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +75,37 @@ pub struct FlexSink {
     pub pins: BTreeMap<String, String>,
 }
 
+/// Functional UART bus. Optional direction signal is high for controller TX.
+/// Device bytes, pacing and rules are modeled; electrical pads are not.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct FlexUartBus {
+    pub name: String,
+    pub baud_rate: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction_signal: Option<String>,
+    /// Signal of the wired TX pad. Each written byte drives its 8N1 levels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_signal: Option<String>,
+    #[serde(default)]
+    pub devices: Vec<FlexUartDevice>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct FlexUartDevice {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub device_type: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
+    /// Declared integer model variable -> read-only signal, unit "count".
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, String>,
+}
+
 /// A byte stream from the firmware to the test bench. Only the bytes and the
 /// virtual time of each write are modeled: no baud rate, framing, pin or USB
 /// transfer.
@@ -79,6 +113,9 @@ pub struct FlexSink {
 #[serde(deny_unknown_fields)]
 pub struct FlexConsole {
     pub name: String,
+    /// Admit bounded host input. Absent/false keeps the legacy output-only console.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input: bool,
 }
 
 /// One I2C bus with the firmware as its only controller.
@@ -89,8 +126,19 @@ pub struct FlexI2cBus {
     /// SCL frequency. A transfer takes one SCL period for each bit, START
     /// and STOP; this is the only bus timing the path models.
     pub frequency_hz: u32,
+    /// Signals of the wired pads. Each transfer drives its levels on them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pads: Option<FlexI2cPads>,
     #[serde(default)]
     pub devices: Vec<FlexI2cDevice>,
+}
+
+/// The firmware-written signals of an I2C bus's pads.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct FlexI2cPads {
+    pub sda: String,
+    pub scl: String,
 }
 
 /// A catalog I2C device model on a Flex bus.
@@ -120,8 +168,23 @@ pub struct FlexSpiBus {
     /// SCK frequency. A byte takes eight SCK periods; this is the only bus
     /// timing the path models.
     pub frequency_hz: u32,
+    /// Signals of the wired pads. Each transfer drives its levels on them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pads: Option<FlexSpiPads>,
     #[serde(default)]
     pub devices: Vec<FlexSpiDevice>,
+}
+
+/// The firmware-written signals of an SPI bus's pads; a pad with no wire is absent.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FlexSpiPads {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sck: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mosi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miso: Option<String>,
 }
 
 /// A declarative catalog SPI device model on a Flex bus.
@@ -135,6 +198,10 @@ pub struct FlexSpiDevice {
     /// The chip-select number the firmware passes to `labwired.spi_transfer`,
     /// for example the GPIO number of the CS pad. Unique on its bus.
     pub cs: u32,
+    /// Signal of the active-low CS pad. While the firmware holds it low, the
+    /// device takes the bytes of every `FLEX_SPI_CS_HELD` transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cs_signal: Option<String>,
     /// The device's `external_devices[].config`, for input start values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config: BTreeMap<String, Value>,
@@ -142,6 +209,13 @@ pub struct FlexSpiDevice {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
 }
+
+/// The `cs` of a transfer that moves no chip select: the devices whose
+/// `cs_signal` is low at that time take part.
+pub const FLEX_SPI_CS_HELD: u32 = u32::MAX;
+
+/// Highest baud rate a Flex UART bus accepts.
+pub const FLEX_UART_MAX_BAUD: u32 = 10_000_000;
 
 /// Highest SCK frequency a Flex SPI bus accepts.
 pub const FLEX_SPI_MAX_FREQUENCY_HZ: u32 = 100_000_000;
@@ -244,7 +318,8 @@ impl FlexManifest {
                     let unit = port.unit.as_deref().with_context(|| {
                         format!("numeric port '{}' requires an explicit unit", port.name)
                     })?;
-                    token(unit, &format!("port '{}'.unit", port.name))?;
+                    ensure!(!unit.trim().is_empty() && unit == unit.trim() && !unit.chars().any(char::is_control),
+                        "port '{}' unit must be nonempty, trimmed and contain no control characters", port.name);
                 }
             }
             match port.access {
@@ -341,6 +416,71 @@ impl FlexManifest {
             if model.adapter == CosimAdapter::Analog {
                 validate_analog(model)?;
             }
+        }
+
+        for bus in &self.uart_buses {
+            for device in &bus.devices {
+                for (variable, signal) in &device.outputs {
+                    let internal_consumer = self
+                        .cosim_models
+                        .iter()
+                        .any(|m| m.inputs.values().any(|s| s == signal))
+                        || self.i2c_buses.iter().any(|b| {
+                            b.devices
+                                .iter()
+                                .any(|d| d.inputs.values().any(|s| s == signal))
+                        })
+                        || self.spi_buses.iter().any(|b| {
+                            b.devices
+                                .iter()
+                                .any(|d| d.inputs.values().any(|s| s == signal))
+                        })
+                        || self
+                            .sinks
+                            .iter()
+                            .any(|sink| sink.pins.values().any(|s| s == signal));
+                    ensure!(!internal_consumer,
+                        "UART output '{signal}' needs an explicit host sampling boundary; internal cosim/bus/sink consumption is not yet interleaved");
+                    token(variable, "UART observed variable")?;
+                    token(signal, "UART output signal")?;
+                    ensure!(
+                        !write_signals.contains_key(signal.as_str()),
+                        "UART output '{signal}' is also firmware-written"
+                    );
+                    ensure!(
+                        outputs
+                            .insert(signal.as_str(), device.id.as_str())
+                            .is_none(),
+                        "multiple producers for UART output '{signal}'"
+                    );
+                }
+            }
+        }
+
+        // Bus pads: the engine drives them for the firmware, one bus per pad.
+        let selects = self.spi_buses.iter().flat_map(|bus| &bus.devices);
+        for signal in selects.filter_map(|device| device.cs_signal.as_ref()) {
+            bool_write(&self.ports, signal)?;
+            consumed.insert(signal.as_str());
+        }
+        let mut pads = HashSet::new();
+        let i2c = self.i2c_buses.iter().filter_map(|bus| bus.pads.as_ref());
+        let spi = self.spi_buses.iter().filter_map(|bus| bus.pads.as_ref());
+        for signal in i2c
+            .flat_map(|pads| [&pads.sda, &pads.scl])
+            .chain(spi.flat_map(|pads| [&pads.sck, &pads.mosi, &pads.miso].into_iter().flatten()))
+            .chain(
+                self.uart_buses
+                    .iter()
+                    .filter_map(|bus| bus.tx_signal.as_ref()),
+            )
+        {
+            bool_write(&self.ports, signal)?;
+            ensure!(
+                pads.insert(signal.as_str()),
+                "signal '{signal}' is the pad of two buses"
+            );
+            consumed.insert(signal.as_str());
         }
 
         for model in &self.cosim_models {
@@ -449,6 +589,43 @@ impl FlexManifest {
                 }
             }
         }
+        for bus in &self.uart_buses {
+            token(&bus.name, "UART bus name")?;
+            ensure!(
+                bus_names.insert(bus.name.as_str()),
+                "duplicate bus name '{}'",
+                bus.name
+            );
+            ensure!(
+                (1..=FLEX_UART_MAX_BAUD).contains(&bus.baud_rate),
+                "UART baud_rate must be 1..={FLEX_UART_MAX_BAUD}"
+            );
+            if let Some(signal) = &bus.direction_signal {
+                ensure!(
+                    write_signals.contains_key(signal.as_str()),
+                    "UART direction '{signal}' must be held by an explicit write port between host calls"
+                );
+                consumed.insert(signal.as_str());
+            }
+            for device in &bus.devices {
+                token(&device.id, "UART device id")?;
+                token(&device.device_type, "UART device type")?;
+                ensure!(
+                    device_ids.insert(device.id.as_str())
+                        && !model_ids.contains(device.id.as_str()),
+                    "duplicate UART device id '{}'",
+                    device.id
+                );
+                for (channel, signal) in &device.inputs {
+                    token(channel, "UART input channel")?;
+                    ensure!(
+                        write_signals.contains_key(signal.as_str()),
+                        "UART input '{signal}' must be held by an explicit write port between host calls"
+                    );
+                    consumed.insert(signal.as_str());
+                }
+            }
+        }
         if let Some(console) = &self.console {
             token(&console.name, "console name")?;
         }
@@ -534,6 +711,16 @@ fn check_cosim_keys(value: &Value) -> Result<()> {
     Ok(())
 }
 
+fn bool_write(ports: &[FlexPort], signal: &str) -> Result<()> {
+    ensure!(
+        ports.iter().any(|port| port.signal == signal
+            && port.access == FlexPortAccess::Write
+            && port.kind == FlexPortKind::Bool),
+        "bus pad signal '{signal}' has no boolean write port"
+    );
+    Ok(())
+}
+
 fn validate_analog(model: &CosimModelConfig) -> Result<()> {
     let path = format!("analog model '{}'", model.id);
     for key in model.config.keys() {
@@ -542,10 +729,12 @@ fn validate_analog(model: &CosimModelConfig) -> Result<()> {
                 "netlist_text",
                 "vdd",
                 "probes",
+                "trace",
                 "sources",
                 "substeps",
                 "integration",
                 "input_sampling",
+                "trace_samples",
                 "thermistors",
                 "photoresistors"
             ]
@@ -585,6 +774,18 @@ fn validate_analog(model: &CosimModelConfig) -> Result<()> {
             "{path} config.substeps must be a positive u32"
         );
     }
+    if let Some(value) = model.config.get("trace_samples") {
+        // The analog adapter keeps this many oscilloscope rows; the same
+        // positive-u32 bound the other numeric keys use keeps the manifest
+        // and the engine's own check in agreement.
+        let samples = value
+            .as_u64()
+            .with_context(|| format!("{path} config.trace_samples must be a positive u32"))?;
+        ensure!(
+            samples > 0 && samples <= u64::from(u32::MAX),
+            "{path} config.trace_samples must be a positive u32"
+        );
+    }
     if let Some(value) = model.config.get("integration") {
         let integration = value
             .as_str()
@@ -596,6 +797,31 @@ fn validate_analog(model: &CosimModelConfig) -> Result<()> {
             ),
             "{path} config.integration must be be or trap"
         );
+    }
+    if let Some(value) = model.config.get("trace") {
+        let expressions = value
+            .as_sequence()
+            .with_context(|| format!("{path} config.trace must be a list of expressions"))?;
+        ensure!(
+            expressions.len() <= 16,
+            "{path} config.trace supports at most 16 trace-only probes"
+        );
+        let mut seen = HashSet::new();
+        for (index, value) in expressions.iter().enumerate() {
+            let expression = value
+                .as_str()
+                .with_context(|| format!("{path} config.trace[{index}] must be a string"))?;
+            ensure!(
+                !expression.trim().is_empty() && expression == expression.trim(),
+                "{path} config.trace[{index}] must be nonempty and trimmed"
+            );
+            ensure!(
+                seen.insert(expression),
+                "{path} config.trace contains duplicate expression '{expression}'"
+            );
+        }
+        // The existing analog adapter resolves expression syntax and netlist
+        // targets. Trace-only probes do not create signals or firmware ports.
     }
     // A thermistor or photoresistor entry binds its input by key, in place of
     // a `sources` entry. The analog adapter validates the model parameters
@@ -971,7 +1197,8 @@ pub struct FlexDigitalEdgesAssertion {
 }
 
 /// The edges of one logic-analyzer channel: their exact number, their exact
-/// times, or both. The channel is a Boolean port, or a traced model signal
+/// times, or both; or a number in the inclusive range `min..=max`, with at
+/// least one bound. The channel is a Boolean port, or a traced model signal
 /// that has no port. `from_ns` and `to_ns` limit the assertion to the edges
 /// with `from_ns <= time <= to_ns`; without them it covers the whole run.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -987,6 +1214,12 @@ pub struct FlexDigitalEdgesDetails {
     /// Every edge time in order, in nanoseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub times_ns: Option<Vec<u64>>,
+    /// Fewest edges, inclusive. Not with `count` or `times_ns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<u64>,
+    /// Most edges, inclusive. Not with `count` or `times_ns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
     /// First nanosecond of the window. Default: the start of the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_ns: Option<u64>,
@@ -1319,154 +1552,176 @@ impl FlexTestScript {
             self.limits.max_time_ns > 0 && self.limits.max_time_ns <= FLEX_MAX_TIME_NS,
             "limits.max_time_ns must be within 1..={FLEX_MAX_TIME_NS}"
         );
-        for (index, assertion) in self.assertions.iter().enumerate() {
-            match assertion {
-                FlexAssertion::EntryResult(assertion) => {
-                    if let Some(step) = assertion.entry_result.step {
-                        ensure!(
-                            !self.sequence.is_empty(),
-                            "assertions[{index}].entry_result.step needs a sequence"
-                        );
-                        ensure!(
-                            matches!(
-                                self.sequence.get(step),
-                                Some(FlexStep::Call(_) | FlexStep::Resume(_))
-                            ),
-                            "assertions[{index}].entry_result.step {step} is not a call or resume step of the sequence"
-                        );
-                    }
+        validate_flex_assertions(&self.assertions, Some(&self.sequence))
+    }
+}
+
+/// Check every assertion's own fields. `sequence` is the test script's
+/// `sequence` (empty for a single `entry`); `None` is a host-driven run,
+/// which has no entry call for an `entry_result` to read.
+pub fn validate_flex_assertions(
+    assertions: &[FlexAssertion],
+    sequence: Option<&[FlexStep]>,
+) -> Result<()> {
+    for (index, assertion) in assertions.iter().enumerate() {
+        match assertion {
+            FlexAssertion::EntryResult(assertion) => {
+                let Some(sequence) = sequence else {
+                    bail!("assertions[{index}].entry_result needs a firmware entry call; a host-driven run has none");
+                };
+                if let Some(step) = assertion.entry_result.step {
+                    ensure!(
+                        !sequence.is_empty(),
+                        "assertions[{index}].entry_result.step needs a sequence"
+                    );
+                    ensure!(
+                        matches!(
+                            sequence.get(step),
+                            Some(FlexStep::Call(_) | FlexStep::Resume(_))
+                        ),
+                        "assertions[{index}].entry_result.step {step} is not a call or resume step of the sequence"
+                    );
                 }
-                FlexAssertion::PortValue(assertion) => {
-                    let details = &assertion.port_value;
-                    token(
-                        &details.port,
-                        &format!("assertions[{index}].port_value.port"),
-                    )?;
-                    let path = format!("assertions[{index}].port_value");
-                    ensure!(
-                        [details.equals, details.min, details.max]
-                            .iter()
-                            .flatten()
-                            .all(|bound| bound.is_finite()),
-                        "{path} bounds must be finite"
-                    );
-                    bounds(details.equals, details.min, details.max, &path)?;
+            }
+            FlexAssertion::PortValue(assertion) => {
+                let details = &assertion.port_value;
+                token(
+                    &details.port,
+                    &format!("assertions[{index}].port_value.port"),
+                )?;
+                let path = format!("assertions[{index}].port_value");
+                ensure!(
+                    [details.equals, details.min, details.max]
+                        .iter()
+                        .flatten()
+                        .all(|bound| bound.is_finite()),
+                    "{path} bounds must be finite"
+                );
+                bounds(details.equals, details.min, details.max, &path)?;
+            }
+            FlexAssertion::DigitalEdges(assertion) => {
+                let details = &assertion.digital_edges;
+                let path = format!("assertions[{index}].digital_edges");
+                one_name(&details.port, &details.signal, &path, "port or signal")?;
+                let exact = details.count.is_some() || details.times_ns.is_some();
+                let range = details.min.is_some() || details.max.is_some();
+                ensure!(
+                    exact || range,
+                    "{path} requires count, times_ns, or min/max"
+                );
+                ensure!(
+                    !(exact && range),
+                    "{path} takes count/times_ns or min/max, not both"
+                );
+                if let (Some(min), Some(max)) = (details.min, details.max) {
+                    ensure!(min <= max, "{path}.min must not exceed max");
                 }
-                FlexAssertion::DigitalEdges(assertion) => {
-                    let details = &assertion.digital_edges;
-                    let path = format!("assertions[{index}].digital_edges");
-                    one_name(&details.port, &details.signal, &path, "port or signal")?;
-                    ensure!(
-                        details.count.is_some() || details.times_ns.is_some(),
-                        "{path} requires count or times_ns"
-                    );
-                    window(details.from_ns, details.to_ns, &details.times_ns, &path)?;
-                }
-                FlexAssertion::AnalogSample(assertion) => {
-                    let details = &assertion.analog_sample;
-                    let path = format!("assertions[{index}].analog_sample");
-                    one_name(&details.port, &details.channel, &path, "port or channel")?;
-                    ensure!(
-                        [details.equals, details.min, details.max]
-                            .iter()
-                            .flatten()
-                            .all(|bound| bound.is_finite()),
-                        "{path} bounds must be finite"
-                    );
-                    bounds(details.equals, details.min, details.max, &path)?;
-                }
-                FlexAssertion::AnalogWindow(assertion) => {
-                    let details = &assertion.analog_window;
-                    let path = format!("assertions[{index}].analog_window");
-                    one_name(&details.port, &details.channel, &path, "port or channel")?;
-                    ensure!(
-                        [details.min, details.max]
-                            .iter()
-                            .flatten()
-                            .all(|bound| bound.is_finite()),
-                        "{path} bounds must be finite"
-                    );
-                    ensure!(
-                        details.min.is_some() || details.max.is_some(),
-                        "{path} requires min or max"
-                    );
-                    bounds(None, details.min, details.max, &path)?;
-                    window(details.from_ns, details.to_ns, &None, &path)?;
-                }
-                FlexAssertion::AnalogCrossings(assertion) => {
-                    let details = &assertion.analog_crossings;
-                    let path = format!("assertions[{index}].analog_crossings");
-                    one_name(&details.port, &details.channel, &path, "port or channel")?;
-                    ensure!(details.level.is_finite(), "{path}.level must be finite");
-                    ensure!(
-                        details.count.is_some() || details.times_ns.is_some(),
-                        "{path} requires count or times_ns"
-                    );
-                    window(details.from_ns, details.to_ns, &details.times_ns, &path)?;
-                }
-                FlexAssertion::FinalTime(assertion) => {
-                    let details = &assertion.final_time_ns;
-                    bounds(
-                        details.equals,
-                        details.min,
-                        details.max,
-                        &format!("assertions[{index}].final_time_ns"),
-                    )?;
-                }
-                FlexAssertion::I2cTransfers(assertion) => {
-                    let details = &assertion.i2c_transfers;
-                    let path = format!("assertions[{index}].i2c_transfers");
-                    token(&details.bus, &format!("{path}.bus"))?;
-                    ensure!(
-                        details.address.is_none_or(|address| address <= 0x7f),
-                        "{path}.address must be a 7-bit address"
-                    );
-                    bounds(details.equals, details.min, details.max, &path)?;
-                }
-                FlexAssertion::SpiTransfers(assertion) => {
-                    let details = &assertion.spi_transfers;
-                    let path = format!("assertions[{index}].spi_transfers");
-                    token(&details.bus, &format!("{path}.bus"))?;
-                    bounds(details.equals, details.min, details.max, &path)?;
-                }
-                FlexAssertion::ConsoleContains(assertion) => ensure!(
-                    !assertion.console_contains.is_empty(),
-                    "assertions[{index}].console_contains must not be empty"
-                ),
-                FlexAssertion::DeviceState(assertion) => {
-                    let details = &assertion.device_state;
-                    let path = format!("assertions[{index}].device_state");
-                    token(&details.device, &format!("{path}.device"))?;
-                    token(&details.key, &format!("{path}.key"))?;
-                    ensure!(
-                        [details.min, details.max]
-                            .iter()
-                            .flatten()
-                            .all(|bound| bound.is_finite()),
-                        "{path} bounds must be finite"
-                    );
-                    ensure!(
-                        details.equals.is_some()
-                            || details.contains.is_some()
-                            || details.min.is_some()
-                            || details.max.is_some(),
-                        "{path} requires equals, contains, min, or max"
-                    );
-                    ensure!(
-                        details.equals.is_none()
-                            || (details.contains.is_none()
-                                && details.min.is_none()
-                                && details.max.is_none()),
-                        "{path} cannot combine equals with contains, min, or max"
-                    );
-                    if let (Some(min), Some(max)) = (details.min, details.max) {
-                        ensure!(min <= max, "{path} min must not exceed max");
-                    }
+                window(details.from_ns, details.to_ns, &details.times_ns, &path)?;
+            }
+            FlexAssertion::AnalogSample(assertion) => {
+                let details = &assertion.analog_sample;
+                let path = format!("assertions[{index}].analog_sample");
+                one_name(&details.port, &details.channel, &path, "port or channel")?;
+                ensure!(
+                    [details.equals, details.min, details.max]
+                        .iter()
+                        .flatten()
+                        .all(|bound| bound.is_finite()),
+                    "{path} bounds must be finite"
+                );
+                bounds(details.equals, details.min, details.max, &path)?;
+            }
+            FlexAssertion::AnalogWindow(assertion) => {
+                let details = &assertion.analog_window;
+                let path = format!("assertions[{index}].analog_window");
+                one_name(&details.port, &details.channel, &path, "port or channel")?;
+                ensure!(
+                    [details.min, details.max]
+                        .iter()
+                        .flatten()
+                        .all(|bound| bound.is_finite()),
+                    "{path} bounds must be finite"
+                );
+                ensure!(
+                    details.min.is_some() || details.max.is_some(),
+                    "{path} requires min or max"
+                );
+                bounds(None, details.min, details.max, &path)?;
+                window(details.from_ns, details.to_ns, &None, &path)?;
+            }
+            FlexAssertion::AnalogCrossings(assertion) => {
+                let details = &assertion.analog_crossings;
+                let path = format!("assertions[{index}].analog_crossings");
+                one_name(&details.port, &details.channel, &path, "port or channel")?;
+                ensure!(details.level.is_finite(), "{path}.level must be finite");
+                ensure!(
+                    details.count.is_some() || details.times_ns.is_some(),
+                    "{path} requires count or times_ns"
+                );
+                window(details.from_ns, details.to_ns, &details.times_ns, &path)?;
+            }
+            FlexAssertion::FinalTime(assertion) => {
+                let details = &assertion.final_time_ns;
+                bounds(
+                    details.equals,
+                    details.min,
+                    details.max,
+                    &format!("assertions[{index}].final_time_ns"),
+                )?;
+            }
+            FlexAssertion::I2cTransfers(assertion) => {
+                let details = &assertion.i2c_transfers;
+                let path = format!("assertions[{index}].i2c_transfers");
+                token(&details.bus, &format!("{path}.bus"))?;
+                ensure!(
+                    details.address.is_none_or(|address| address <= 0x7f),
+                    "{path}.address must be a 7-bit address"
+                );
+                bounds(details.equals, details.min, details.max, &path)?;
+            }
+            FlexAssertion::SpiTransfers(assertion) => {
+                let details = &assertion.spi_transfers;
+                let path = format!("assertions[{index}].spi_transfers");
+                token(&details.bus, &format!("{path}.bus"))?;
+                bounds(details.equals, details.min, details.max, &path)?;
+            }
+            FlexAssertion::ConsoleContains(assertion) => ensure!(
+                !assertion.console_contains.is_empty(),
+                "assertions[{index}].console_contains must not be empty"
+            ),
+            FlexAssertion::DeviceState(assertion) => {
+                let details = &assertion.device_state;
+                let path = format!("assertions[{index}].device_state");
+                token(&details.device, &format!("{path}.device"))?;
+                token(&details.key, &format!("{path}.key"))?;
+                ensure!(
+                    [details.min, details.max]
+                        .iter()
+                        .flatten()
+                        .all(|bound| bound.is_finite()),
+                    "{path} bounds must be finite"
+                );
+                ensure!(
+                    details.equals.is_some()
+                        || details.contains.is_some()
+                        || details.min.is_some()
+                        || details.max.is_some(),
+                    "{path} requires equals, contains, min, or max"
+                );
+                ensure!(
+                    details.equals.is_none()
+                        || (details.contains.is_none()
+                            && details.min.is_none()
+                            && details.max.is_none()),
+                    "{path} cannot combine equals with contains, min, or max"
+                );
+                if let (Some(min), Some(max)) = (details.min, details.max) {
+                    ensure!(min <= max, "{path} min must not exceed max");
                 }
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Largest virtual time a Flex run can reach: instrument timestamps must stay
@@ -1657,7 +1912,27 @@ assertions:
             (
                 "{ port: user_led_state, count: 2 }",
                 "{ port: user_led_state }",
-                "requires count or times_ns",
+                "requires count, times_ns, or min/max",
+            ),
+            (
+                "{ port: user_led_state, count: 2 }",
+                "{ port: user_led_state, count: 2, min: 1 }",
+                "takes count/times_ns or min/max, not both",
+            ),
+            (
+                "{ port: user_led_state, count: 2 }",
+                "{ port: user_led_state, times_ns: [1000], max: 3 }",
+                "takes count/times_ns or min/max, not both",
+            ),
+            (
+                "{ port: user_led_state, count: 2 }",
+                "{ port: user_led_state, min: 5, max: 4 }",
+                "digital_edges.min must not exceed max",
+            ),
+            (
+                "{ port: user_led_state, count: 2 }",
+                "{ port: user_led_state, min: -1 }",
+                "Failed to parse Flex Test Script",
             ),
             (
                 "{ port: user_led_state, count: 2 }",
@@ -2000,6 +2275,62 @@ cosim_models:
     }
 
     #[test]
+    fn analog_trace_only_probes_round_trip_without_new_routes() {
+        for trace in ["[]", r#"["v(in)", "i(Vdrive)"]"#] {
+            let yaml = RC.replace(
+                "      substeps: 10",
+                &format!("      substeps: 10\n      trace: {trace}"),
+            );
+            let manifest = FlexManifest::from_yaml(&yaml).unwrap();
+            assert_eq!(manifest.ports.len(), 2);
+            assert_eq!(manifest.cosim_models[0].outputs.len(), 1);
+            let loaded =
+                FlexManifest::from_yaml(&serde_yaml::to_string(&manifest).unwrap()).unwrap();
+            assert_eq!(
+                loaded.cosim_models[0].config["trace"],
+                manifest.cosim_models[0].config["trace"]
+            );
+        }
+        let mut manifest = manifest();
+        let probes: Vec<Value> = (0..16).map(|i| format!("v(node{i})").into()).collect();
+        manifest.cosim_models[0]
+            .config
+            .insert("trace".into(), Value::Sequence(probes));
+        // The adapter, not manifest validation, resolves the netlist nodes.
+        manifest.validate().unwrap();
+    }
+
+    #[test]
+    fn analog_trace_only_probe_contract_is_bounded_and_explicit() {
+        for trace in [
+            "null",
+            "v(in)",
+            "{probe: 'v(in)'}",
+            "[1]",
+            "[null]",
+            "[['v(in)']]",
+            "['']",
+            "[' v(in)']",
+            "['v(in) ']",
+            "['v(in)', 'v(in)']",
+        ] {
+            let yaml = RC.replace(
+                "      substeps: 10",
+                &format!("      substeps: 10\n      trace: {trace}"),
+            );
+            let error = format!("{:#}", FlexManifest::from_yaml(&yaml).unwrap_err());
+            assert!(error.contains("config.trace"), "{trace}: {error}");
+        }
+        let mut manifest = manifest();
+        let probes: Vec<Value> = (0..17).map(|i| format!("v(node{i})").into()).collect();
+        manifest.cosim_models[0]
+            .config
+            .insert("trace".into(), Value::Sequence(probes));
+        let error = manifest.validate().unwrap_err().to_string();
+        assert!(error.contains("at most 16 trace-only probes"), "{error}");
+    }
+
+    #[test]
     fn analog_sampling_contract_is_required_with_a_specific_error() {
         for yaml in [
             RC.replace("      input_sampling: previous_boundary\n", ""),
@@ -2220,6 +2551,16 @@ cosim_models:
                     .config
                     .insert("substeps".into(), (u64::from(u32::MAX) + 1).into());
             }),
+            ("zero trace samples", |m| {
+                m.cosim_models[0]
+                    .config
+                    .insert("trace_samples".into(), 0.into());
+            }),
+            ("wide trace samples", |m| {
+                m.cosim_models[0]
+                    .config
+                    .insert("trace_samples".into(), (u64::from(u32::MAX) + 1).into());
+            }),
             ("unsupported integration", |m| {
                 m.cosim_models[0]
                     .config
@@ -2237,6 +2578,18 @@ cosim_models:
             change(&mut m);
             assert!(m.validate().is_err(), "accepted {label}");
         }
+    }
+
+    #[test]
+    fn analog_contract_accepts_a_deeper_trace_samples_depth() {
+        // `trace_samples` is a documented oscilloscope depth, applied by the
+        // analog adapter. Flex must pass it through instead of refusing it as
+        // a key it does not know.
+        let mut m = manifest();
+        m.cosim_models[0]
+            .config
+            .insert("trace_samples".into(), 50_000.into());
+        m.validate().expect("trace_samples accepted");
     }
 
     const SINK: &str = r#"

@@ -30,3 +30,4 @@ models:
 - crates/core/src/peripherals/systick.rs
 - crates/core/src/peripherals/uart.rs
 - crates/core/src/peripherals/virtual_ble.rs
+- crates/core/src/peripherals/efr32/gpio_head.rs

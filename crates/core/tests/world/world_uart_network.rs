@@ -225,6 +225,36 @@ fn check_baseline_golden(r: &NetReport) -> Result<(u64, u64), String> {
     Ok((p_min, p_max))
 }
 
+#[test]
+fn marker_only_world_with_observer_does_not_retain_marker_states() {
+    use labwired_core::machine::world_hooks::ObserverRef;
+    let mut world = world(&[SOURCE, RELAY], "");
+    let refs = [ObserverRef {
+        kind: "gpio".into(),
+        peripheral: "gpioa".into(),
+        pin: 5,
+        line: None,
+    }];
+    assert!(
+        world.machines.get_mut("n1").unwrap().observer_watch(&refs)[0]
+            .error
+            .is_none()
+    );
+    let mut cursor = 0;
+    for t in 1..=5 {
+        run_to(&mut world, t * PERIOD_PS);
+        let machine = world.machines.get_mut("n1").unwrap();
+        let batch = machine.observer_edges(cursor);
+        cursor = batch.cursor;
+        assert!(machine.net_pad_states(0).0.is_empty());
+    }
+    assert!(cursor > 0, "observer saw marker transitions");
+    assert!(report(&world)
+        .events
+        .iter()
+        .any(|e| e.kind == NetEventKind::Marker && e.node == "n1"));
+}
+
 /// Baseline: every message arrives, one hop costs exactly 49.5 bit times,
 /// and the unified timeline orders transmit → delivery → interrupt → app
 /// marker → forward.
@@ -724,4 +754,98 @@ fn the_example_environment_runs_from_its_manifest() {
         .filter(|id| !ids_delivered_to(&r, "n2").contains(id))
         .collect();
     assert_eq!(lost, vec![7, 8]);
+}
+
+fn source_and_relay(links: &str) -> anyhow::Result<World> {
+    let chip = ChipDescriptor::from_file(root().join("configs/chips/stm32f401.yaml")).unwrap();
+    let system =
+        SystemManifest::from_file(root().join("configs/systems/nucleo-f401re.yaml")).unwrap();
+    let yaml = format!(
+        r#"schema_version: "1.0"
+name: link
+nodes:
+  - {{ id: src, system: s.yaml, firmware: f.elf }}
+  - {{ id: relay, system: s.yaml, firmware: f.elf }}
+interconnects:
+{links}
+"#
+    );
+    let manifest: EnvironmentManifest = serde_yaml::from_str(&yaml).unwrap();
+    let resolved = [("src", SOURCE), ("relay", RELAY)]
+        .into_iter()
+        .map(|(id, fw)| ResolvedWorldNode {
+            id: id.to_string(),
+            system: system.clone(),
+            chip: chip.clone(),
+            firmware: NodeFirmware::from_bytes(elf(fw)),
+            blobs: Default::default(),
+        })
+        .collect();
+    World::from_resolved(manifest, resolved)
+}
+
+/// A `uart_cross_link` carries bytes only the wired way, through the nodes'
+/// real UARTs: the source transmits on USART2 and the relay counts what its
+/// USART1 receives (`RESULT[0]`). Listing the nodes relay-first proves each
+/// side's direction lands on the node it names.
+#[test]
+fn uart_cross_link_direction_through_the_node_uarts() {
+    let received = |nodes: [&str; 2], config: &str, directions: (bool, bool)| {
+        let [a, b] = nodes;
+        let mut world = source_and_relay(&format!(
+            "  - type: uart_cross_link\n    nodes: [{a}, {b}]\n    config: {{{config}}}"
+        ))
+        .unwrap();
+        let [link] = world.uart_links() else {
+            panic!("expected one cross-link")
+        };
+        assert_eq!(link.id, 0);
+        assert_eq!((link.node_a.as_str(), link.node_b.as_str()), (a, b));
+        let ports = if a == "src" {
+            ("uart2", "uart1")
+        } else {
+            ("uart1", "uart2")
+        };
+        assert_eq!((link.uart_a.as_str(), link.uart_b.as_str()), ports);
+        assert_eq!((link.a_to_b, link.b_to_a), directions);
+        // 10 ms: the source sends one message per millisecond.
+        while world.machines["src"].total_cycles() < HZ / 100 {
+            for (id, r) in world.step_all() {
+                r.unwrap_or_else(|e| panic!("node {id}: {e:?}"));
+            }
+        }
+        result_words(&world, "relay")[0]
+    };
+
+    // Omit both direction and the source UART to exercise the duplex and uart2 defaults.
+    let forward = ["src", "relay"];
+    let reverse = ["relay", "src"];
+    assert!(received(forward, "node_b_uart: uart1", (true, true)) > 0);
+    assert!(received(reverse, "node_a_uart: uart1, direction: both", (true, true)) > 0);
+    for (direction, flags) in [("a_to_b", (true, false)), ("b_to_a", (false, true))] {
+        let ab = format!("node_b_uart: uart1, direction: {direction}");
+        let ba = format!("node_a_uart: uart1, direction: {direction}");
+        assert_eq!(received(forward, &ab, flags) > 0, flags.0, "{ab}");
+        assert_eq!(received(reverse, &ba, flags) > 0, flags.1, "{ba}");
+    }
+}
+
+#[test]
+fn uart_cross_link_cannot_claim_a_timed_uart() {
+    let timed = "  - type: uart_network\n    nodes: [src, relay]\n    config: {topology: chain}";
+    // Only src.uart2 overlaps. The relay defaults to uart2 on the cross-link.
+    let cross = "  - type: uart_cross_link\n    nodes: [src, relay]";
+    for links in [format!("{timed}\n{cross}"), format!("{cross}\n{timed}")] {
+        let err = source_and_relay(&links).err().expect("overlap must fail");
+        assert!(
+            err.to_string()
+                .contains("src.uart2 is already on uart_network"),
+            "{err:#}"
+        );
+    }
+
+    let disjoint = format!("{timed}\n{cross}\n    config: {{node_a_uart: uart1}}");
+    let world = source_and_relay(&disjoint).expect("distinct UARTs can coexist");
+    assert_eq!(world.uart_links().len(), 1);
+    assert_eq!(world.uart_network().unwrap().link_count(), 1);
 }

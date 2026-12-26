@@ -576,6 +576,12 @@
     },
     {
       "assertion": {
+        "fidelity_clean": true
+      },
+      "passed": true
+    },
+    {
+      "assertion": {
         "expected_stop_reason": "max_steps"
       },
       "passed": true
@@ -608,13 +614,17 @@
     "pending_exceptions_hi": [
       0,
       0,
+      0,
+      0,
+      0,
+      0,
       0
     ],
     "vtor": 134217728,
     "waiting_for_event": false,
     "event_register": true
   },
-  "firmware_hash": "8c290845b26f42bd6d37fbf9849868c29e9e5a7e887fea9e8013004f52234e9c",
+  "firmware_hash": "58eecae28cb87352b98ebdb230711740d596bd92555a2b339c6ff776bd6ae5a1",
   "config": {
     "firmware": "examples/renode-onboarding/../../target/thumbv7m-none-eabi/release/firmware-f103-i2c-demo",
     "system": "examples/renode-onboarding/../../configs/systems/onboarding/stm32f103.yaml",
@@ -898,13 +908,6 @@
   },
   "fidelity": [
     {
-      "kind": "undecoded_instruction",
-      "opcode": "0xde00",
-      "first_pc": "0x800025c",
-      "count": 2,
-      "detail": "undecoded T16"
-    },
-    {
       "kind": "unpowered_rail_assumed",
       "address": "0x0",
       "first_pc": "0x0",
@@ -949,7 +952,7 @@
     "caller": {
       "function": "firmware_f103_i2c_demo::smoke_usagefault_and_hardfault_escalation",
       "file": "/data/worktrees/legacy-migrated/labwired-renode/crates/firmware-f103-i2c-demo/src/main.rs",
-      "line": 2328
+      "line": 2329
     },
     "registers": {
       "hfsr": "0x00000000",
@@ -1300,7 +1303,7 @@
         "end_cycle": 71000
       },
       {
-        "text": "SR2=00000000",
+        "text": "SR2=00000003",
         "cycle_lo": 61000,
         "cycle": 71000,
         "end_cycle": 71000

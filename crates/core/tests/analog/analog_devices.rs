@@ -5527,17 +5527,61 @@ mod analog {
     /// An ideal voltage source connected straight across a junction with no
     /// series resistance is not a hard circuit, it is an impossible one: the
     /// junction conductance runs away and the matrix loses its pivot. That has
-    /// to be the named `Singular` error rather than a runaway current the trace
-    /// shows as a plausible number.
+    /// to be a named error rather than a runaway current the trace shows as a
+    /// plausible number, and the error must name the junction's node, not send
+    /// the user looking for a floating node the circuit does not have.
     #[test]
-    fn an_ideal_source_straight_across_a_junction_is_reported_as_singular() {
+    fn an_ideal_source_straight_across_a_junction_is_reported_as_runaway() {
         let circuit = parse_netlist("V1 in 0 dc 5\nQ1 in in 0 NPN\n").expect("parses");
         let error = Solver::new(circuit, Integration::BackwardEuler)
             .expect_err("a source hard across a junction has no solution");
+        match &error {
+            AnalogError::RunawayConductance { node, siemens } => {
+                assert_eq!(node, "in");
+                assert!(*siemens > 1e30, "{siemens} S");
+            }
+            other => panic!("expected RunawayConductance, got {other}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains("node `in`"), "{message}");
+        assert!(!message.contains("floating"), "{message}");
+    }
+
+    /// A large legitimate conductance elsewhere must not turn a real floating
+    /// node into a runaway report: a 1e-18 Ω link is 1e18 S, over the runaway
+    /// bound, but node `c` still has no DC path and is the actual fault.
+    #[test]
+    fn a_floating_node_beside_a_tiny_resistor_is_still_singular() {
+        let circuit =
+            parse_netlist("V1 a 0 dc 5\nR1 a b 1e-18\nR2 b 0 1k\nR3 c d 1k\n").expect("parses");
+        let error = Solver::new(circuit, Integration::BackwardEuler).expect_err("node c floats");
         assert!(
             matches!(error, AnalogError::Singular { .. }),
-            "expected a Singular error, got {error}"
+            "expected Singular, got {error}"
         );
+    }
+
+    /// The same overdrive through a JFET gate, from an example deck: up to
+    /// 2 V the gate junction still solves; at 2.6 V its conductance (~2e31 S)
+    /// takes the pivot, and the error names the gate.
+    #[test]
+    fn an_overdriven_jfet_gate_is_reported_as_runaway_at_the_gate() {
+        let netlist = "Vdd supply 0 dc 3.3\n\
+                       Rload supply drain 1k\n\
+                       Vgate gate 0 dc 0\n\
+                       J1 drain gate 0 NJF_TEST\n\
+                       .model NJF_TEST NJF(VTO=-2 BETA=500u LAMBDA=0.025 B=0.8 PB=1 IS=1e-14)\n";
+        let solve = |volts: f64| {
+            let mut solver = build(netlist);
+            let index = solver.voltage_source_index("Vgate").expect("Vgate");
+            solver.set_voltage_source(index, volts);
+            solver.solve_operating_point()
+        };
+        solve(2.0).expect("a 2 V gate still has an operating point");
+        match solve(2.6).expect_err("a 2.6 V ideal gate drive has none") {
+            AnalogError::RunawayConductance { node, .. } => assert_eq!(node, "gate"),
+            other => panic!("expected RunawayConductance, got {other}"),
+        }
     }
 
     /// Failure to converge is a coded error that names the step, not a `NaN`
@@ -5569,9 +5613,10 @@ mod analog {
     }
 
     #[test]
-    fn nonconvergence_reports_the_last_iteration_residual() {
-        // A stiff, poorly conditioned network remains inconclusive; its error
-        // must name the actual last change, not a fabricated zero residual.
+    fn a_stiff_floating_network_retains_its_zero_current_operating_point() {
+        // Absolute-variable stamping previously stalled in this network.
+        // Centering the solve preserves its zero-current equilibrium instead
+        // of rejecting it because milliohm terms cancel at a common voltage.
         let netlist = r#"V1 n1 0 dc 3.7
 R2 n2 n3 23.7943m
 R3 n4 n5 98.295m
@@ -5602,14 +5647,61 @@ R26 n7 n36 100k
 S27 n37 n4 n38 ron=25 roff=1e12
 "#;
         let circuit = parse_netlist(netlist).expect("network parses");
-        match Solver::new(circuit, Integration::BackwardEuler) {
-            Err(AnalogError::NoConvergence { delta, .. }) => {
+        let solver = Solver::new(circuit, Integration::BackwardEuler)
+            .expect("the zero-current equilibrium satisfies the circuit equations");
+        for name in ["n1", "n6", "n7", "n12", "n13", "n14", "n36"] {
+            let value = solver.node_voltage(solver.circuit().node(name).unwrap());
+            assert!((value - 3.7).abs() < 1e-12, "{name}: {value:.17e}");
+        }
+        assert!(source_current(&solver, "V1").abs() < 1e-15);
+        for resistor in &solver.circuit().resistors {
+            let current = (solver.node_voltage(resistor.a) - solver.node_voltage(resistor.b))
+                / resistor.resistance_ohms();
+            assert!(
+                current.is_finite() && current.abs() < 1e-15,
+                "{}: {current:.17e}",
+                resistor.name
+            );
+        }
+        assert!(solver.diode_current(0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn nonconvergence_reports_the_last_iteration_residual() {
+        // A clipped feedback output cycles between its two current limits
+        // after leaving saturation. This remains genuinely inconclusive for
+        // Newton, even when matrix cancellation is removed.
+        let mut circuit =
+            parse_netlist("Vbias in 0 dc 2\nEdrive drive 0 in out 100\nRload out 0 1k\n").unwrap();
+        circuit
+            .output_current_limits
+            .push(labwired_core::analog::netlist::OutputCurrentLimit {
+                name: "limit".into(),
+                drive: circuit.node("drive").unwrap(),
+                output: circuit.node("out").unwrap(),
+                rout: 1.0,
+                ilim: 0.001,
+            });
+        let mut solver = Solver::new(circuit, Integration::BackwardEuler).unwrap();
+        let bias = solver.voltage_source_index("Vbias").unwrap();
+        solver.set_voltage_source(bias, 0.1);
+        match solver.advance(1e-6) {
+            Err(AnalogError::NoConvergence {
+                step,
+                iterations,
+                unknown,
+                delta,
+                ..
+            }) => {
+                assert_eq!(step, Some(0));
+                assert_eq!(iterations, 100);
+                assert_eq!(unknown, "v(out)");
                 assert!(
-                    delta.is_finite() && delta > 0.0,
-                    "last Newton residual: {delta}"
+                    (delta - 2.0).abs() < 1e-12,
+                    "last actual Newton change: {delta}"
                 );
             }
-            other => panic!("expected nonconvergence, got {other:?}"),
+            other => panic!("expected inconclusive clipped feedback, got {other:?}"),
         }
     }
 

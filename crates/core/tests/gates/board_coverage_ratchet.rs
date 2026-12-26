@@ -566,6 +566,10 @@ fn every_shipped_descriptor_is_ratcheted() {
     // Chip descriptors that exist in configs/chips but are NOT in the canonical
     // shipped catalog (bundled-configs.ts). They are intentionally not ratcheted.
     const NOT_SHIPPED: &[&str] = &[
+        // Standalone AVR core profiles without bundled catalog boards.
+        "atmega644p",
+        "atmega168",
+        "atmega1284p",
         // ATmega328PB has a CPU-level USART1/PB5 smoke but no catalog board,
         // package-pad map, or executing-fidelity differential yet.
         "atmega328pb",
@@ -638,7 +642,10 @@ fn every_shipped_descriptor_is_ratcheted() {
         "esp32c2",
         "esp32s3-zero",                // board variant of esp32s3 (covered by esp32s3)
         "esp32s3-devkitc-1-n16r8-adc", // narrow N16R8 ADC profile of esp32s3
-        "stm32f401cdu6",               // BlackPill variant of stm32f401 (covered by stm32f401)
+        // Adafruit Feather ESP32-S3 board profile; same silicon as esp32s3.
+        // Its board-specific RMT/NeoPixel smoke runs in the onboarding lane.
+        "esp32s3-feather-4m",
+        "stm32f401cdu6", // BlackPill variant of stm32f401 (covered by stm32f401)
         // ESP32-S2 (Xtensa LX7) on its genuine mask ROM: stock Arduino-ESP32
         // runs in the Arduino matrix (`esp32s2` row) and
         // tests/esp/esp32s2_arduino_boot.rs; no Playground catalog board or
@@ -893,6 +900,8 @@ fn every_shipped_descriptor_is_ratcheted() {
         // silicon register oracle, CMU/TIMER0 are stubs. Promote when an
         // executing-fidelity differential exists.
         "efr32mg26",
+        "efr32mg24",
+        "sixg301",
         // The five maker-five descriptors (#1124). All five carry a UART/LED
         // smoke survival case and a config-build gate, and nothing else: no
         // executing-fidelity differential (no walk-vs-scheduler, no silicon
@@ -978,11 +987,24 @@ fn every_shipped_descriptor_is_ratcheted() {
         // SPI or DMA). Booted by committed ELFs. No catalog board, no silicon
         // oracle, no differential.
         "ch32v006k8u6",
-        // CH32V203C8T6: RV32IMAC descriptor with F1-layout RCC, GPIO A..D and
-        // polled USART1/USART2 TX (no PFIC, timers, ADC, I2C, SPI, CAN or
-        // USB). Booted by committed ELFs. No catalog board, no silicon oracle,
-        // no differential.
+        // CH32V203C8T6: RV32IMAC descriptor with F1-layout RCC, GPIO A..D,
+        // polled USART1/USART2 TX, USART1/2 RXNE vectors to PFIC IRQs 53/54,
+        // EXTI vectors to the PFIC, SPI1/SPI2 with F1-layout DMA1
+        // (per-channel PFIC IRQs 27..33), TIM1..TIM4 counting and
+        // interrupts (PFIC IRQs 40..46, no pads), F1-layout ADC1/ADC2
+        // (shared PFIC IRQ 34), and F1-layout I2C1/I2C2 masters (PFIC IRQs
+        // 47..50). No CAN or USB.
+        // Booted by committed ELFs. No catalog board, no silicon oracle, no
+        // differential.
         "ch32v203c8t6",
+        // CH32V307VCT6: QingKe V4F (RV32IMAFC) descriptor, first slice:
+        // F1-layout RCC, GPIO A..E, USART1, the V4 SysTick, the debug
+        // printf channel and F1-layout ADC1/ADC2 (shared PFIC IRQ 34, the
+        // generic NTC/diode decks convert through ADC1). Booted by committed ch32fun ELFs; the RV32F
+        // results are compared with a host-built reference. The
+        // CH32V307V-EVT-R1 system profile exposes its jumper-connected LEDs.
+        // No silicon oracle or differential.
+        "ch32v307vct6",
         // CH32V003 package variants (F4U6 QFN20, A4M6 SOP16, J4M6 SOP8): the
         // F4P6 descriptor with its own package bonding, booted by the same
         // fixtures (J4M6 blinks PC4). No catalog board, no silicon oracle,
@@ -990,20 +1012,32 @@ fn every_shipped_descriptor_is_ratcheted() {
         "ch32v003f4u6",
         "ch32v003a4m6",
         "ch32v003j4m6",
-        // ESP32-H2/C5/P4/S2 UART0-only board profiles; C61 also checks the
-        // GPIO4 output-register head. Each has a descriptor, system manifest,
-        // and committed board smoke, but no bundled-configs.ts catalog board,
+        // ESP32-H2/C5/P4/S2 narrow UART0 board profiles; C61 also checks the
+        // GPIO4 output-register head, and the H2 converts the generic
+        // NTC/diode decks through APB_SARADC ADC1 (GPIO1..GPIO5). Each has a
+        // descriptor, system manifest and committed board smoke, but no
+        // bundled-configs.ts catalog board,
         // silicon oracle, or executing-fidelity differential.
         "esp32h2",
         "esp32c5",
-        // ESP32-C2 (ESP8684H4X) bare-ELF slice: UART0, GPIO, SYSTIMER and
-        // TIMG0 on the C3 engines (offset-identical in esp-idf v5.3). Booted
-        // by a committed ELF. No catalog board, no silicon oracle, no
-        // differential.
+        // ESP32-C2 (ESP8684H4X) bare-ELF slice: UART0, GPIO, SYSTIMER,
+        // TIMG0 and the APB_SARADC one-shot path (ADC1 on GPIO0..GPIO4, the
+        // generic NTC/diode decks) on the C3 engines (offset-identical in
+        // esp-idf v5.3). Booted by a committed ELF. No catalog board, no
+        // silicon oracle, no differential.
         "esp32c2",
         "esp32c61",
+        // ESP32-S31 HP cores: boots the unmodified esp-mosaico-bsp
+        // button_led_test on the out-of-tree rev0 ROM (esp32s31_mosaico).
+        // No committed firmware, catalog board, silicon oracle or differential.
+        "esp32s31",
         "esp32p4",
         "esp32s2",
+        // ESP8266EX (Xtensa LX106 CALL0 profile, 4 MiB SPI flash + ROM thunks).
+        // Modeled with GPIO/GPIO16, UART0/1, FRC1/FRC2, HSPI, persistent flash
+        // EEPROM and Arduino-ESP8266 boot (examples/esp8266-blinds-arduino +
+        // tests/esp8266_lx106.rs). No physical-silicon differential yet.
+        "esp8266",
         // nRF54L05 / nRF54L10 application-core subsets (#1865). Each reuses
         // UARTE20, GPIO P0/P1/P2, SysTick and TIMER10 from the nRF54L15 model
         // and has a committed-fixture smoke (examples/nrf54l05-l10) that

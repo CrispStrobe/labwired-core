@@ -48,6 +48,7 @@ pub fn try_build(canonical_type: &str, p_cfg: &PeripheralConfig) -> Option<Box<d
             p_cfg.irq.unwrap_or(i2c::ESP32S2_I2C0_INTR_SOURCE_ID),
         )),
         "esp32_gpio" | "gpio_esp32" => Box::new(gpio::Esp32Gpio::new()),
+        "esp32_io_mux" => Box::new(io_mux::Esp32IoMux::new()),
         "esp32_dport" => Box::new(dport::Dport::new()),
         "esp32_sha" => Box::new(sha::Sha::new()),
         "esp32_rtc_cntl" => Box::new(rtc_cntl::RtcCntl::new()),
@@ -73,7 +74,10 @@ pub fn try_build(canonical_type: &str, p_cfg: &PeripheralConfig) -> Option<Box<d
         "esp32_efuse" => Box::new(efuse::Efuse::new()),
         "esp32_syscon" => Box::new(syscon::Syscon::new()),
         "esp32_ledc" => Box::new(ledc::Ledc::new(base)),
-        "esp32_twai" => Box::new(twai::Esp32Twai::new()),
+        // ETS_CAN_INTR_SOURCE = 45; the shared SJA1000 model, classic variant.
+        "esp32_twai" => Box::new(twai::Esp32Twai::new_esp32(
+            p_cfg.irq.unwrap_or(twai::ETS_CAN_INTR_SOURCE),
+        )),
         "esp32_mcpwm" => Box::new(mcpwm::Mcpwm::new(base)),
         "esp32_pcnt" => Box::new(pcnt::Esp32Pcnt::new()),
         "esp32_sdio" => Box::new(sdio_stub::HostSlc::new()),
@@ -96,6 +100,7 @@ pub const SUPPORTED_TYPES: &[&str] = &[
     "esp32_spi",
     "esp32_sar_adc",
     "esp32_i2c",
+    "esp32_io_mux",
     "esp32_gpio",
     "esp32_dport",
     "esp32_sha",

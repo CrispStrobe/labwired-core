@@ -134,6 +134,7 @@ members = [
     "crates/firmware-efr32mg26-smoke",
     "crates/firmware-efr32xg26-smoke",
     "crates/firmware-efr32mg24-smoke",
+    "crates/firmware-sixg301-smoke",
     "crates/firmware-efr32xg22-smoke",
     "crates/firmware-efr32mg12-smoke",
     "crates/firmware-efr32mg13-smoke",
@@ -277,7 +278,7 @@ exclude = [
 default-members = ["crates/cli", "crates/core", "crates/core/physics", "crates/dap", "crates/loader", "crates/labwired-fuzz"]
 
 [workspace.package]
-version = "0.26.0"
+version = "0.28.0"
 edition = "2021"
 authors = ["Andrii Shylenko"]
 license = "MIT"

@@ -13,9 +13,9 @@ models:
 - crates/core/src/peripherals/esp32/timg.rs
 - crates/core/src/peripherals/esp_uart.rs
 - crates/core/src/peripherals/esp_systimer.rs
-- crates/core/src/peripherals/esp32s3/twai.rs
 - configs/chips/esp32c3.yaml
 - configs/peripherals/esp32c3
+- crates/core/src/peripherals/esp_twai.rs
 note: Reset-state oracle, not behavioural. ~40 peripherals declared (NOT 6 as the prose doc says).
 offline_tests:
 - esp32c3_reset_conformance::esp32c3_reset_values_match_silicon (87 regs; 366/423 overlap matched silicon)

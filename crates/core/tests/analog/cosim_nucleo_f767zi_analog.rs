@@ -15,14 +15,14 @@ use labwired_core::{Bus, DebugControl, Machine};
 use std::path::Path;
 
 const RCC_BASE: u64 = 0x4002_3800;
-const ADC1_BASE: u64 = 0x4001_2000;
+pub(super) const ADC1_BASE: u64 = 0x4001_2000;
 
-fn ntc_resistance_ohms(temperature_c: f64) -> f64 {
+pub(super) fn ntc_resistance_ohms(temperature_c: f64) -> f64 {
     10_000.0 * (3950.0 * (1.0 / (temperature_c + 273.15) - 1.0 / 298.15)).exp()
 }
 
 /// Independent Shockley load line, including the diode's series resistance.
-fn diode_load_line_voltage() -> f64 {
+pub(super) fn diode_load_line_voltage() -> f64 {
     const SUPPLY_V: f64 = 3.3;
     const LIMIT_OHMS: f64 = 1_000.0;
     const DIODE_IS_A: f64 = 2.52e-9;
@@ -48,7 +48,7 @@ fn diode_load_line_voltage() -> f64 {
     junction_v + current_at_junction_voltage(junction_v) * DIODE_RS_OHMS
 }
 
-fn signal_voltage(session: &CosimSession, path: &str) -> f64 {
+pub(super) fn signal_voltage(session: &CosimSession, path: &str) -> f64 {
     match session.signals().get(path) {
         Some(CosimSignalValue::F64(volts)) => *volts,
         other => panic!("expected solved voltage at {path}, got {other:?}"),
@@ -60,7 +60,11 @@ fn signal_voltage(session: &CosimSession, path: &str) -> f64 {
 /// the workspace build) an ADC conversion completes through a scheduled event
 /// that only the Machine boundary drains; a bare `tick_peripherals_fully` never
 /// delivers it, so the conversion would not finish in that build.
-fn board_machine(mut bus: SystemBus, force_walk: bool) -> Machine<CortexM> {
+pub(super) fn board_machine(bus: SystemBus) -> Machine<CortexM> {
+    board_machine_with_walk(bus, false)
+}
+
+fn board_machine_with_walk(mut bus: SystemBus, force_walk: bool) -> Machine<CortexM> {
     if force_walk {
         let adc_idx = bus.find_peripheral_index_by_name("adc1").expect("ADC1");
         assert!(
@@ -85,31 +89,42 @@ fn board_machine(mut bus: SystemBus, force_walk: bool) -> Machine<CortexM> {
 /// Perform the selected one-shot through the same F4 register interface firmware uses.
 fn stm32f4_adc_convert(machine: &mut Machine<CortexM>, channel: u8) -> u32 {
     const ADC1EN: u32 = 1 << 8;
+    stm32f4_adc_convert_at(machine, ADC1_BASE, ADC1EN, channel)
+}
+
+/// The same one-shot on the converter at `adc_base`, whose RCC_APB2ENR clock
+/// enable is `clock_enable` (ADC1EN bit 8, ADC2EN bit 9, ADC3EN bit 10).
+pub(super) fn stm32f4_adc_convert_at(
+    machine: &mut Machine<CortexM>,
+    adc_base: u64,
+    clock_enable: u32,
+    channel: u8,
+) -> u32 {
     const ADON: u32 = 1;
     const SWSTART: u32 = 1 << 30;
     const EOC: u32 = 1 << 1;
 
     let bus = &mut machine.bus;
     let apb2enr = bus.read_u32(RCC_BASE + 0x44).expect("read RCC APB2ENR");
-    bus.write_u32(RCC_BASE + 0x44, apb2enr | ADC1EN)
-        .expect("enable ADC1 clock");
-    bus.write_u32(ADC1_BASE + 0x34, u32::from(channel))
+    bus.write_u32(RCC_BASE + 0x44, apb2enr | clock_enable)
+        .expect("enable the ADC clock");
+    bus.write_u32(adc_base + 0x34, u32::from(channel))
         .expect("select SQR3 SQ1 channel");
-    bus.write_u32(ADC1_BASE + 0x08, ADON)
-        .expect("power up ADC1");
-    bus.write_u32(ADC1_BASE + 0x08, ADON | SWSTART)
-        .expect("software-start ADC1 conversion");
+    bus.write_u32(adc_base + 0x08, ADON)
+        .expect("power up the ADC");
+    bus.write_u32(adc_base + 0x08, ADON | SWSTART)
+        .expect("software-start the ADC conversion");
     for _ in 0..15 {
         machine.run(Some(1)).expect("advance the guest one cycle");
     }
     let bus = &mut machine.bus;
-    let status = bus.read_u32(ADC1_BASE).expect("read ADC1 SR");
-    assert_ne!(status & EOC, 0, "ADC1 conversion completes with EOC set");
-    bus.read_u32(ADC1_BASE + 0x4c)
-        .expect("read firmware-visible ADC1 DR")
+    let status = bus.read_u32(adc_base).expect("read ADC SR");
+    assert_ne!(status & EOC, 0, "ADC conversion completes with EOC set");
+    bus.read_u32(adc_base + 0x4c)
+        .expect("read firmware-visible ADC DR")
 }
 
-fn expected_adc_count(voltage_v: f64) -> u16 {
+pub(super) fn expected_adc_count(voltage_v: f64) -> u16 {
     let millivolts = (voltage_v * 1000.0).round() as u32;
     (millivolts * 4095 / 3300).min(4095) as u16
 }
@@ -148,7 +163,7 @@ fn nucleo_f767zi_ntc_and_diode_netlists_reach_pa0_pa1_adc1_end_to_end() {
         assert_eq!(chip.analog_pins["PA0"].channel, 0);
         assert_eq!(chip.analog_pins["PA1"].channel, 1);
         let bus = SystemBus::from_config(&chip, &profile).expect("build NUCLEO-F767ZI bus");
-        let mut machine = board_machine(bus, force_walk);
+        let mut machine = board_machine_with_walk(bus, force_walk);
         let mut session = CosimSession::new(&profile.cosim_models, Path::new("."), &machine.bus)
             .expect("build analog co-simulation")
             .expect("fixture carries both analog devices");
@@ -287,7 +302,7 @@ fn nucleo_f767zi_zener_breakdown_reaches_pa5_adc1_alongside_unrelated_devices() 
         }
 
         let bus = SystemBus::from_config(&chip, &profile).expect("build NUCLEO-F767ZI bus");
-        let mut machine = board_machine(bus, force_walk);
+        let mut machine = board_machine_with_walk(bus, force_walk);
         let mut session = CosimSession::new(&profile.cosim_models, Path::new("."), &machine.bus)
             .expect("build analog co-simulation")
             .expect("fixture carries an NTC, forward diode, and reverse-breakdown diode");
@@ -399,7 +414,7 @@ fn nucleo_f767zi_mosfet_load_line_reaches_pa3_adc1_alongside_unrelated_devices()
         }
 
         let bus = SystemBus::from_config(&chip, &profile).expect("build NUCLEO-F767ZI bus");
-        let mut machine = board_machine(bus, force_walk);
+        let mut machine = board_machine_with_walk(bus, force_walk);
         let mut session = CosimSession::new(&profile.cosim_models, Path::new("."), &machine.bus)
             .expect("build analog co-simulation")
             .expect("fixture carries three unrelated analog devices");
@@ -543,7 +558,7 @@ fn nucleo_f767zi_bjt_load_line_reaches_pa2_adc1_alongside_ntc_and_diode() {
         }
 
         let bus = SystemBus::from_config(&chip, &profile).expect("build NUCLEO-F767ZI bus");
-        let mut machine = board_machine(bus, force_walk);
+        let mut machine = board_machine_with_walk(bus, force_walk);
         let mut session = CosimSession::new(&profile.cosim_models, Path::new("."), &machine.bus)
             .expect("build analog co-simulation")
             .expect("fixture carries NTC, diode, and BJT devices");
@@ -670,7 +685,7 @@ fn nucleo_f767zi_jfet_load_line_reaches_pa4_adc1_alongside_unrelated_devices() {
         }
 
         let bus = SystemBus::from_config(&chip, &profile).expect("build NUCLEO-F767ZI bus");
-        let mut machine = board_machine(bus, force_walk);
+        let mut machine = board_machine_with_walk(bus, force_walk);
         let mut session = CosimSession::new(&profile.cosim_models, Path::new("."), &machine.bus)
             .expect("build analog co-simulation")
             .expect("fixture carries NTC, diode, NMOS, and JFET devices");

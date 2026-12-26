@@ -32,9 +32,9 @@ Each chip's Tier-1 fixture is **real firmware** that drives these peripheral cla
 | `stm32l073` | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | · | 🟢 | 🟢 |  |  | **11** |
 | `stm32l476` | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | · | 🟢 | 🟢 |  |  | **11** |
 | `stm32wb55` | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |  |  | **12** |
-| `stm32wba52` | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | · | 🟢 | 🟢 | 🟢 |  |  | **11** |
+| `stm32wba52` | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |  |  | **12** |
 
-> **223 rubric cells are driven by real firmware** across 21 chips; 11 are modeled-but-unrecorded (see below). Most chips drive 9–13 of the common peripheral classes — the STM32 family included.
+> **224 rubric cells are driven by real firmware** across 21 chips; 11 are modeled-but-unrecorded (see below). Most chips drive 9–13 of the common peripheral classes — the STM32 family included.
 
 **Unrecorded rubric cells (modeled, fixture does not drive them):** `esp32`/rtc, `esp32c3`/clock, `esp32c3`/dma, `esp32s3`/spi, `esp32s3`/adc, `rp2040`/dma, `stm32f407`/dma, `stm32f407`/irq, `stm32f407`/pwm, `stm32f411`/dma, `stm32h735`/adc.
 
@@ -107,6 +107,10 @@ _Narrow ESP32-DevKitC-32E onboarding profile (GPIO23, UART0, I2C0). docs/receipt
 
 _Narrow ESP32-DevKitC-32E onboarding profile that routes UART1 TX to J3 pin 12 / GPIO16. Committed evidence at examples/esp32-devkitc-32e-uart1/evidence/run shows examples/esp32-devkitc-32e-uart1/uart1-smoke.yaml passed 3/3: UART0 printed ESP32_DEVKITC32E_UART1_TX_OK, GPIO16 (UART1 TX) saw at least 32 edges from Serial1 printing UUUUUUUU, and the run stopped at max_steps. Firmware is PlatformIO-built via scripts/build-esp32-devkitc-32e-uart1-smoke.sh, not a committed ELF; no required CI lane runs this script. No beyond-rubric block is listed for this slice._
 
+### `esp8266`
+
+_No beyond-rubric content is claimed. ESP8266EX runs CALL0 Xtensa LX106 firmware on the shared Xtensa core with GPIO/GPIO16, UART0/1, FRC1/FRC2 timers, SPI/Wire, ROM thunks, and persistent 4 MiB SPI flash (EEPROM sector survives ESP.restart()). Verified locally via examples/esp8266-blinds-arduino (10/10 CLI assertions + 2 failing negative controls) and crates/core/tests/esp8266_lx106.rs (14 tests). TOUT/A0 has an ideal 10-bit, 0–1 V register model tested on the bus. ADC timing, VDD33 measurement, watchdog expiry and Wi-Fi radio are unmodeled._
+
 ### `nrf52840`
 
 _TWIM/PWM are firmware-proven via the rubric fixture; the PR-gated OBD2 scanner e2e drives the RADIO TXEN/READY/START/END handshake (asserts ble_tx > 0), and the #[ignore]d proximity e2e adds an on-demand radio path. The Zephyr BME280 temperature read runs in an external west build._
@@ -172,7 +176,11 @@ _No tier-1 fixture or hosted model-verification gate. The PR-gated vendor test r
 
 ### `ch32v203c8t6`
 
-_No tier-1 fixture or hosted model-verification gate. The PR-gated vendor test runs a committed RV32IMAC ELF that blinks PC13 through GPIOC_CFGHR (negative control: PC0 stays idle), and a second ELF that checks MUL/DIVU/AMOADD.W results and then prints an exact string on USART1 (PA9); a negative control moves the USART1 clock gate and requires silence. A DS0 Table 2-1 test pins memory, clock and the 37 LQFP48 GPIOs. A third PR-gated run executes unmodified ch32fun systick_irq on the QingKe V4B core: SysTick_Handler through PFIC interrupt 12 advances the 64-bit CMP once per counted millisecond, and the WCH-LinkE debug printf transcript is asserted. A fourth runs unmodified ch32fun exti_blink: a PA1 press, release, press reaches EXTI1_IRQHandler through PFIC interrupt 23 and toggles PA10 twice (negative control: the STM32F1 EXTI vectors leave PA10 unchanged and INTFR set). This local simulator evidence does not cover timers, ADC, I2C, SPI, CAN, USB or PFIC nesting, and is not hosted model_verified or hardware confirmation._
+_No tier-1 fixture or hosted model-verification gate. The PR-gated vendor test runs a committed RV32IMAC ELF that blinks PC13 through GPIOC_CFGHR (negative control: PC0 stays idle), and a second ELF that checks MUL/DIVU/AMOADD.W results and then prints an exact string on USART1 (PA9); a negative control moves the USART1 clock gate and requires silence. A DS0 Table 2-1 test pins memory, clock and the 37 LQFP48 GPIOs. A third PR-gated run executes unmodified ch32fun systick_irq on the QingKe V4B core: SysTick_Handler through PFIC interrupt 12 advances the 64-bit CMP once per counted millisecond, and the WCH-LinkE debug printf transcript is asserted. A fourth runs unmodified ch32fun exti_blink: a PA1 press, release, press reaches EXTI1_IRQHandler through PFIC interrupt 23 and toggles PA10 twice (negative control: the STM32F1 EXTI vectors leave PA10 unchanged and INTFR set). Later PR-gated smokes cover the USART1 RX interrupt, SPI2 TX on DMA1, TIM1..TIM4 interrupts, TIM3 PWM and TIM2 capture on the pads, ADC1/ADC2 and I2C1/I2C2 BME280 reads. The WeAct BluePill Plus board profile (examples/weact-bluepill-plus-ch32v203) runs a clean-room rewrite of the WeAct template: USART1 banner, PB2 LED at 250 ms and 100 ms after a PA0 KEY press, measured from the PB2 edges (negative control: no press, rate stays 250 ms). This local simulator evidence does not cover CAN, USB, the V20x PLL x18 or PFIC nesting, and is not hosted model_verified or hardware confirmation._
+
+### `ch32v307vct6`
+
+_No tier-1 fixture or hosted model-verification gate. First slice of the part: QingKe V4F core with RV32F, F1-layout RCC, GPIO A..E, USART1, the V4 SysTick and the WCH-LinkE debug printf channel. The PR-gated vendor test runs a committed ch32fun ELF (fpu_math.c) that does single-precision arithmetic in main and in the SysTick handler (PFIC interrupt 12) and prints 23 lines of IEEE 754 bit patterns on USART1 (PA9); the test requires the stream to equal the output of the same C file built for the host, and a negative control on the V4B core requires the first F instruction to fail. A DS0 Table 2-1-1 test pins memory sizes and the 80-GPIO LQFP100 pin set. Unmodified ch32fun examples_v30x blink and debugprintfdemo pass as CLI smokes with committed logs. The CH32V307V-EVT-R1 system profile maps its jumper-connected, active-low LED1/LED2 to PD0/PD1; a committed ch32fun smoke toggles LED1 on PD0 and requires two GPIO edges. Ethernet, USB, and every other V307 peripheral are absent from the descriptor._
 
 ### `ch32v003f4u6`
 
@@ -192,15 +200,16 @@ _SOP8 package of the ch32v003f4p6 die. No tier-1 fixture or hosted model-verific
 
 ### `nrf5340`
 
-_No tier1 fixture. Unmodified Zephyr v3.7 hello_world boots end-to-end through CLOCK/UARTE0/RTC1. TWIM1 is a behavioural EasyDMA model; the PR-gated nrf5340_clock_boot test attaches the declarative BMI270 model and reads CHIP_ID 0x24 with a repeated-START transaction. Nine peripheral blocks remain benign boot stubs._
+_No tier1 fixture. Unmodified Zephyr v3.7 hello_world boots end-to-end through CLOCK/UARTE0/RTC1. TWIM1 is a behavioural EasyDMA model; nrf5340_clock_boot reads BMI270 CHIP_ID 0x24 over EasyDMA, nrf5340_ficr checks the vendor SVD FICR register file, nrf5340_gpiote checks GPIOTE task-to-GPIO0.IN readback, and nrf5340_uicr checks the erased UICR register file. Five other windows are bounded zero stubs. IPC_S is correctly identified at 0x5002A000; Zephyr writes RECEIVE_CNF[10] at 0x5002A5B8, but IPC channel/event/IRQ and network-core behavior are not modeled. FPU_S is an alternate SVD view of DCNF_S at 0x50000000; the fabricated reserved 0x50002000 window is unmapped, and the Zephyr boot passes without it. CPU-side CTRL-AP remains a zero stub because Zephyr writes APPROTECT.DISABLE at 0x50006544; access-protection/key and debugger-mailbox behavior are not modeled._
 
 **Functional device/protocol reads** (real driver, decoded value):
 - Unmodified Zephyr v3.7 hello_world boots + prints over UARTE0 EasyDMA — `nrf5340-zephyr` · firmware_survival::test_nrf5340_zephyr_survival (PR gate)
 
-**Advanced peripherals — unit-tested only** (no firmware drives them): `GPIO`, `TIMER0-2`, `RTC0`, `TWIM1 + BMI270 CHIP_ID EasyDMA transaction`
+**Advanced peripherals — unit-tested only** (no firmware drives them): `GPIO`, `TIMER0-2`, `RTC0`, `TWIM1 + BMI270 CHIP_ID EasyDMA transaction`, `SAADC AIN0/AIN1 EasyDMA scan of solved netlist voltages`, `FICR INFO.PART + flash geometry`, `GPIOTE0 TASKS_SET0 → GPIO0.IN`, `UICR erased APPROTECT/ERASEPROTECT + OTP/KEYSLOT`
 
 **Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
-- `DCNF/FPU/CACHE/SPU/OSC_REG/CTRLAP/GPIOTE0/DPPIC/FICR` (nrf5340_*_stub) — STRUCTURAL: SystemInit pokes them once at boot and never polls them again, so a register stub is byte-faithful for the hello_world boot path.
+- `DCNF/CACHE/SPU/OSC_REG/IPC_S` (nrf5340_*_stub) — STRUCTURAL: these five windows remain bounded zero-answering stubs. Zephyr writes IPC_S.RECEIVE_CNF[10] at 0x5002A5B8; the address-only IPC stub permits the banner path, but channel delivery, event/IRQ routing, GPMEM state, and network-core communication are not modeled. FPU_S aliases DCNF_S at 0x50000000 in the vendor SVD; no separate MMIO window is declared, and the fabricated 0x50002000 window is intentionally unmapped after the Zephyr boot passed without it. GPIOTE0 uses the shared Nordic task/event model for task-to-GPIO input-latch readback (external pad routing is not asserted), FICR is declarative from the vendor SVD, UICR is the SVD register file in its erased state (NVMC write gating not modelled), and DPPIC models its channel-enable subset.
+- `CTRL-AP.APPROTECT.DISABLE` (nrf5340_ctrlap_stub; Zephyr write at 0x50006544) — STRUCTURAL: the CPU-side CTRL-AP window is kept mapped because unmodified Zephyr writes one byte there during startup. The zero stub drops the write; key matching, UICR protection effects, ERASEALL, and debugger mailboxes are not modeled. Omitting the window faults before the UART banner; see the CTRL-AP omission negative control.
 
 ### `nrf54l05`
 
@@ -212,16 +221,18 @@ _Minimal nRF54L10 application-core smoke using real RRAM and SRAM geometry, UART
 
 ### `nrf54l15`
 
-_No tier1 fixture. Unmodified Zephyr v4.4 hello_world boots end-to-end (nRF54L CLOCK/LFCLK, GRTC kernel tick, TAMPC approtect gate, RRAM-mapped UARTE20 EasyDMA) and the PR-gated smart-ring probe reads four I2C sensor IDs. Beyond the rubric TEMP/EGU/GPIOTE are unit-tested models no firmware drives; TAMPC/RRAMC/regulators/UICR/DPPIC are zero-filled stub windows the boot path pokes but never polls; FICR is an SVD register file._
+_No tier1 fixture. Unmodified Zephyr v4.4 hello_world boots end-to-end (nRF54L CLOCK/LFCLK, GRTC kernel tick, TAMPC approtect gate, RRAM-mapped UARTE20 EasyDMA), the PR-gated smart-ring probe reads four I2C sensor IDs, and unmodified Zephyr v4.4.0 soc_flash_nrf writes 128 bytes to RRAM through the RRAMC write-enable gate and reads them back. Beyond the rubric TEMP/EGU/GPIOTE are unit-tested models no firmware drives; TAMPC/regulators/DPPIC are zero-filled stub windows the boot path pokes but never polls; FICR and UICR are SVD register files. Blank UICR words read erased, but its RRAM write-once behavior is not modelled. RRAMC models write gating and write-buffer state only: no latency, ERASEALL, region protection or IRQ line._
 
-**Advanced peripherals — unit-tested only** (no firmware drives them): `TEMP`, `EGU10`, `EGU20`, `GPIOTE20`, `GPIOTE30`
+**Functional device/protocol reads** (real driver, decoded value):
+- Internal RRAM storage — Zephyr soc_flash_nrf_rram driver sets RRAMC CONFIG.WEN, writes 128 bytes in eight buffered 16-byte blocks, commits and reads them back — `zephyr-soc-flash-nrf` · crates/core/tests/nrf/nrf54l15_rramc.rs (zephyr_soc_flash_sample_writes_and_reads_back_rram) (PR gate)
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `TEMP`, `EGU10`, `EGU20`, `GPIOTE20`, `GPIOTE30`, `SAADC AIN0/AIN1 EasyDMA scan of solved netlist voltages`
 
 **Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
 - `TAMPC` (configs/chips/nrf54l15.yaml:363 (nrf54l_tampc_stub)) — STRUCTURAL: SystemInit READS the protect-domain signal registers, and the MDK deliberately hangs the part on locked+high — zero is the only boot-safe answer. Read once, never polled.
-- `RRAMC` (configs/chips/nrf54l15.yaml:390 (nrf54l_rramc_stub)) — STRUCTURAL: firmware executes from RRAM and no boot path polls the controller for a settled value. Closable only by firmware that writes NVM at runtime — none does.
 - `REGULATORS` (configs/chips/nrf54l15.yaml:398 (nrf54l_regulators_stub)) — STRUCTURAL: DCDC/LDO selection is write-only on the boot path; nothing reads it back.
 - `FICR` (configs/chips/nrf54l15.yaml:476 (declarative peripherals/nrf54l15/ficr.yaml)) — STRUCTURAL: SVD register file, not zero-filled. INFO.PART/RAM/RRAM carry the SVD N54L15/K256/K1524 values; DEVICEID, trims and TRIMCNF read erased (0xFFFFFFFF). Zephyr reads the XOSC trims once at boot and never polls.
-- `UICR` (configs/chips/nrf54l15.yaml:429 (nrf54l_uicr_stub)) — STRUCTURAL: unprovisioned UICR reads zero, which the boot path accepts; APPROTECT provisioning is not modelled.
+- `UICR` (configs/chips/nrf54l15.yaml:501 (declarative peripherals/nrf54l15/global_uicr_s.yaml)) — STRUCTURAL: the vendor SVD's 417 blank register words read erased (0xFFFFFFFF); UICR RRAM write-once behavior is not modelled.
 - `DPPIC20/DPPIC30` (configs/chips/nrf54l15.yaml:407,413 (nrf54l_dppic_stub)) — CLOSABLE: event-routing fabric only — poked during peripheral init, never polled for a settled value, and no firmware routes events through DPPI.
 
 ### `nrf54lm20a`
@@ -247,6 +258,13 @@ _Richest Espressif rubric coverage: the tier-1 fixture drives all 12 of its decl
 ### `esp32h2`
 
 _No beyond-rubric H2 peripheral is exercised: the board smoke covers only the UART0 FIFO/console path. This narrow profile does not model mask ROM, the USB bridge, IO_MUX, WS2812/RMT, button/strap behavior, Bluetooth LE, IEEE 802.15.4, Thread, Zigbee, or the other H2 peripherals._
+
+### `esp32s31`
+
+_Espressif's unmodified esp-mosaico-bsp button_led_test boots on both HP harts from the real rev0 mask ROM (vendor ROM/app supplied out-of-tree; the local lane sets LABWIRED_ESP32S31_ROM and LABWIRED_MOSAICO_ELF). It reads eFuse USER_DATA, prints the board revision over UART0, and toggles GPIO3 from a GPIO7 level interrupt. Cache maintenance completes immediately; watchdogs, IO_MUX and clock/PMU init are register storage; PMP/PMA, radios and PIE execution are not modelled._
+
+**Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
+- `soc_init_regs` (crates/core/src/peripherals/esp32s31.rs) — CLOSABLE: cache LOCK/SYNC/PRELOAD, CPU PLL calibration, OCode and RTC calibration report done on the next read; clock tree, power domains and watchdog timeouts are not modelled.
 
 ### `esp32c5`
 
@@ -317,6 +335,10 @@ _Board variant of the esp32s3 die: same configure_xtensa_esp32s3 wiring and the 
 ### `esp32s3-devkitc-1-n16r8-adc`
 
 _Narrow DevKitC-1 v1.1 N16R8 board profile over the esp32s3 die, with no beyond-rubric content of its own: its register-level firmware starts one SENS ADC1 one-shot conversion on GPIO4 / ADC1_CH3 and asserts code 2047 for the centered 1650 mV input (the ADC rubric cell and the family shims stay as listed on the esp32s3 entry). The local analog model is deterministic; no noise, calibration or attenuation curve is modelled._
+
+### `esp32s3-feather-4m`
+
+_Narrow Adafruit ESP32-S3 Feather product 5477 profile over the shared esp32s3 model, with no beyond-rubric content claimed: the local fast-boot smoke asserts UART0 completion and decodes one red NeoPixel frame from RMT0 (examples/adafruit-feather-esp32s3/evidence/rgb); it does not exercise Arduino startup, PSRAM, the GPIO21 power gate, or physical board rails. The inherited family shims remain listed on the esp32s3 entry._
 
 ### `stm32f103`
 
@@ -530,7 +552,7 @@ _WeAct Black Pill. Its tier-1 fixture (PR-gated `firmware_survival::test_stm32f4
 
 ### `stm32f746`
 
-_Sim-derived F7 (no bench part) and no tier-1 target — absent from TIER1_TARGETS and tier1-matrix.json: the only firmware that runs is the bare-metal Discovery smoke, PR-gated as `firmware_survival::test_stm32f746_discovery_smoke_survival` and rebuilt by the nightly coverage-matrix cell (examples/stm32f7-discovery/uart-smoke.yaml, crate firmware-stm32f746-demo). It un-gates GPIOIEN/USART1EN, configures PI1, prints `OK` over USART1 and sets PI1 via BSRR; beyond that the descriptor adds only five zero-window stubs to the F4-shared RCC/GPIO/systick set. FMC/SDRAM, SAI, SDMMC, DCMI, RNG and GPIOJ/K are unmapped holes, not stubs._
+_Sim-derived F7 (no bench part) and no tier-1 target — absent from TIER1_TARGETS and tier1-matrix.json: the only firmware that runs is the bare-metal Discovery smoke, PR-gated as `firmware_survival::test_stm32f746_discovery_smoke_survival` and rebuilt by the nightly coverage-matrix cell (examples/stm32f7-discovery/uart-smoke.yaml, crate firmware-stm32f746-demo). It un-gates GPIOIEN/USART1EN, configures PI1, prints `OK` over USART1 and sets PI1 via BSRR; beyond that the descriptor adds five zero-window stubs and ADC1/ADC3 (F4-layout `adc` model plus a zero-window common block; no firmware opens them, covered by the analog co-simulation test `cosim_stm32f7_discovery_analog`) to the F4-shared RCC/GPIO/systick set. FMC/SDRAM, SAI, SDMMC, DCMI, RNG and GPIOJ/K are unmapped holes, not stubs._
 
 **Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
 - `LTDC` (configs/chips/stm32f746.yaml:151 (type: stub; no schema)) — CLOSABLE: zero window — the display controller is not modelled and the smoke never opens it.
@@ -642,7 +664,7 @@ _Dual-core WB (Cortex-M4 app + M0+ radio). Its committed tier-1 fixture (nightly
 
 ### `stm32wba52`
 
-_First WBA (Cortex-M33). Its committed tier-1 fixture (nightly-ratcheted by the full-CI `tier1_matrix_ratchet` step (core-ci.yml:2087)) drives all 11 of its declared classes — adc is n/a, ADC4 is not declared (configs/chips/stm32wba52.yaml:205) — including dma through GPDMA1, the descriptor's only DMA controller; on the PR gate both `firmware_survival` boots cover every beyond-rubric block: the Zephyr hello exercises the WBA-specific RCC (CFGR1@0x1C, BDCR1@0xF0, the PLL1CFGR PLL1RCLKPRE → PLL1RCLKPRERDY handshake at 0x28), the PWR VOSR handshake, DBGMCU_CR at 0xE0044004 and ICACHE; the Arduino serial startup calls HAL_PWREx_ControlVoltageScaling (VOSR write + SVMSR ACTVOSRDY poll), writes CRC_POL at 0x4002_3014 (the reason that survival case exists) and HAL_ICACHE_Enable. ICACHE is the descriptor's only shim._
+_First WBA (Cortex-M33). Its committed tier-1 fixture (nightly-ratcheted by the full-CI `tier1_matrix_ratchet` step (core-ci.yml:2087)) drives all 12 of its declared classes — adc is ADC4 on the `stm32wba` profile behind RCC_AHB4ENR.ADC4EN, converted by value at 12 and 10 bits — including dma through GPDMA1, the descriptor's only DMA controller; on the PR gate both `firmware_survival` boots cover every beyond-rubric block: the Zephyr hello exercises the WBA-specific RCC (CFGR1@0x1C, BDCR1@0xF0, the PLL1CFGR PLL1RCLKPRE → PLL1RCLKPRERDY handshake at 0x28), the PWR VOSR handshake, DBGMCU_CR at 0xE0044004 and ICACHE; the Arduino serial startup calls HAL_PWREx_ControlVoltageScaling (VOSR write + SVMSR ACTVOSRDY poll), writes CRC_POL at 0x4002_3014 (the reason that survival case exists) and HAL_ICACHE_Enable. ICACHE is the descriptor's only shim._
 
 **Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
 - `ICACHE` (configs/chips/stm32wba52.yaml:95 (type: icache; crates/core/src/peripherals/generic_factory.rs:734)) — CLOSABLE: hardcoded StubPeripheral::new(0x00) — read 0, writes dropped. The PR-gated Arduino startup's HAL_ICACHE_Enable and the Zephyr boot write it and neither polls a status bit, so the enable never latches and the boot cannot tell.
@@ -662,6 +684,30 @@ _No tier-1 target. Firmware that runs: the PR-gated `avr_mega2560_io` integratio
 ### `atmega32u4`
 
 _No tier-1 target. The Arduino Leonardo matrix row (validation/arduino-matrix/boards/arduino-leonardo.yaml) builds the stock ArduinoCore-avr sketches and runs L0-L7 on the model (8 pass, 1 skip: no CAN); `Serial` is native USB CDC on the CPU's USB device model with a scripted host that enumerates it, and the CPU-owned SPI, TWI and ADC (ADCSRB.MUX5) serve the L3/L4/L5 sensor kits. That lane needs PlatformIO and runs on the nightly/main matrix, not on pull requests; cpu::avr::usb unit tests are the PR-gated evidence. Timer3, the high-speed Timer4, INTn/PCINT and EEPROM are not modelled. No beyond-rubric behavior or physical acceptance is claimed and the lists below are empty._
+
+### `atmega1284p`
+
+_No tier-1 target. The PR test `avr_atmega1284p` boots `tests/fixtures/avr/atmega1284p-parity.elf` and checks that USART1 echoes 0xA5 after INT2, PCINT3 and three Timer3 compare interrupts. USART0 reports RK. Changing the pin group or receiving USART suppresses the echo. No beyond-rubric firmware checks._
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `EEPROM ready interrupt (atmega1284p_tests.rs)`
+
+### `atmega644p`
+
+_No tier-1 target. The PR test `avr_mega_timer1::atmega644p_usart1_echo_after_int2_pcint3_and_timer1` boots `tests/fixtures/avr/atmega644p-parity.elf` and checks the USART1 echo after INT2, PCINT3 and three Timer1 compare interrupts._
+
+**Functional device/protocol checks** (register-level firmware asserts observable behavior):
+- SPI microSD CMD0 response 0x01 with CS on PB4 and TWI BME280 ID 0x60 at 0x76. Moving CS or changing the sensor address affects only the corresponding bus. — `tests/fixtures/avr/atmega644p-buses.elf` · avr_mega_timer1::firmware_reads_sd_idle_response_and_bme280_id_on_independent_buses (PR gate)
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `EEPROM persistence and ready interrupt (mega_x4_x8_tests.rs)`
+
+### `atmega168`
+
+_No tier-1 target. The PR test `avr_mega_timer1::atmega168_usart_echo_after_int0_pcint1_and_timer1` boots `tests/fixtures/avr/atmega168-parity.elf` and checks the USART0 echo after INT0, PCINT1 and three Timer1 compare interrupts._
+
+**Functional device/protocol checks** (register-level firmware asserts observable behavior):
+- SPI microSD CMD0 response 0x01 with CS on PB2 and TWI BME280 ID 0x60 at 0x76. Moving CS or changing the sensor address affects only the corresponding bus. — `tests/fixtures/avr/atmega168-buses.elf` · avr_mega_timer1::firmware_reads_sd_idle_response_and_bme280_id_on_independent_buses (PR gate)
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `EEPROM persistence and ready interrupt (mega_x4_x8_tests.rs)`
 
 ### `atmega1281`
 
@@ -684,7 +730,7 @@ _No tier-1 target. The Arduino Nano Every matrix row (validation/arduino-matrix/
 _No tier-1 target. The firmware that runs is the PR-gated `firmware_survival::test_atsamd21_nano33_smoke_survival` (step core-ci.yml:779; case firmware_survival.rs:1323): the committed Nano 33 IoT smoke ELF (tests/fixtures/atsamd21-nano33-smoke.elf, built from crates/firmware-atsamd21-demo) writes PM.APBCMASK + GCLK SERCOM5_CORE and prints `OK` on Serial1 (crates/firmware-atsamd21-demo/src/main.rs:35-41). The same demo is built and run by strict_onboarding (nightly core-full, through examples/nano-33-iot/io-smoke.yaml) and the nightly coverage-matrix cell `nano-33-iot` (core-coverage-matrix-smoke.yml:75-81, examples/nano-33-iot/uart-smoke.yaml). Beyond the rubric the descriptor declares one block, the USB window, as a zero stub that no firmware opens._
 
 **Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
-- `USB` (configs/chips/atsamd21.yaml:68 (type: stub; crates/core/src/peripherals/stub.rs:12)) — CLOSABLE: author-declared zero window — reads return 0 and writes are dropped, so the SAM D21 native-USB device (the Nano 33 IoT's USB CDC console) is not modelled; the PR-gated smoke drives SERCOM5 (Serial1) only and no gated firmware opens the window (docs/boards/nano-33-iot.md:32 lists USB as unmodelled).
+- `USB` (configs/chips/atsamd21.yaml:68 (type: stub; crates/core/src/peripherals/stub.rs:12)) — CLOSABLE: author-declared zero window — reads return 0 and writes are dropped, so the SAM D21 native-USB device (the Nano 33 IoT's USB CDC console) is not modelled; the PR-gated smoke drives SERCOM5 (Serial1) only and no gated firmware opens the window (docs/boards/nano-33-iot.md:44 lists USB as unmodelled).
 
 ### `atsamd21g18a`
 
@@ -779,13 +825,23 @@ _L2 on the conformance board (silicon reset oracle, 243/243 registers — docs/c
 - `gpio_busalloc` (configs/chips/efr32mg26.yaml:265-269 (type efr32s2_busalloc; crates/core/src/peripherals/efr32/busalloc.rs:46-52)) — CLOSABLE: the three analog-bus words store and read back and adc0_owns() decodes them (6 unit tests), but IADC0 is not gated on the model — a firmware that never allocates still converts the pad, which reads 0 on silicon. Neither gated in-tree firmware allocates (the deck's fader converts without one; firmware-mg26-adc also skips it and its examples/brd2709a/adc-smoke.yaml is wired into no workflow); the external silabs-arduino analogRead is the one that writes it. Port path: gate IADC0 on adc0_owns, as RouteGate did for the USART/I2C routing.
 - `smu` (configs/chips/efr32mg26.yaml:529-534 (type efr32s2_smu; crates/core/src/peripherals/efr32/smu.rs:29-49)) — CLOSABLE: register file with header reset values and read-only members (4 unit tests, including SystemInit's exact sequence) but NO protection enforced — PPUFS never latches and the non-secure alias move is not modelled. Declared so a Simplicity-SDK SystemInit (CLKEN1_SET + PPUSATD*_CLR, three instructions in) cannot bus-fault; no in-tree gated firmware drives or polls it.
 
+### `efr32mg24`
+
+_L0 descriptor. Maps the Silicon Labs EFR32MG24 (Series 2) memory geometry, CMU, MSC, SMU, USART0, I2C0, GPIO head and ports A-D, TIMER0/1, IADC0, and SysTick over the existing efr32s2 peripheral models; CMU/MSC/SMU/GPIO IPVERSION are the efr32mg24 header reset values (3), not measured. Firmware that runs: the PR job core-ci.yml pr-silabs-firmware builds crates/firmware-efr32mg24-smoke and runs examples/efr32mg24/firmware-smoke.yaml on the shipped descriptor (CMU LOCK dropping CLKEN0 writes, USART0 banner through TXDATA with CMD-driven enable status, CLKDIV read-back and CTRL.LOOPBK loopback, PB02 DOUT SET/CLR/TGL with DIN plus the DISABLED and WIREDANDPULLUP modes, three TIMER0 overflow IRQs on NVIC line 4, TIMER1 overflow), then scripts/ci/descriptor_negative_controls.py requires eight one-field descriptor mutations to fail (clock-gate bits, IRQ line, counter width, pin count, USART/GPIO register maps, SET/CLR/TGL aliases). These are model checks, not hardware validation. No committed ELF fixture and no radio sequencer._
+
+### `sixg301`
+
+_L0 descriptor. Maps the Silicon Labs SiXG301 (Series 3) application processor memory map, sequencer RAM region, CMU, GPIO head and ports A-D, and SysTick; CMU and GPIO IPVERSION are the simg301 header reset values (8), not measured. TIMER0-3, EUSART0-2 and I2C0 are deliberately unmapped because their Series-3 register maps differ from the Series-2 models. Firmware that runs: the PR job core-ci.yml pr-silabs-firmware builds crates/firmware-sixg301-smoke and runs examples/sixg301/firmware-smoke.yaml on the shipped descriptor (GPIO dead until CMU_CLKEN0.GPIO, CMU LOCK dropping the CLKEN0 SET alias store, PD02 driven through MODEL and the DOUT SET/TGL/CLR aliases with DIN following, the DISABLED and WIREDANDPULLUP modes, and GPIO gated again by the CLKEN0 CLR alias), then requires five one-field descriptor mutations to fail (clock gate, pin count, GPIO register map, SET/CLR/TGL aliases). These are model checks, not hardware validation. No console (no EUSART model), no committed ELF fixture, and the CV32E40P sequencer and Series-3 radio/crypto blocks are not modelled._
+
 ### `imxrt1064`
 
-_No tier-1 target (absent from TIER1_TARGETS and tier1-matrix.json). Firmware that runs: the committed Teensy 4.1 smoke ELF, PR-gated as firmware_survival::test_imxrt1064_teensy41_smoke_survival (case firmware_survival.rs:1359-1372) and rebuilt by the nightly coverage-matrix cell examples/teensy-41/uart-smoke.yaml (core-coverage-matrix-smoke.yml:96-102); it un-gates CCM CCGR0/CCGR3, configures GPIO2_IO03 and prints OK over LPUART6 from a soft-float image linked in DTCM because FlexSPI/XIP is not modelled — the chip yaml deliberately claims neither 4 MiB SiP flash nor FlexSPI (configs/chips/imxrt1064.yaml:7-9). board_config_gates.rs builds the same descriptor. Beyond the rubric there are exactly two blocks, both below; the CCM is the clock class and is firmware-driven._
+_No tier-1 target (absent from TIER1_TARGETS and tier1-matrix.json). Firmware that runs: the committed Teensy 4.1 smoke ELF, PR-gated as firmware_survival::test_imxrt1064_teensy41_smoke_survival (case firmware_survival.rs:1922-1935) and rebuilt by the nightly coverage-matrix cell examples/teensy-41/uart-smoke.yaml (core-coverage-matrix-smoke.yml:118-124); it un-gates CCM CCGR0/CCGR3, configures GPIO2_IO03 and prints OK over LPUART6 from a soft-float image linked in DTCM because FlexSPI/XIP is not modelled — the chip yaml deliberately claims neither 4 MiB SiP flash nor FlexSPI (configs/chips/imxrt1064.yaml:7-9). board_config_gates.rs builds the same descriptor. Beyond the rubric there are two shim blocks and the two ADC converters, all below; the CCM is the clock class and is firmware-driven._
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `ADC1/ADC2 (imxrt_adc, configs/chips/imxrt1064.yaml:69-82; crates/core/tests/analog/cosim_teensy41_analog.rs writes the software-trigger register sequence (CFG, GS.CALF clear, GC.CAL, HC0) and reads solved NTC, diode and divider voltages from R0 on A0, A16 and A12; no firmware drives the converters, and the model checks neither CCM CCGR1 nor the IOMUXC pad mux)`
 
 **Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
 - `iomuxc` (configs/chips/imxrt1064.yaml:37-41 (type imx_iomuxc; crates/core/src/peripherals/imx_iomuxc.rs:7-11)) — CLOSABLE: sticky register stub — every SW_MUX_CTL/SW_PAD_CTL/SELECT_INPUT word is stored and read back (2 unit tests pin only that read-back), but no alternate-function routing follows; the smoke never opens the window and a DTCM-linked image cannot reveal a pin-mux mistake.
-- `flexspi` (configs/chips/imxrt1064.yaml:59-62 (type stub; no schema)) — CLOSABLE: zero window at 0x402A8000 — the FlexSPI controller and XIP are not modelled and the descriptor claims no 4 MiB SiP flash; firmware is linked into DTCM because XIP cannot boot here, and nothing opens the window.
+- `flexspi` (configs/chips/imxrt1064.yaml:64-68 (type stub; no schema)) — CLOSABLE: zero window at 0x402A8000 — the FlexSPI controller and XIP are not modelled and the descriptor claims no 4 MiB SiP flash; firmware is linked into DTCM because XIP cannot boot here, and nothing opens the window.
 
 ### `mimxrt1062-teensy41`
 
@@ -805,10 +861,10 @@ _No tier-1 target. Stock Teensyduino (PJRC core, PlatformIO teensy@6.0.0) boots 
 
 ### `mkw41z4`
 
-_No tier-1 target (absent from TIER1_TARGETS and tier1-matrix.json). Firmware that runs: five PR-gated firmware_survival ELFs — the bare-metal LPUART0 smoke, the genuine NXP MCUXpresso SystemInit + BOARD_BootClockRUN boot (MCG FEE + RSIM RF_OSC_READY + LPUART), unmodified Zephyr v3.7 hello_world, the stock Zephyr fxos8700 sample, and the bare-metal cow-activity tag — plus the tag's nightly CLI cell (examples/kw41z-cow-activity/calm.yaml, core-coverage-matrix-smoke.yml:200-202); strict_onboarding skips this chip (strict_onboarding.rs:99-104). The descriptor's beyond-rubric blocks are all engine-less declarative banks: SIM is driven by the gated vendor boot (SIM.COPC written, CLOCK_SetSimConfig programs SIM.CLKDIV1, BOARD_RfOscInit reads SIM.SDID), SMC only by the uncalled BOARD_BootClockVLPR path, and PMC/RCM/TRNG0 by nothing. The radio wall — BTLE_RF, the nine XCVR_* blocks, GENFSK, ZLL, ANT and CMT — is present in the vendored SVD (tests/fixtures/real_world/mkw41z4.svd) and deliberately not modelled: those windows are unmapped, so radio firmware faults loudly (configs/chips/mkw41z4.yaml:7-14)._
+_No tier-1 target (absent from TIER1_TARGETS and tier1-matrix.json). Firmware that runs: five PR-gated firmware_survival ELFs — the bare-metal LPUART0 smoke, the genuine NXP MCUXpresso SystemInit + BOARD_BootClockRUN boot (MCG FEE + RSIM RF_OSC_READY + LPUART), unmodified Zephyr v3.7 hello_world, the stock Zephyr fxos8700 sample, and the bare-metal IoT activity monitor — plus its nightly CLI cell (examples/kw41z-iot-activity/calm.yaml, core-coverage-matrix-smoke.yml:200-202); strict_onboarding skips this chip (strict_onboarding.rs:99-104). The descriptor's beyond-rubric blocks are all engine-less declarative banks: SIM is driven by the gated vendor boot (SIM.COPC written, CLOCK_SetSimConfig programs SIM.CLKDIV1, BOARD_RfOscInit reads SIM.SDID), SMC only by the uncalled BOARD_BootClockVLPR path, and PMC/RCM/TRNG0 by nothing. The radio wall — BTLE_RF, the nine XCVR_* blocks, GENFSK, ZLL, ANT and CMT — is present in the vendored SVD (tests/fixtures/real_world/mkw41z4.svd) and deliberately not modelled: those windows are unmapped, so radio firmware faults loudly (configs/chips/mkw41z4.yaml:7-14)._
 
 **Functional device/protocol reads** (real driver, decoded value):
-- FXOS8700 accelerometer read over Kinetis I2C1 drives a PCD8544 LCD render (cattle-activity tag): pixel-level cow features are asserted in the calm pose, and a tilt injected on the sensor channels (x=+2.0 g, y=-2.0 g, z=1.0 g) must change >=300 framebuffer pixels — `kw41z-lcd-activity` · firmware_survival.rs:2111-2187 (render) and :2195-2285 (tilt reaction); nightly CLI cell examples/kw41z-cow-activity/calm.yaml (PR gate)
+- FXOS8700 accelerometer read over Kinetis I2C1 drives the IoT activity monitor’s PCD8544 LCD. The test checks individual pixels in the calm state, and a tilt injected on the sensor channels (x=+2.0 g, y=-2.0 g, z=1.0 g) must change >=300 framebuffer pixels — `kw41z-lcd-activity` · firmware_survival.rs:2111-2187 (render) and :2195-2285 (tilt reaction); nightly CLI cell examples/kw41z-iot-activity/calm.yaml (PR gate)
 
 **Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
 - `SIM` (configs/chips/mkw41z4.yaml:67-72 (type declarative; configs/peripherals/mkw41z4/sim.yaml)) — CLOSABLE: engine-less bank — the gated vendor boot writes SIM.COPC (crates/firmware-kw41z-nxp/vendor/system_MKW41Z4.c:87-88), programs SIM.CLKDIV1 via CLOCK_SetSimConfig (vendor/fsl_clock.c:475-479, called from BOARD_BootClockRUN at vendor/clock_config.c:163), and BOARD_RfOscInit reads SIM.SDID (vendor/clock_config.c:174); the hand-set SDID REVID is what makes that routine skip the rev-1.0 workaround (configs/chips/mkw41z4.yaml:62-66), and no gating or clock-divider behaviour follows the writes.
@@ -840,7 +896,7 @@ _No tier-1 target (absent from TIER1_TARGETS and tier1-matrix.json). Firmware th
 
 ### `nrf51822`
 
-_S110 application-region descriptor (micro:bit V1 / Calliope mini 1): flash from 0x18000 only, the MBR/SoftDevice range an empty hole, the SoftDevice API served by crates/nrf-softdevice-hle. Every block is a reused nRF52 model (legacy-UART personality for UART0, 1 KiB NVMC pages) plus an nRF51 FICR. No beyond-rubric content is recorded: the only gated firmware is the bare legacy-UART smoke (PR-gated as firmware_survival::test_nrf51822_microbit_v1_smoke_survival, rebuilt by the nightly coverage-matrix cell examples/microbit-v1/io-smoke.yaml); official MakeCode images (radio, Bluetooth bonding + Nordic UART round trip) run under crates/core/examples/sd_hle_run.rs and renode-spike-prime's e2e_bond_uart.py, which no labwired-core lane runs._
+_S110 application-region descriptor for micro:bit V1 and Calliope mini 1.x. Application flash starts at 0x18000, and crates/nrf-softdevice-hle provides SoftDevice API emulation. The gated boot fixture covers legacy UART through firmware_survival::test_nrf51822_microbit_v1_smoke_survival. The mixed-signal integration test cosim_nrf51_boards_analog exercises the nRF51 ADC on both boards with a RAM-loaded Thumb polling loop, using a solved NTC divider and diode load line as inputs. Official MakeCode images can be exercised separately through crates/core/examples/sd_hle_run.rs and renode-spike-prime's e2e_bond_uart.py._
 
 ### `rv1103`
 
@@ -896,7 +952,7 @@ _L1 smoke, SIM-DERIVED; no beyond-rubric content. Boot, the LiteX UART console a
 
 ### `stm32l552`
 
-_L1 smoke, SIM-DERIVED; no beyond-rubric content. Boot from 0x08000000, the new L5 RCC gates (AHB2ENR GPIO, APB1ENR2.LPUART1EN), the LPUART1 console (PG7/PG8, AF8) and the three-LED GPIO walk with ODR readback plus the PC13 button are proven by tests/fixtures/nucleo-l552ze-q-smoke.elf and examples/nucleo-l552ze-q/io-smoke.yaml. TrustZone/SAU/GTZC, MPU/PMSAv8 enforcement and the L5 non-secure FLASH controller are not modelled; FLASH/EXTI/ADC/FDCAN/USB are declared stubs (examples/nucleo-l552ze-q/VALIDATION.md), so no advanced blocks exist to list._
+_L1 smoke, SIM-DERIVED; no beyond-rubric content. Boot from 0x08000000, the new L5 RCC gates (AHB2ENR GPIO, APB1ENR2.LPUART1EN), the LPUART1 console (PG7/PG8, AF8) and the three-LED GPIO walk with ODR readback plus the PC13 button are proven by tests/fixtures/nucleo-l552ze-q-smoke.elf and examples/nucleo-l552ze-q/io-smoke.yaml. TrustZone/SAU/GTZC, MPU/PMSAv8 enforcement and the L5 non-secure FLASH controller are not modelled; FLASH/EXTI/FDCAN/USB are declared stubs and ADC1 is the generic L4-profile ADC exercised only by analog co-simulation (examples/nucleo-l552ze-q/VALIDATION.md), so no advanced blocks exist to list._
 
 ### `cc2538sf53`
 
@@ -912,7 +968,7 @@ _L1 UART+LED smoke, SIM-DERIVED; no beyond-rubric content. Boot from the 0x02000
 
 ### `same70q21b`
 
-_L1 USART+LED smoke, SIM-DERIVED; no beyond-rubric content. Boot from the 0x00400000 flash vector table on the Cortex-M7, the WDT_MR.WDDIS write, the MATRIX CCFG_SYSIO.SYSIO4 PB4 release, the PMC PCER0 gates (PIOA/PIOB/PIOC/USART1) with PCSR0 readback and MCKRDY, the PIO_ABCDSR1/2 + PDR mux of PA21 (peripheral A) and PB4 (peripheral D), the USART1 EDBG console (115384 baud from CD 6 / FP 4 on the 12-MHz main RC) and the LED0 walk (PC8, active low) with ODSR and pad readback plus the SW0 (PA11) pull-up level are proven by tests/fixtures/sam-e70-xplained-smoke.elf and examples/sam-e70-xplained/io-smoke.yaml. Clock generation, the PIO peripheral mux side effects, SYSIO pad gating and the watchdog timeout are not modelled; EEFC, the RSTC/SUPC/RTT/WDT/RTC system controller and the bus matrix are declared stubs and GMAC, TRNG, TC, SPI, QSPI, TWIHS, MCAN, AFEC, DACC, PWM, HSMCI, SSC, USBHS and XDMAC are not mapped (examples/sam-e70-xplained/VALIDATION.md), so no advanced blocks exist to list._
+_L1 USART+LED smoke, SIM-DERIVED; no beyond-rubric content. Boot from the 0x00400000 flash vector table on the Cortex-M7, the WDT_MR.WDDIS write, the MATRIX CCFG_SYSIO.SYSIO4 PB4 release, the PMC PCER0 gates (PIOA/PIOB/PIOC/USART1) with PCSR0 readback and MCKRDY, the PIO_ABCDSR1/2 + PDR mux of PA21 (peripheral A) and PB4 (peripheral D), the USART1 EDBG console (115384 baud from CD 6 / FP 4 on the 12-MHz main RC) and the LED0 walk (PC8, active low) with ODSR and pad readback plus the SW0 (PA11) pull-up level are proven by tests/fixtures/sam-e70-xplained-smoke.elf and examples/sam-e70-xplained/io-smoke.yaml. Clock generation, the PIO peripheral mux side effects, SYSIO pad gating and the watchdog timeout are not modelled; EEFC, the RSTC/SUPC/RTT/WDT/RTC system controller and the bus matrix are declared stubs and GMAC, TRNG, TC, SPI, QSPI, TWIHS, MCAN, DACC, PWM, HSMCI, SSC, USBHS and XDMAC are not mapped (examples/sam-e70-xplained/VALIDATION.md). AFEC0/1 (sam_afec) are reached only by the analog co-simulation test crates/core/tests/analog/cosim_same70_boards_analog.rs, not by firmware, so no advanced blocks exist to list._
 
 ### `amap42kp`
 
@@ -932,7 +988,9 @@ _L1 USART+LED smoke, SIM-DERIVED; no beyond-rubric content. Boot of the Cortex-M
 
 ### `sam4s16c`
 
-_L1 smoke, SIM-DERIVED; no beyond-rubric content. Boot, the PMC clock enables (PCER0) and master-clock-ready status, the UART0 console and the SAM4S PIO LED/button path with ODSR readback are proven by tests/fixtures/sam4s-xplained-smoke.elf and examples/sam4s-xplained/io-smoke.yaml. TC/SPI/TWI/EEFC and the RSTC/SUPC/RTT/WDT/RTC system controller are declared stubs (examples/sam4s-xplained/VALIDATION.md), so no advanced blocks exist to list._
+_L1 smoke, SIM-DERIVED; no beyond-rubric content. Boot, the PMC clock enables (PCER0) and master-clock-ready status, the UART0 console and the SAM4S PIO LED/button path with ODSR readback are proven by tests/fixtures/sam4s-xplained-smoke.elf and examples/sam4s-xplained/io-smoke.yaml. TC/SPI/TWI/EEFC and the RSTC/SUPC/RTT/WDT/RTC system controller are declared stubs (examples/sam4s-xplained/VALIDATION.md). Beyond the rubric there is the ADC converter, below._
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `ADC (sam4s_adc, configs/chips/sam4s16c.yaml:157-183; crates/core/tests/analog/cosim_sam4s_boards_analog.rs enables PMC_PCER0 bit 29, writes MR/CHER/CR.START and reads solved NTC, diode and divider voltages from CDR0, CDR5 and CDR9 on PA17, PB1 and PA22; no firmware drives the converter, and the model checks the PMC gate but not the PIO pad mux)`
 
 ### `stm32f072`
 

@@ -22,8 +22,11 @@ peripherals:
     base_address: 0x60004000
     size: "2KB"
 
+  # The Espressif UART IP (peripherals/esp_uart.rs), not the vendor-neutral
+  # `uart` type, which is the STM32 register map; see esp32s3.yaml. Matches the
+  # `uart0_s3` model configure_xtensa_esp32s3 registers (interrupt source 27).
   - id: "uart0"
-    type: "uart"
+    type: "esp32s3_uart"
     base_address: 0x60000000
     size: "512B"
     config:
@@ -34,3 +37,9 @@ peripherals:
     type: "esp32s3_sens"
     base_address: 0x60008800
     size: "1KB"
+
+# The one ADC pad this narrow profile publishes: GPIO4 is ADC1_CH3 (ESP32-S3
+# datasheet, pin table). Consumed by co-simulation
+# `board.analog.gpio4_volts`; every other pad is refused.
+analog_pins:
+  GPIO4: { peripheral: "sens_s3", channel: 3 }

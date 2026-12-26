@@ -767,3 +767,90 @@ GP-SPI's segmented DMA transfers, and DMA for the other Espressif peripherals
 `labwired test`, and `WasmWorld.gpio_net_report()` in the browser) lists each
 net: level, edge count, contention and floating counters, each member's drive,
 and the diagnostics with times in picoseconds.
+
+## Observing buses and sampled voltages across boards
+
+[The six-node example](../../examples/gpio-net-buses/env-signals.yaml) runs a
+GPIO controller, SPI peripheral, two independently addressed I²C targets,
+timer capture and ADC firmware. Rebuild the four additional images with
+`examples/gpio-net-buses/build.sh --signals` (Clang and LLD). Run the tests
+with `cargo test -p labwired-core --test world world_signals`.
+
+Keep one `gpio_net` per physical wire. Add `protocol`, a nonempty `bus` group
+and a wire `role` to its config. Using the protocol as the interconnect
+`type` also works and lets you omit `config.protocol`.
+
+| Protocol | Roles | Observation |
+| --- | --- | --- |
+| `world_spi` | `sck`, `mosi`, `miso`, `cs` | One byte in each direction per eight sample edges while CS is low |
+| `world_i2c` | `scl`, `sda` | 7-bit address, direction, raw byte and ACK on the ninth rising clock |
+| `world_pwm` | `pwm` | Last completed rising-to-rising period and high time |
+
+Use a distinct net name per CS and put all devices sharing a wire in its
+members. CS, SCL and SDA default to pull-up. Firmware must actually drive or
+release each pad, configure open drain, select targets and respond. The tags
+only label observations. Omit a disconnected wire. Each SPI clock net can
+set `mode` (0–3, default 0) and `lsb_first` (default false). A CS change drops
+a partial byte. A missing or undriven data line yields a null byte. No CS
+means no selected-byte observations. A repeated START begins a new I²C header.
+
+For a sampled voltage, use a separate interconnect with ADC channel indices.
+
+```yaml
+- type: world_analog
+  nodes: [ctl, meter]
+  config:
+    name: voltage
+    step_ns: 1000
+    source: {node: ctl, peripheral: dac1, channel: 0}
+    sinks: [{node: meter, peripheral: adc1, channel: 2}]
+```
+
+The `channel` source requires a live analog output probe on that exact
+peripheral and channel. Each link samples at time zero and every `step_ns`
+(default 1000) at world instruction boundaries. The DAC supplies millivolts
+and each receiving ADC performs its own conversion. The dual STM32 DAC uses
+zero-based channels, enabled DOR codes and a nominal 3300 mV reference
+configurable with `vref_mv` on the peripheral.
+
+A disabled DAC reports `mv: null` and supplies no voltage until enabled.
+An enabled zero code drives 0 mV. If firmware disables a previously driving
+DAC, the link releases the ADC input to its model's default. An ADC that
+cannot release its input stops the world at that boundary.
+
+The [two-node DAC example](../../examples/gpio-net-buses/env-dac.yaml)
+drives 0, 825 and 2476 mV, then disables the output. The nRF52840 firmware
+records the resulting SAADC codes in SRAM. Rebuild both images with
+`examples/gpio-net-buses/build.sh --dac`. Run the wired and broken cases with
+`cargo test -p labwired-core --test world world_gpio_net_buses::world_signals::dac_`.
+
+A separate GPIO source such as `{node: ctl, peripheral: gpioa, pin: 0, high_mv: 3300}`
+samples the instantaneous logic level. A released pad leaves its ADC input
+held. There is no duty-cycle averaging. Short pulses can be missed. For
+loading or filtering use [a shared analog circuit](../world-analog.md).
+
+`World::world_signal_report()` and `WasmWorld.world_signal_report()` expose
+`spi`, `i2c`, `pwm` and `analog` arrays. Digital timestamps (`t_ps`) include wire
+delay. Each tagged wire retains 16,384 states, with `truncated` set on overflow.
+Analog rows give the latest sample in `mv` and count sampling boundaries.
+Check firmware results and the GPIO diagnostics alongside these observations.
+
+### Per-node outputs and motors
+
+Read `World::node_report(id)`, `WasmWorld.node_snapshot(id)` or
+`world_signal_report().nodes[id]`. In a CLI environment run, find the row
+with that `id` in `snapshot.json` under `nodes`. No net or `--world-gpio`
+selection is required, including for pins connected only to local devices.
+
+* `gpio_transitions` contains records such as
+  `{"port":"gpioa","pin":0,"time_ns":128125,"high":true}`. Each is a level
+  change while the node drives the pin. The port is the peripheral id.
+  Time is the captured node cycle converted to whole nanoseconds using that
+  node's clock, before wire delay. Initial levels, received signals and
+  pull-ups on released pins do not count as driven transitions.
+* Check `gpio_truncated` before using the history. A node retains up to
+  65,536 transitions. Overflow, unavailable capture or missing timing makes
+  the history incomplete. An incomplete trace cannot establish inactivity.
+* `motors` contains the attached models' existing motor snapshots, including
+  shaft position, speed, current and faults where available. A node without
+  a motor reports `[]`. Check the run status before using any observations.

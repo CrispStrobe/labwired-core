@@ -7,7 +7,7 @@
 //! `source_address` / `source_channel` follows the pulse the firmware wrote to
 //! that PWM controller channel.
 
-use labwired_core::peripherals::components::servo::{Servo, ServoCal};
+use labwired_core::peripherals::components::declarative_pwm_servo::{calibration_for, Servo};
 use labwired_core::peripherals::components::GenericI2cDevice;
 use labwired_core::peripherals::i2c::I2cDevice;
 
@@ -30,7 +30,10 @@ fn write_reg(d: &mut dyn I2cDevice, reg: u8, bytes: &[u8]) {
 fn init_50hz(d: &mut dyn I2cDevice) {
     write_reg(d, 0x00, &[0x10]);
     write_reg(d, 0xFE, &[121]);
-    write_reg(d, 0x00, &[0x20]);
+    // The classic ESP32 controller signals only STOP, so STOP ends the frame.
+    d.write(0x00);
+    d.write(0x20);
+    d.stop();
 }
 
 #[test]
@@ -74,12 +77,12 @@ fn on_count_is_subtracted_and_full_off_is_silent() {
 
 #[test]
 fn a_sourced_servo_follows_the_controller_pulse_through_its_calibration() {
-    let servo = Servo::with_source("shoulder", ServoCal::mg995(), 0x40, 3);
+    let servo = Servo::with_source("shoulder", calibration_for("mg995"), 0x40, 3);
     assert_eq!(servo.source(), Some((0x40, 3)));
     assert!(!servo.is_commanded());
     servo.apply_pulse_us(1498.0);
     assert!(servo.is_commanded());
-    let cal = ServoCal::mg995();
+    let cal = calibration_for("mg995");
     let expected = cal.min_angle
         + (cal.max_angle - cal.min_angle) * (1498.0 - cal.min_us) / (cal.max_us - cal.min_us);
     assert!(
@@ -118,7 +121,7 @@ external_devices:
     .unwrap();
     let bus = SystemBus::from_config(&chip, &manifest).expect("bus builds");
     let servos: Vec<_> = bus
-        .observed_of::<labwired_core::peripherals::components::servo::Servo>()
+        .observed_of::<labwired_core::peripherals::components::declarative_pwm_servo::Servo>()
         .collect();
     assert_eq!(servos.len(), 1);
     assert_eq!(servos[0].source(), Some((0x40, 3)));
@@ -430,7 +433,8 @@ external_devices:
     };
     assert_eq!(source_count(&bus), 1);
     // Input / unknown is not an enable, even if its output latch is low.
-    bus.sync_pwm_sourced_servos();
+    bus.set_current_cycle(1_600_000); // 10 ms at 160 MHz
+    assert!(bus.motor_series().0[0].points.is_empty());
     assert!(!commanded(&bus));
     assert_eq!(source(&bus).as_str(), "unknown");
     const GPIO: u64 = 0x6000_4000;
@@ -462,8 +466,11 @@ external_devices:
     assert_eq!(angle(&bus), previous);
     assert_eq!(source(&bus).as_str(), "unknown");
     bus.write_u32(GPIO + 0x24, 1 << 4).unwrap();
+    bus.set_current_cycle(4_800_000);
     bus.sync_pwm_sourced_servos();
     assert_ne!(angle(&bus), previous);
+    let times: Vec<u64> = bus.motor_series().0[0].points.iter().map(|p| p.0).collect();
+    assert_eq!(times, [10_000_000, 30_000_000]);
     assert_eq!(source(&bus).as_str(), "modeled_pwm");
     // FULL_OFF is no PWM, not a new angle or a valid current source.
     write_reg(&mut *pca.lock().unwrap(), 0x06, &[0, 0, 0, 0x10]);

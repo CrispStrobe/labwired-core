@@ -40,6 +40,19 @@ registers_count: 220
 # scale their datasheet microseconds by it; a slower board overrides it.
 # STM32H563ZI maximum core clock, 250 MHz.
 cpu_hz: 250_000_000
+
+# Nominal NUCLEO-H563ZI supply with JP4 fitted on 1–2 (ST UM3115 Rev 3
+# §11.3 and MB1404-H563ZI-C01 schematic, sheet 5).
+# https://www.st.com/resource/en/schematic_pack/mb1404-h563zi-c01-schematic.pdf#page=5
+io_voltage_v: 3.3
+# ST DS14258 Rev 6 §5.3.15, Table 58 (pp. 163–164), note 2. For I/Os
+# except BOOT0, including PA5, the CMOS limits are VIL max = 0.3 × VDDIOx
+# and VIH min = 0.7 × VDDIOx (0.99 V and 2.31 V at 3.3 V).
+# https://www.st.com/resource/en/datasheet/stm32h563zi.pdf#page=163
+gpio_input_thresholds:
+  vil: 0.3
+  vih: 0.7
+
 # GPIO pad output resistance, ohms: a driven pad is VDD (or 0 V) behind it.
 # DS14258 Rev 6 (STM32H562/H563), section 5.3.15, Table 59 "Output voltage
 # characteristics", CMOS port, 2.7 V <= VDD <= 3.6 V: VOH min VDD - 0.4 V and
@@ -64,6 +77,33 @@ ram:
   base: 0x20000000
   # 640 KiB = 655,360 bytes, matching silicon (initial SP read = 0x200A0000 = RAM top).
   size: "640KiB"
+
+# ADC1 single-ended inputs of the LQFP144 package, from ST
+# STM32_open_pin_data `mcu/STM32H563ZITx.xml` (ADC1_INPx signals). Most pads
+# also reach ADC2 on the same channel number; the map names ADC1 because this
+# descriptor models ADC1 only. PF13 (INP2) and PF14 (INP6) reach ADC2 only, so
+# they are refused instead of being put on an ADC1 channel. The INNx
+# (differential negative) functions are not modelled. Consumed by
+# co-simulation `board.analog.<pad>_volts`.
+analog_pins:
+  PA0: { peripheral: "adc1", channel: 0 }
+  PA1: { peripheral: "adc1", channel: 1 }
+  PA2: { peripheral: "adc1", channel: 14 }
+  PA3: { peripheral: "adc1", channel: 15 }
+  PA4: { peripheral: "adc1", channel: 18 }
+  PA5: { peripheral: "adc1", channel: 19 }
+  PA6: { peripheral: "adc1", channel: 3 }
+  PA7: { peripheral: "adc1", channel: 7 }
+  PB0: { peripheral: "adc1", channel: 9 }
+  PB1: { peripheral: "adc1", channel: 5 }
+  PC0: { peripheral: "adc1", channel: 10 }
+  PC1: { peripheral: "adc1", channel: 11 }
+  PC2: { peripheral: "adc1", channel: 12 }
+  PC3: { peripheral: "adc1", channel: 13 }
+  PC4: { peripheral: "adc1", channel: 4 }
+  PC5: { peripheral: "adc1", channel: 8 }
+  PF11: { peripheral: "adc1", channel: 2 }
+  PF12: { peripheral: "adc1", channel: 6 }
 peripherals:
   - id: "rcc"
     type: "rcc"
@@ -291,6 +331,7 @@ peripherals:
     config:
       debug_schema: "../peripherals/stm32h563/lpuart.yaml"
       profile: "stm32v2"
+      stm32_lpuart: true
   - id: "wwdg"
     type: "wwdg"
     base_address: 0x40002C00

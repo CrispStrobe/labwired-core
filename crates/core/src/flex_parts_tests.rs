@@ -12,7 +12,7 @@ use serde_json::Value;
 
 fn state(runtime: &FlexRuntime, id: &str) -> Value {
     runtime
-        .device_artifacts()
+        .device_artifacts(&crate::inspect::InspectOpts::default())
         .into_iter()
         .find(|artifact| artifact.id == id)
         .unwrap_or_else(|| panic!("no device state for '{id}'"))
@@ -149,15 +149,33 @@ fn a_pack_that_shadows_a_catalog_part_is_refused_unless_it_says_so() {
 
 #[test]
 fn a_pack_with_a_primitive_flex_does_not_run_is_named() {
+    // Functional UART devices are supported; pad-level transceivers are not.
+    let transceiver = PACKS.replace(
+        "      primitive: i2c_device\n",
+        "      primitive: uart_transceiver\n",
+    );
+    let error = FlexRuntime::from_yaml(&transceiver).err().expect("refuse");
+    assert!(
+        error.to_string().contains("which Flex does not run"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("gen:id-chip"), "{error}");
+    assert!(error.to_string().contains("uart_transceiver"), "{error}");
+}
+
+#[test]
+fn a_uart_pack_without_its_serial_contract_is_refused_and_named() {
     let uart = PACKS.replace(
         "      primitive: i2c_device\n",
         "      primitive: uart_device\n",
     );
     let error = FlexRuntime::from_yaml(&uart).err().expect("refuse");
+    assert!(error.to_string().contains("gen:id-chip"), "{error}");
     assert!(
-        error.to_string().contains("which Flex does not run"),
+        error.to_string().contains("not a valid uart_device"),
         "{error}"
     );
+    assert!(error.to_string().contains("no `uart:` block"), "{error}");
 }
 
 // ── 2. LCD1602 (HD44780 behind a PCF8574) as catalog data ───────────────────
@@ -489,6 +507,108 @@ fn a_sink_must_bind_every_pin_of_its_part() {
     assert!(error.to_string().contains("pin 'DIO'"), "{error}");
 }
 
+#[test]
+fn gpio_sink_reads_bound_pins_and_placement_keys_at_startup() {
+    let yaml = r#"
+schema_version: 1
+name: sink startup
+ports:
+  - { name: data, signal: mcu.data, access: write, kind: bool, initial: 1 }
+  - { name: low, signal: mcu.low, access: write, kind: bool, initial: 0 }
+cosim_models: []
+parts:
+  - schema: labwired.part/v1
+    type: "gen:startup-probe"
+    source: synthetic startup test
+    behavior:
+      primitive: gpio_device
+      pins: { IN: in_pin }
+      vars: { invert: 0, boot: -1, boot_pin: -1, pin_sets: 0, edges: 0 }
+      config_bool_vars: { invert: invert_on_start }
+      rules:
+        - on: start
+          do:
+            - var: { name: boot, value: "var(invert)" }
+            - var: { name: boot_pin, value: "pin(IN)" }
+        - on: { pins: [IN] }
+          do: [{ var: { name: pin_sets, value: "var(pin_sets) + 1" } }]
+        - on: { pin: IN }
+          do: [{ var: { name: edges, value: "var(edges) + 1" } }]
+      artifact:
+        kind: framebuffer
+        ram: { vars: [boot, boot_pin] }
+        meta:
+          - { key: boot, value: "var(boot)" }
+          - { key: boot_pin, value: "var(boot_pin)" }
+          - { key: pin_sets, value: "var(pin_sets)" }
+          - { key: edges, value: "var(edges)" }
+sinks:
+  - { id: inverted, type: "gen:startup-probe", pins: { IN: mcu.data }, config: { invert_on_start: true } }
+  - { id: normal, type: "gen:startup-probe", pins: { IN: mcu.low }, config: { invert_on_start: false } }
+"#;
+    let mut runtime = FlexRuntime::from_yaml(yaml).unwrap();
+    for (id, initial) in [("inverted", 1), ("normal", 0)] {
+        let startup = state(&runtime, id);
+        assert_eq!(startup["boot"], initial);
+        assert_eq!(startup["boot_pin"], initial);
+        assert_eq!(startup["pin_sets"], 1, "first service reports the levels");
+        assert_eq!(startup["edges"], 0, "first service has no previous level");
+    }
+    runtime
+        .write(runtime.port_id("data").unwrap(), 0.0)
+        .unwrap();
+    let changed = state(&runtime, "inverted");
+    assert_eq!(changed["boot_pin"], 1, "startup ran once");
+    assert_eq!(changed["pin_sets"], 2);
+    assert_eq!(changed["edges"], 1);
+
+    let invalid = yaml.replace("invert_on_start: true", "unexpected: true");
+    let error = FlexRuntime::from_yaml(&invalid).err().expect("refuse");
+    assert!(
+        error.to_string().contains("config key 'unexpected'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn gpio_cosim_reads_routed_pins_at_startup() {
+    let yaml = r#"
+schema_version: 1
+name: routed GPIO startup
+ports:
+  - { name: data, signal: mcu.data, access: write, kind: bool, initial: START_LEVEL }
+  - { name: boot, signal: probe.boot, access: read, kind: bool }
+parts:
+  - schema: labwired.part/v1
+    type: "gen:routed-startup-probe"
+    source: synthetic startup test
+    behavior:
+      primitive: gpio_device
+      pins: { IN: in_pin }
+      outputs: [OUT]
+      rules:
+        - on: start
+          do: [{ pin: OUT, level: "pin(IN)" }]
+cosim_models:
+  - id: probe
+    adapter: behavior
+    step_ns: 1000
+    inputs: { IN: mcu.data }
+    outputs: { OUT: probe.boot }
+    config: { device_type: "gen:routed-startup-probe" }
+"#;
+    for initial in [0, 1] {
+        let mut runtime =
+            FlexRuntime::from_yaml(&yaml.replace("START_LEVEL", &initial.to_string())).unwrap();
+        let data = runtime.port_id("data").unwrap();
+        let boot = runtime.port_id("boot").unwrap();
+        assert_eq!(runtime.read(boot).unwrap(), f64::from(initial));
+        runtime.write(data, f64::from(1 - initial)).unwrap();
+        runtime.advance_ns(1000).unwrap();
+        assert_eq!(runtime.read(boot).unwrap(), f64::from(initial));
+    }
+}
+
 // ── The whole device: one fixture with all of the above ─────────────────────
 
 #[cfg(feature = "flex-script")]
@@ -501,6 +621,10 @@ mod fixture {
         include_bytes!("../../wasm/tests/fixtures/flex-generated-parts/firmware.wasm");
 
     fn run(script: &str) -> crate::flex_script::FlexTestResult {
+        run_on(script, SYSTEM, FIRMWARE)
+    }
+
+    fn run_on(script: &str, system: &str, firmware: &[u8]) -> crate::flex_script::FlexTestResult {
         let script: FlexTestScript = serde_yaml::from_str(script).unwrap();
         script.validate().unwrap();
         let config = FlexResultConfig {
@@ -511,7 +635,7 @@ mod fixture {
             sequence: script.steps(),
             limits: script.limits.clone(),
         };
-        run_script(&script, config, SYSTEM, FIRMWARE).result
+        run_script(&script, config, system, firmware).result
     }
 
     fn assert_pass(result: &crate::flex_script::FlexTestResult) {
@@ -562,5 +686,80 @@ mod fixture {
                 .replace("equals: \"1850\"", "equals: \"1851\"");
         let result = run(&script);
         assert_eq!(result.status, "fail");
+    }
+
+    // ── A part that is code: a radio that joins 50 ms after the request ─────
+
+    const RADIO: &str = r#"(module
+        (import "lw" "output" (func $output (param i32 i64)))
+        (memory (export "memory") 1) (func (export "lw_reset"))
+        (global $state (mut i32) (i32.const 0)) (global $left (mut i32) (i32.const 0))
+        (func $set (param i32) (global.set $state (local.get 0))
+            (call $output (i32.const 0) (i64.extend_i32_u (local.get 0))))
+        (func (export "lw_i2c_write") (param i32)
+            (global.set $left (i32.const 50000)) (call $set (i32.const 1)))
+        (func (export "lw_i2c_read") (result i32) (global.get $state))
+        (func (export "lw_advance_us") (param i32)
+            (global.set $left (i32.sub (global.get $left) (local.get 0)))
+            (if (i32.and (global.get $state) (i32.le_s (global.get $left) (i32.const 0)))
+                (then (call $set (i32.const 2))))))"#;
+
+    /// Request the join, then read the state every 10 ms until it is 2
+    /// (accepted). The result is the number of waits.
+    const JOIN: &str = r#"(module
+        (import "labwired" "advance_ns" (func $wait (param i32)))
+        (import "labwired" "i2c_transfer" (func $i2c (param i32 i32 i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1) (data (i32.const 0) "\01")
+        (func $radio (param $bus i32) (param $write i32) (param $read i32)
+            (drop (call $i2c (local.get $bus) (i32.const 0x42) (i32.const 0) (local.get $write)
+                (i32.const 8) (local.get $read))))
+        (func (export "run") (param $bus i32) (result i32) (local $waits i32)
+            (call $radio (local.get $bus) (i32.const 1) (i32.const 0))
+            (loop $poll
+                (call $radio (local.get $bus) (i32.const 0) (i32.const 1))
+                (if (i32.ne (i32.load8_u (i32.const 8)) (i32.const 2)) (then
+                    (call $wait (i32.const 10000000))
+                    (local.set $waits (i32.add (local.get $waits) (i32.const 1))) (br $poll))))
+            (local.get $waits)))"#;
+
+    fn join(radio: &str, sha256: Option<&str>) -> crate::flex_script::FlexTestResult {
+        let firmware = wat::parse_str(JOIN).unwrap();
+        let module = wat::parse_str(radio).unwrap();
+        let hash = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&module));
+        let system = format!(
+            r#"{{ schema_version: 1, name: radio, ports: [], cosim_models: [], parts: [{{ schema: labwired.part/v1,
+            type: "gen:radio", behavior: {{ primitive: wasm_block, outputs: [STATE],
+            wasm: {{ i2c_address: 0x42, sha256: "{}", module: "{}" }} }} }}],
+            i2c_buses: [{{ name: i2c0, frequency_hz: 100000, devices: [{{ id: radio, type: "gen:radio" }}] }}] }}"#,
+            sha256.unwrap_or(&hash),
+            labwired_config::base64::encode(&module)
+        );
+        let script = r#"{ schema_version: "1.0", inputs: { flex: s.yaml, firmware: f.wasm },
+            entry: { export: run, args: [{ bus: i2c0 }] }, assertions: [{ entry_result: { equals: 5 } },
+                { device_state: { device: radio, key: outputs, equals: { STATE: 2 } } }],
+            limits: { max_steps: 100000, max_time_ns: 1000000000 } }"#;
+        run_on(script, &system, &firmware)
+    }
+
+    #[test]
+    fn firmware_joins_a_coded_radio_only_after_its_join_time() {
+        assert_pass(&join(RADIO, None));
+    }
+
+    #[test]
+    fn a_coded_part_that_fails_stops_the_run_and_is_named() {
+        let request = "(global.set $left (i32.const 50000))";
+        let trap = &RADIO.replace(request, "(unreachable)");
+        let endless = &RADIO.replace(request, "(loop $l (br $l))");
+        for (radio, sha256, expected) in [
+            (trap.as_str(), None, "part 'radio' (gen:radio) failed"),
+            (endless, None, "within the work limit of one call"),
+            (RADIO, Some("00"), "'gen:radio': the module's sha256 is"),
+        ] {
+            let result = join(radio, sha256);
+            let message = result.message.unwrap_or_default();
+            assert_eq!(result.status, "error", "{message}");
+            assert!(message.contains(expected), "{message}");
+        }
     }
 }

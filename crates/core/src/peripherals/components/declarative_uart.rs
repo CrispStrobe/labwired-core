@@ -147,7 +147,7 @@ pub struct DeclarativeUartDevice {
     rx_frame: Vec<u8>,
     /// Device time in µs, credited by the hosting UART.
     elapsed_us: u64,
-    /// `frames.framing: silence`: frames are raw bytes that end on line idle.
+    /// Binary frames use the raw matcher with no text trimming or case folding.
     raw_frames: bool,
     /// Idle time that ends a silence frame, µs.
     gap_us: u64,
@@ -163,6 +163,10 @@ pub struct DeclarativeUartDevice {
     check_errors: u64,
     /// Paced by its own baud (`pace: device` or silence framing).
     paced: bool,
+    /// `config: tx_unwired` / `rx_unwired`: the drawing leaves the part's own TX
+    /// or RX pin open, so its bytes never leave, or the MCU's never arrive.
+    tx_unwired: bool,
+    rx_unwired: bool,
     /// Nanoseconds one character occupies the line. Only meaningful when paced.
     char_ns: u64,
     /// Nanoseconds of line time earned and not yet spent on a byte.
@@ -299,7 +303,7 @@ impl DeclarativeUartDevice {
         let paced = spec.paced_by_device();
         let char_ns = spec.char_time_ns().unwrap_or(0);
         let gap_us = spec.gap_us().unwrap_or(0);
-        let raw_frames = spec.frames.is_silence();
+        let raw_frames = spec.frames.is_binary();
         let frame_check = spec.frames.check;
         let capture_names = spec.capture_names();
 
@@ -338,6 +342,8 @@ impl DeclarativeUartDevice {
             expr_scale,
             channels,
             out_queue: VecDeque::new(),
+            tx_unwired: false,
+            rx_unwired: false,
             pending: VecDeque::new(),
             rx_frame: Vec::new(),
             elapsed_us: 0,
@@ -461,9 +467,10 @@ impl DeclarativeUartDevice {
     }
 
     fn drain_timer_requests(&mut self) {
-        for (name, start) in self.machine.take_timer_requests() {
+        for (name, start, after_us) in self.machine.take_timer_requests() {
             if start {
-                self.timers.start_named(&name, self.elapsed_us);
+                self.timers
+                    .start_named_after(&name, self.elapsed_us, after_us);
             } else {
                 self.timers.stop_named(&name);
             }
@@ -539,7 +546,7 @@ impl DeclarativeUartDevice {
         }
         self.elapsed_us = self.elapsed_us.saturating_add(us);
         self.machine.advance_time_us(us);
-        if self.raw_frames {
+        if self.spec.frames.is_silence() {
             self.check_silence(us);
         }
         if !self.timers.is_empty() {
@@ -685,6 +692,47 @@ impl DeclarativeUartDevice {
     /// arrived restarts the count and contributes nothing, so the count is a
     /// lower bound on the true idle and a frame can end late by at most one
     /// poll, never early.
+    /// Consume a binary packet using its declared length, not an idle gap.
+    /// Before a header starts, discard noise while preserving a partial sync.
+    /// Invalid lengths slide one byte and resynchronize without growing the
+    /// bounded frame buffer. An incomplete frame never dispatches a response.
+    fn on_length_field_byte(&mut self, byte: u8) {
+        let Some(length) = self.spec.frames.length_field else {
+            return;
+        };
+        self.rx_frame.push(byte);
+        loop {
+            let sync = &self.spec.frames.sync;
+            if !sync.is_empty() {
+                while !self.rx_frame.is_empty()
+                    && !sync.starts_with(&self.rx_frame[..self.rx_frame.len().min(sync.len())])
+                {
+                    self.rx_frame.remove(0);
+                }
+                if self.rx_frame.len() < sync.len() {
+                    return;
+                }
+            }
+            let offset = usize::from(length.offset);
+            let Some(&size) = self.rx_frame.get(offset) else {
+                return;
+            };
+            let total = usize::from(size) + usize::from(length.add);
+            if total <= offset || total > usize::from(self.spec.frames.max_bytes) {
+                self.rx_frame.remove(0);
+                continue;
+            }
+            if self.rx_frame.len() < total {
+                return;
+            }
+            let frame: Vec<u8> = self.rx_frame.drain(..total).collect();
+            self.on_raw_frame(&frame);
+            if self.rx_frame.is_empty() {
+                return;
+            }
+        }
+    }
+
     fn check_silence(&mut self, us: u64) {
         if self.rx_frame.is_empty() || self.rx_heard {
             self.rx_heard = false;
@@ -699,7 +747,7 @@ impl DeclarativeUartDevice {
         }
     }
 
-    /// A binary frame closed by silence: verify its checksum, match it against
+    /// A completed binary frame: verify its checksum, match it against
     /// the table, bind captures, and answer.
     ///
     /// Captures are bound from the FIRST entry whose pattern matches before the
@@ -848,6 +896,10 @@ impl DeclarativeUartDevice {
 }
 
 impl UartStreamDevice for DeclarativeUartDevice {
+    fn observed(&self, name: &str) -> Option<i64> {
+        self.machine.has_var(name).then(|| self.machine.var(name))
+    }
+
     fn paced_by_device(&self) -> bool {
         self.paced
     }
@@ -886,13 +938,22 @@ impl UartStreamDevice for DeclarativeUartDevice {
         // accumulated when its queue was empty), which is what made its "1 Hz"
         // stream really run at one sentence per 500 ms PLUS the drain time.
         self.advance(u64::from(elapsed_us));
-        if self.paced {
-            return self.paced_pop(elapsed_us);
-        }
-        self.out_queue.pop_front()
+        let sent = if self.paced {
+            self.paced_pop(elapsed_us)
+        } else {
+            self.out_queue.pop_front()
+        };
+        sent.filter(|_| !self.tx_unwired)
     }
 
     fn on_tx_byte(&mut self, byte: u8) {
+        if self.rx_unwired {
+            return;
+        }
+        if self.spec.frames.is_length_field() {
+            self.on_length_field_byte(byte);
+            return;
+        }
         if self.raw_frames {
             self.rx_heard = true;
             if self.rx_frame.len() < usize::from(self.spec.frames.max_bytes) {
@@ -1153,14 +1214,23 @@ impl crate::peripherals::kit::PeripheralKit for DeclarativeUartKit {
         if let Some(baud) = ctx.config_i64("baud").and_then(|b| u32::try_from(b).ok()) {
             device.set_baud(baud);
         }
+        device.tx_unwired = ctx.config_bool("tx_unwired").unwrap_or(false);
+        device.rx_unwired = ctx.config_bool("rx_unwired").unwrap_or(false);
         for name in self.descriptor.behavior.vars.keys() {
             if let Some(v) = ctx.config_i64(name) {
                 device.seed_var(name, v);
             }
         }
-        let uart = ctx.uart()?;
-        uart.attach_stream(Box::new(device));
-        Ok(())
+        // Any UART that hosts stream peers (the generic `Uart`, the i.MX RT
+        // LPUART, ...), not only the generic `Uart`.
+        let (ty, id, connection) = (
+            ctx.device_type().to_string(),
+            ctx.device_id().to_string(),
+            ctx.connection().to_string(),
+        );
+        ctx.uart_stream_host()?
+            .try_attach_stream_device(Box::new(device))
+            .map_err(|e| anyhow::anyhow!("{ty} '{id}': UART '{connection}': {e}"))
     }
 }
 
@@ -1271,6 +1341,18 @@ behavior:
         for b in line.bytes() {
             dev.on_tx_byte(b);
         }
+    }
+
+    #[test]
+    fn an_open_wire_carries_nothing() {
+        let mut dev = shell();
+        dev.tx_unwired = true;
+        send(&mut dev, "AT\r\n");
+        assert_eq!(drain(&mut dev), "");
+        let mut dev = shell();
+        dev.rx_unwired = true;
+        send(&mut dev, "AT\r\n");
+        assert_eq!(drain(&mut dev), "");
     }
 
     #[test]

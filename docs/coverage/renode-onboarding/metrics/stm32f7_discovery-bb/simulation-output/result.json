@@ -1,9 +1,9 @@
 {
   "result_schema_version": "1.0",
   "status": "pass",
-  "steps_executed": 6002828,
-  "cycles": 3492830,
-  "instructions": 6002828,
+  "steps_executed": 6000000,
+  "cycles": 6000000,
+  "instructions": 6000000,
   "stop_reason": "max_steps",
   "stop_reason_details": {
     "triggered_stop_condition": "max_steps",
@@ -13,7 +13,7 @@
     },
     "observed": {
       "name": "steps_executed",
-      "value": 6002828
+      "value": 6000000
     }
   },
   "limits": {
@@ -116,13 +116,17 @@
     "pending_exceptions_hi": [
       0,
       0,
+      0,
+      0,
+      0,
+      0,
       0
     ],
     "vtor": 0,
     "waiting_for_event": false,
     "event_register": false
   },
-  "firmware_hash": "7a254561d0343e28ba95c78203eb06aa85f5700b7fb9152cae5111f6eb24b9b3",
+  "firmware_hash": "7bf9273915357dfd5fdbf73a05acd0d428f51f1a12af7e81d4761c76ffdbb87e",
   "config": {
     "firmware": "examples/renode-onboarding/../../target/thumbv7em-none-eabi/release/firmware-stm32f746g-disco-smoke",
     "system": "examples/renode-onboarding/../../configs/systems/onboarding/stm32f7_discovery-bb.yaml",
@@ -554,7 +558,7 @@
   ],
   "logic_edges": {
     "dropped": 0,
-    "now_cycle": 3492830,
+    "now_cycle": 6000000,
     "channels": [
       {
         "ch": 0,
@@ -1001,9 +1005,9 @@
     "heap_top": 537198592
   },
   "metrics": {
-    "cycles": 3492830,
-    "instructions": 6002828,
-    "steps_executed": 6002828,
+    "cycles": 6000000,
+    "instructions": 6000000,
+    "steps_executed": 6000000,
     "memory_reads": 8355,
     "memory_writes": 1121,
     "peripheral_accesses": 268624,
@@ -1011,7 +1015,7 @@
     "pc_samples": [
       {
         "pc": 134236978,
-        "count": 9815,
+        "count": 19609,
         "symbol": "firmware_stm32f746g_disco_smoke::__cortex_m_rt_main"
       },
       {

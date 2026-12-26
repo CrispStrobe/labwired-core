@@ -179,6 +179,7 @@ labwired-loader = { path = "../loader" }
 svd-ingestor = { path = "../svd-ingestor" }
 svd-parser = "0.14"
 jpeg-decoder = { version = "0.3", default-features = false }
+wat = "1.0"
 
 [[test]]
 name = "qemu_arm_core"
@@ -225,11 +226,6 @@ required-features = ["qemu-arm"]
 # and makes an explicit `--test <name>` without the feature a hard error.
 # Adding a new `#![cfg(feature = ...)]` test file without a block here fails
 # `crates/core/src/tests/no_vacuous_test_targets.rs`.
-
-# #![cfg(feature = "event-scheduler")]
-[[test]]
-name = "bench_walk_free_kw41z"
-required-features = ["event-scheduler"]
 
 [[test]]
 name = "esp32_classic_ahb_fifo_wakes_uart"
@@ -457,6 +453,10 @@ required-features = ["jit", "jit-framework"]
 [[test]]
 name = "riscv_jit_c3_oled_differential"
 required-features = ["event-scheduler", "jit"]
+
+[[test]]
+name = "esp32c3_oled_firmware_route"
+required-features = ["event-scheduler"]
 
 # #![cfg(all(feature = "jit-framework", feature = "jit"))]
 [[test]]

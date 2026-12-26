@@ -46,7 +46,7 @@
 //! deliberate, explained change):
 //!
 //! ```text
-//! UPDATE_BUS_VISIBILITY_BASELINE=1 cargo test -p labwired-core --test bus_visibility
+//! UPDATE_BUS_VISIBILITY_BASELINE=1 cargo test -p labwired-core --test bus -- bus_visibility::
 //! ```
 
 use crate::common;
@@ -89,6 +89,13 @@ impl BusKind {
 /// `0x00` and `0xFF` are palindromic under a reversed shift and have let real
 /// mutations survive in this codebase twice.
 const PAYLOAD: [u8; 3] = [0x53, 0x1C, 0xE1];
+
+const AVR_TWI: &str =
+    "The AVR CPU drives TWI. The bus-side I2C device attachment has no PadLines cell.";
+const AVR_SPI: &str =
+    "The AVR CPU drives SPI. The bus-side SPI device attachment has no PadLines cell.";
+const AVR_DUAL_USART: &str =
+    "The AVR CPU drives USART0 and USART1. This MMIO harness cannot program them through the host queues.";
 
 /// Named, listed exclusions: chip + bus kind pairs that this gate does not yet
 /// drive to decodable edges, with the reason. Adding a silent `continue` instead
@@ -183,6 +190,15 @@ const EXCLUSIONS: &[(&str, BusKind, &str)] = &[
          output in CRL/CRH, which this harness does not program; no exact-part \
          UART byte is asserted (validation/bus_proof)",
     ),
+    // ESP32-S31: no UART bring-up arm for the S31 family in this harness.
+    // UART0 bytes are checked only locally by esp32s31_mosaico and the
+    // esp32s31-mosaico-button-led script with the out-of-tree rev0 ROM.
+    (
+        "esp32s31",
+        BusKind::Uart,
+        "no ESP32-S31 UART bring-up in this harness; bytes are checked only \
+         locally with the out-of-tree rev0 ROM; no CI proof",
+    ),
     // ESP32-C5: the esp32c5_uart model is a UART0 TX FIFO/console only. It
     // publishes no PadLines wire cell, so no TX edge reaches a pad. Bytes are
     // proven by the esp32c5-devkitc-1-n8r8 board smoke (uart_contains).
@@ -257,6 +273,33 @@ const EXCLUSIONS: &[(&str, BusKind, &str)] = &[
         BusKind::Uart,
         "no UART bring-up for the WCH V20x family in this harness yet; USART1 \
          bytes are proven by ch32_compiled_firmware",
+    ),
+    // CH32V307VCT6: the bring-up has no UART drive for the WCH V30x family.
+    // USART1 bytes are proven by
+    // ch32v307_fpu_firmware::ch32v307_fpu_firmware_matches_the_host_reference_on_usart1.
+    (
+        "ch32v307vct6",
+        BusKind::Uart,
+        "no UART bring-up for the WCH V30x family in this harness yet; USART1 \
+         bytes are proven by ch32v307_fpu_firmware",
+    ),
+    // CH32V203C8T6 SPI1/SPI2: F1-layout SPI with no WCH V20x drive in this
+    // harness. SPI2 TX frames paced by DMA1 channel 5 are proven by
+    // ch32_compiled_firmware::ch32v203_spi2_tx_dma_reaches_qingke_pfic_irq_31.
+    (
+        "ch32v203c8t6",
+        BusKind::Spi,
+        "no SPI bring-up for the WCH V20x family in this harness yet; SPI2 TX \
+         DMA is proven by ch32_compiled_firmware",
+    ),
+    // CH32V203C8T6 I2C1/I2C2: F1-layout I2C with no WCH V20x drive in this
+    // harness. Master reads on both buses are proven by
+    // ch32_compiled_firmware::ch32v203_i2c1_polled_and_i2c2_event_irq_49_read_the_bme280s.
+    (
+        "ch32v203c8t6",
+        BusKind::I2c,
+        "no I2C bring-up for the WCH V20x family in this harness yet; I2C1 and \
+         I2C2 master reads are proven by ch32_compiled_firmware",
     ),
     // F4U6 (QFN20), A4M6 (SOP16) and J4M6 (SOP8) are package variants of the
     // F4P6 die with the same pad-gated USART1 on PD5. Bytes are proven by
@@ -545,6 +588,15 @@ const EXCLUSIONS: &[(&str, BusKind, &str)] = &[
          baud divisor (CLKDIV), so bit_time_cycles() is None and no wire \
          waveform is narrated — there are no edges to decode",
     ),
+    // Same efr32s2_usart model as efr32mg26 (configs/chips/efr32mg24.yaml).
+    // USART0 bytes are checked by the pr-silabs-firmware CLI smoke instead.
+    (
+        "efr32mg24",
+        BusKind::Uart,
+        "the Efr32s2 layout models the console TX/RX byte path but captures no \
+         baud divisor (CLKDIV), so bit_time_cycles() is None and no wire \
+         waveform is narrated — there are no edges to decode",
+    ),
     (
         "esp32",
         BusKind::Spi,
@@ -553,38 +605,22 @@ const EXCLUSIONS: &[(&str, BusKind, &str)] = &[
     ),
     (
         "esp32s3",
-        BusKind::I2c,
-        "esp32s3.yaml is an address-map stub; from_config has no S3 I2C model",
-    ),
-    (
-        "esp32s3",
         BusKind::Spi,
-        "esp32s3.yaml is an address-map stub; from_config has no S3 SPI model",
-    ),
-    (
-        "esp32s3",
-        BusKind::Uart,
-        "esp32s3.yaml is an address-map stub; from_config has no S3 UART model",
-    ),
-    (
-        "esp32s3-devkitc-1-n16r8-adc",
-        BusKind::Uart,
-        "narrow N16R8 ADC profile of the S3 address-map stub; no UART bring-up for this family in the harness yet",
-    ),
-    (
-        "esp32s3-zero",
-        BusKind::I2c,
-        "esp32s3-zero.yaml inherits the S3 address-map stub",
+        "esp32s3.yaml declares esp32s3_spi for GP-SPI2/3, but this gate has no \
+         S3 SPI drive arm",
     ),
     (
         "esp32s3-zero",
         BusKind::Spi,
-        "esp32s3-zero.yaml inherits the S3 address-map stub",
+        "no S3 GP-SPI drive arm in this harness yet",
     ),
+    // Adafruit Feather ESP32-S3: a fourth name over the same S3 address map.
+    // Its I2C0/I2C1 and UART0 take the shared drives; SPI stays listed.
     (
-        "esp32s3-zero",
-        BusKind::Uart,
-        "esp32s3-zero.yaml inherits the S3 address-map stub",
+        "esp32s3-feather-4m",
+        BusKind::Spi,
+        "esp32s3-feather-4m.yaml declares spi2_s3 for the Reverse TFT's \
+         ST7789, but no Feather smoke claims SPI bus bytes",
     ),
     (
         "mkw41z4",
@@ -690,6 +726,21 @@ const EXCLUSIONS: &[(&str, BusKind, &str)] = &[
         "rp2350-feather",
         BusKind::Uart,
         "rp2350 die (Feather variant): from_config bus not yet edge-gated (no line cells)",
+    ),
+    // CPU-owned controllers in cpu/avr/{twi,mega_spi,usart}.rs. The ATmega168
+    // has only USART0, while both x4P parts have two independent USARTs.
+    ("atmega1284p", BusKind::I2c, AVR_TWI),
+    ("atmega1284p", BusKind::Spi, AVR_SPI),
+    ("atmega1284p", BusKind::Uart, AVR_DUAL_USART),
+    ("atmega644p", BusKind::I2c, AVR_TWI),
+    ("atmega644p", BusKind::Spi, AVR_SPI),
+    ("atmega644p", BusKind::Uart, AVR_DUAL_USART),
+    ("atmega168", BusKind::I2c, AVR_TWI),
+    ("atmega168", BusKind::Spi, AVR_SPI),
+    (
+        "atmega168",
+        BusKind::Uart,
+        "The AVR CPU drives USART0. This MMIO harness cannot program it through the host queue.",
     ),
     // AVR matrix twin: chip yaml uses generic type:i2c/spi (STM32-shaped
     // engines). Those models publish line_names for the logic analyzer but
@@ -866,8 +917,6 @@ fn ram_base_or(chip: &str, mapped: u64) -> u64 {
         | "esp32c6"
         | "esp32c6fh4"
         | "esp32"
-        | "esp32s3"
-        | "esp32s3-zero"
         | "esp32-devkitc-32e-gpio-smoke"
         | "esp32-devkitc-32e-uart1"
         | "nrf52840" => ram_base(chip),
@@ -879,11 +928,7 @@ fn ram_base(chip: &str) -> u64 {
     match chip {
         "esp32c3" => 0x3FC8_0000,
         "esp32c6" | "esp32c6fh4" => 0x4080_0000,
-        "esp32"
-        | "esp32s3"
-        | "esp32s3-zero"
-        | "esp32-devkitc-32e-gpio-smoke"
-        | "esp32-devkitc-32e-uart1" => 0x3FFC_0000,
+        "esp32" | "esp32-devkitc-32e-gpio-smoke" | "esp32-devkitc-32e-uart1" => 0x3FFC_0000,
         _ => 0x2000_0000,
     }
 }
@@ -1185,12 +1230,17 @@ enum Family {
     /// CLKDIV semantics), so only its own divisor constant is new — the C6's
     /// GPIO matrix exists but no SPI/I2C window is declared on this L1 target.
     Esp32c6,
-    /// ESP32-C5 and C61 HP cores. Each I²C0 is the C3-family command-list
-    /// engine (`esp32c5_i2c` / `esp32c61_i2c`, see their chip yamls), so they
-    /// take the C3/C6 I²C drive. Their UARTs carry EXCLUSIONS
-    /// rows; no UART or SPI drive is claimed for them.
+    /// ESP32-C5 and C61. Each I²C is the C3-family command-list engine
+    /// (`esp32c5_i2c` / `esp32c61_i2c`), so they take the C3/C6 I²C drive.
+    /// Their UARTs carry EXCLUSIONS rows; no UART or SPI drive is claimed.
     EspC3I2cOnly,
+    /// ESP32-S3 and its three profiles. Same C3-family I²C engine and the
+    /// shared Espressif UART IP (`esp32s3_uart`, 240 MHz core over the 80 MHz
+    /// APB source), so both buses have a real drive here. SPI stays excluded:
+    /// no S3 GP-SPI drive arm exists yet.
+    Esp32s3,
     Esp32,
+    Esp8266,
     /// Silicon Labs EFR32 Series 2. ⚠️ "SPI" here is a USART with `CTRL.SYNC` —
     /// the part has no separate SPI peripheral — so both kinds land in the same
     /// arm and drive different register blocks of the same shape.
@@ -1213,12 +1263,26 @@ fn family_of(chip: &str) -> Family {
         Family::Rp2040
     } else if chip.starts_with("nrf52") {
         Family::Nrf52
+    } else if chip == "esp8266" {
+        Family::Esp8266
     } else if chip == "esp32c3" {
         Family::Esp32c3
     } else if chip == "esp32c6" || chip == "esp32c6fh4" {
         Family::Esp32c6
     } else if chip == "esp32c5" || chip == "esp32c61" {
+        // The C5/C61 `esp32c5_i2c` / `esp32c61_i2c` are the same command-list
+        // engine (C3 register map and opcodes RSTART=6/WRITE=1/STOP=2); their
+        // UARTs carry EXCLUSIONS rows.
         Family::EspC3I2cOnly
+    } else if chip == "esp32s3"
+        || chip == "esp32s3-zero"
+        || chip == "esp32s3-feather-4m"
+        || chip == "esp32s3-devkitc-1-n16r8-adc"
+    {
+        // The S3 `esp32s3_i2c` is the same command-list engine, and every S3
+        // descriptor now declares `esp32s3_uart`, which is the shared EspUart
+        // (240 MHz core / 80 MHz APB source). Both drives are real.
+        Family::Esp32s3
     } else if chip == "esp32"
         || chip == "esp32-devkitc-32e-gpio-smoke"
         || chip == "esp32-devkitc-32e-uart1"
@@ -1383,6 +1447,18 @@ fn drive_uart(
             // 160/80 per frame).
             let _ = machine.bus.write_u32(inst.base + 0x14, 694);
             1388u64
+        }
+        Family::Esp32s3 => {
+            // Same EspUart CLKDIV (0x14) at the S3's 240 MHz core over the
+            // 80 MHz APB source: 694 * 240/80 = 2082 CPU cycles per bit, the
+            // reset divisor's 115200 baud.
+            let _ = machine.bus.write_u32(inst.base + 0x14, 694);
+            2082u64
+        }
+        Family::Esp8266 => {
+            // LX106 and APB run at 80 MHz. UART CLKDIV uses the APB clock.
+            let _ = machine.bus.write_u32(inst.base + 0x14, 694);
+            694u64
         }
         Family::Esp32 => {
             // Classic Esp32Uart: CLKDIV @ 0x14. Core 240 MHz / APB 80 MHz.
@@ -1583,7 +1659,10 @@ fn transmit_uart(family: Family, machine: &mut Machine<CortexM>, inst: &BusInsta
             let _ = machine.bus.write_u32(inst.base + 0x008, 1); // TASKS_STARTTX
             true
         }
-        Family::Esp32c3 | Family::Esp32c6 | Family::Esp32 => {
+        Family::Esp8266 => PAYLOAD
+            .iter()
+            .all(|&b| machine.bus.write_u32(inst.base, u32::from(b)).is_ok()),
+        Family::Esp32c3 | Family::Esp32c6 | Family::Esp32s3 | Family::Esp32 => {
             // FIFO @ 0x00 on EspUart / Esp32Uart. Also poke TDR for a generic
             // V2 UART that may share the same name on a stub yaml.
             for &b in &PAYLOAD {
@@ -1774,7 +1853,7 @@ fn drive_spi(
             let _ = machine.bus.write_u32(inst.base + 0x14, (1 << 4) | (1 << 2));
             // CMD
         }
-        Family::EspC3I2cOnly | Family::Unknown => {
+        Family::EspC3I2cOnly | Family::Esp32s3 | Family::Esp8266 | Family::Unknown => {
             return KindResult::Unsupported {
                 instance: inst.name.clone(),
                 reason: format!("no SPI bring-up for family of chip '{chip}'"),
@@ -1922,7 +2001,7 @@ fn transmit_spi(family: Family, machine: &mut Machine<CortexM>, inst: &BusInstan
             run(machine, PAYLOAD.len() as u64 * 10 * 160 + 256);
             true
         }
-        Family::EspC3I2cOnly | Family::Unknown => false,
+        Family::EspC3I2cOnly | Family::Esp32s3 | Family::Esp8266 | Family::Unknown => false,
     }
 }
 
@@ -2019,7 +2098,7 @@ fn drive_i2c(
                 .bus
                 .write_u32(inst.base + 0x588, u32::from(I2C_ADDR));
         }
-        Family::Esp32c6 | Family::EspC3I2cOnly => {
+        Family::Esp32c6 | Family::EspC3I2cOnly | Family::Esp32s3 => {
             // I²C0 (0x6000_4000) is the same esp32c3_i2c engine, so the C3
             // bring-up drives it verbatim. The C6's differing matrix signal
             // indices affect pad routing, not the controller's wire channels.
@@ -2052,7 +2131,7 @@ fn drive_i2c(
             // written, which is the difference between this and a pad probe.
             let _ = machine.bus.write_u32(inst.base + 0x04, 1); // EN
         }
-        Family::Unknown => {
+        Family::Esp8266 | Family::Unknown => {
             return KindResult::Unsupported {
                 instance: inst.name.clone(),
                 reason: format!("no I2C bring-up for family of chip '{chip}'"),
@@ -2207,7 +2286,7 @@ fn transmit_i2c(family: Family, machine: &mut Machine<CortexM>, inst: &BusInstan
             let _ = machine.bus.write_u32(reg_ctr, 1 << 5); // TRANS_START
             true
         }
-        Family::Esp32c6 | Family::EspC3I2cOnly => {
+        Family::Esp32c6 | Family::EspC3I2cOnly | Family::Esp32s3 => {
             // Same esp32c3_i2c command-list engine as the C3 arm.
             let cmd = |opcode: u32, byte_num: u32| (opcode << 11) | byte_num;
             let reg_cmd0 = inst.base + 0x58;
@@ -2225,7 +2304,7 @@ fn transmit_i2c(family: Family, machine: &mut Machine<CortexM>, inst: &BusInstan
             let _ = machine.bus.write_u32(reg_ctr, 1 << 5); // TRANS_START
             true
         }
-        Family::Unknown => false,
+        Family::Esp8266 | Family::Unknown => false,
     }
 }
 
@@ -2503,7 +2582,7 @@ fn bus_visibility_ratchet() {
         "docs/coverage/bus-visibility.md is stale — the measured matrix no longer \
          matches the committed one. The ratchet above already passed, so nothing \
          was LOST; regenerate in this commit with \
-         `UPDATE_BUS_VISIBILITY_BASELINE=1 cargo test -p labwired-core --test \
+         `UPDATE_BUS_VISIBILITY_BASELINE=1 cargo test -p labwired-core --test bus -- \
          bus_visibility` and review the diff — a new ✓ is coverage the doc has \
          not been told about yet."
     );

@@ -316,12 +316,14 @@ static DESCRIPTORS: &[(&str, &[u8])] = &[
     ("nrf5340/dppic_s.yaml", packed!("nrf5340/dppic_s.yaml")),
     ("nrf5340/ficr_s.yaml", packed!("nrf5340/ficr_s.yaml")),
     ("nrf5340/gpiote0_s.yaml", packed!("nrf5340/gpiote0_s.yaml")),
+    ("nrf5340/ipc_s.yaml", packed!("nrf5340/ipc_s.yaml")),
     (
         "nrf5340/oscillators_s.yaml",
         packed!("nrf5340/oscillators_s.yaml"),
     ),
     ("nrf5340/rtc0_s.yaml", packed!("nrf5340/rtc0_s.yaml")),
     ("nrf5340/rtc1_s.yaml", packed!("nrf5340/rtc1_s.yaml")),
+    ("nrf5340/saadc_s.yaml", packed!("nrf5340/saadc_s.yaml")),
     ("nrf5340/spu_s.yaml", packed!("nrf5340/spu_s.yaml")),
     ("nrf5340/timer0_s.yaml", packed!("nrf5340/timer0_s.yaml")),
     ("nrf5340/timer1_s.yaml", packed!("nrf5340/timer1_s.yaml")),
@@ -362,12 +364,24 @@ static DESCRIPTORS: &[(&str, &[u8])] = &[
         packed!("nrf54l15/global_grtc_s.yaml"),
     ),
     (
+        "nrf54l15/global_radio_s.yaml",
+        packed!("nrf54l15/global_radio_s.yaml"),
+    ),
+    (
         "nrf54l15/global_regulators_s.yaml",
         packed!("nrf54l15/global_regulators_s.yaml"),
     ),
     (
         "nrf54l15/global_rramc_s.yaml",
         packed!("nrf54l15/global_rramc_s.yaml"),
+    ),
+    (
+        "nrf54l15/global_saadc_s.yaml",
+        packed!("nrf54l15/global_saadc_s.yaml"),
+    ),
+    (
+        "nrf54l15/global_spim00_s.yaml",
+        packed!("nrf54l15/global_spim00_s.yaml"),
     ),
     (
         "nrf54l15/global_tampc_s.yaml",

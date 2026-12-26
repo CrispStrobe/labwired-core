@@ -429,6 +429,12 @@ pub trait Peripheral: std::fmt::Debug + Send {
     fn peek(&self, _offset: u64) -> Option<u8> {
         None
     }
+    /// Return the CPU-visible instruction byte in an execute-in-place
+    /// window. Only opt in for code memory with side-effect-free reads.
+    /// A debugger peek alone does not make an MMIO register executable.
+    fn read_xip_code_byte(&self, _offset: u64) -> Option<u8> {
+        None
+    }
     /// Latched CPU-reset request raised by this peripheral, e.g. a watchdog
     /// time-out with reset enabled. Returns `true` once per event and clears
     /// the latch. The machine drains it at a clean instruction boundary and
@@ -764,9 +770,15 @@ pub trait Peripheral: std::fmt::Debug + Send {
         word
     }
 
-    /// GPIO capability: read the firmware-visible output latch for `pin`.
-    /// Non-GPIO peripherals return `None`.
+    /// GPIO output value used by existing board and routing interfaces. Some
+    /// models gate this value by direction; use `read_gpio_latch` for evidence.
     fn read_gpio_output(&self, _pin: u8) -> Option<bool> {
+        None
+    }
+
+    /// The stored output latch, independent of direction and pad function.
+    /// Models that cannot establish this value return `None`.
+    fn read_gpio_latch(&self, _pin: u8) -> Option<bool> {
         None
     }
 
@@ -775,9 +787,8 @@ pub trait Peripheral: std::fmt::Debug + Send {
     /// `CRL`/`CRH`, nRF `DIR`, Kinetis `PDDR`, SAM `DIR`, EFR32 mode nibble, the
     /// ESP32 enable register plus output matrix).
     ///
-    /// `Some(false)` for an input, analog or alternate-function pad: the latch
-    /// [`read_gpio_output`](Self::read_gpio_output) reads is not what drives
-    /// such a pad. `None` means the model cannot say, which co-simulation
+    /// `Some(false)` for an input, analog or alternate-function pad: the GPIO
+    /// latch is not what drives such a pad. `None` means the model cannot say, which co-simulation
     /// refuses when a session is built rather than treating as "input".
     ///
     /// The default derives the answer from [`gpio_routing`](Self::gpio_routing),
@@ -792,12 +803,15 @@ pub trait Peripheral: std::fmt::Debug + Send {
         }
     }
 
-    /// GPIO capability: whether an input pad (`read_gpio_is_output == Some(false)`)
-    /// is released whatever its output latch holds. True for the ATmega port,
-    /// where `pinMode(INPUT)` clears `PORTx` yet the pad drives nothing; the
-    /// default `false` keeps the latch as the released level (STM32 `ODR`).
+    /// Opt in to treating every non-output pad as released, as on AVR and RP2040.
     fn gpio_input_is_released(&self) -> bool {
         false
+    }
+
+    /// Whether open-drain sampling should ignore the latch for this pin.
+    /// Ports that distinguish input from alternate or analog modes can override this.
+    fn gpio_pin_is_released(&self, pin: u8) -> bool {
+        self.gpio_input_is_released() && self.read_gpio_is_output(pin) == Some(false)
     }
 
     /// GPIO capability: the offsets of this port's output latch and input
@@ -811,6 +825,14 @@ pub trait Peripheral: std::fmt::Debug + Send {
     /// port model they know about.
     fn gpio_port_offsets(&self) -> Option<crate::peripherals::gpio::GpioPortOffsets> {
         None
+    }
+
+    /// GPIO capability: explicit bank-to-pad mapping for a block whose input
+    /// and output words split absolute pad numbers across several registers.
+    /// Empty for models without bank metadata. Single-word ports continue to
+    /// publish `gpio_port_offsets`; callers must not guess a bank layout.
+    fn gpio_register_banks(&self) -> &[crate::peripherals::gpio::GpioRegisterBank] {
+        &[]
     }
 
     /// Pin capability: this peripheral's pads, through the one pad interface
@@ -1177,6 +1199,13 @@ pub trait Peripheral: std::fmt::Debug + Send {
     /// state of the WIRE (for an open-drain bus, the wired-AND of every
     /// driver), never of a register.
     fn wire_lines(&self) -> Option<&crate::peripherals::pad_lines::PadLines> {
+        None
+    }
+
+    /// The cycle from which this peripheral still owes a watched pad edges: the
+    /// start of a transfer it publishes only once it has finished. A streaming
+    /// logic read stops there, so edges are handed out in time order.
+    fn unpublished_pad_edges_from(&self) -> Option<u64> {
         None
     }
 
@@ -1810,6 +1839,11 @@ pub trait Peripheral: std::fmt::Debug + Send {
         Vec::new()
     }
 
+    /// Require exactly one state entry on resume, even for older captures.
+    fn requires_runtime_snapshot(&self) -> bool {
+        false
+    }
+
     /// Restore from a previously-taken `runtime_snapshot()`. Default is
     /// a no-op: peripherals that don't override `runtime_snapshot`
     /// don't need to override this either.
@@ -1894,6 +1928,13 @@ pub trait Peripheral: std::fmt::Debug + Send {
         Vec::new()
     }
 
+    /// Whether a fresh write-path arm supersedes every queued wake for this
+    /// slot. Only peripherals with a single chain may opt in. Independent
+    /// channels and edge events must keep the default.
+    fn replaces_scheduled_wake(&self) -> bool {
+        false
+    }
+
     /// The peripheral whose scheduler wake this one's writes must arm, by bus
     /// index, when that is NOT itself.
     ///
@@ -1963,6 +2004,13 @@ pub trait Peripheral: std::fmt::Debug + Send {
     /// after each write to one (see `bus/spi_cs.rs`).
     fn gpio_chip_select_pins(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// True for a GPIO port whose CPU synchronizes SPI chip-select releases
+    /// itself right after the mirror write (classic AVR), so the bus must not
+    /// also watch it.
+    fn cpu_syncs_spi_cs_release(&self) -> bool {
+        false
     }
 
     /// Re-read the chip-select GPIOs named by [`Self::gpio_chip_select_pins`]
@@ -2185,6 +2233,12 @@ pub trait Peripheral: std::fmt::Debug + Send {
     /// no-op has no radio and returns false.
     fn attach_ble_air(&mut self, _air: crate::peripherals::ble_air::BleAirBus) -> bool {
         false
+    }
+
+    /// The actual nRF packet medium observed by this peripheral, if any.
+    /// No radio means no medium; never substitute a process-global trace.
+    fn nrf_air(&self) -> Option<&crate::peripherals::nrf52::radio::VirtualAirBus> {
+        None
     }
 
     /// Put this peripheral's IEEE 802.15.4 radio on `air` (a world's shared

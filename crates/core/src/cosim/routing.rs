@@ -763,13 +763,12 @@ enum ReadBinding {
 /// A resolved store → machine sink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WriteBinding {
-    /// `(IDR address, bit)` driven through `SystemBus::drive_input_bit` — the
-    /// same seam a `board_io` button and a sensor status line come through.
+    /// Physical input pad driven through the same seam as `board_io` buttons.
     /// `level` is the pad's Schmitt state: what it read last, which a voltage
     /// between VIL and VIH keeps. Low until a model says otherwise.
     PadInput {
-        addr: u64,
-        bit: u8,
+        peripheral: usize,
+        pad: u8,
         level: bool,
     },
     /// An ADC channel seeded through `SystemBus::seed_adc_channel`, on the
@@ -998,7 +997,10 @@ impl SignalRouter {
                     )
                 } else if configs.iter().any(|other| other.step_ns != config.step_ns) {
                     Some("circuit BLDC coupling requires every model in this session to use the same step_ns; mixed-rate motor coupling is unsupported".to_owned())
-                } else if config.adapter != ManifestCosimAdapter::Analog || config.step_ns == 0 {
+                } else if config.adapter != ManifestCosimAdapter::Analog
+                    || super::analog_ngspice::selects_ngspice(config) != Ok(false)
+                    || config.step_ns == 0
+                {
                     Some("circuit BLDC coupling requires one in-core analog model with an explicit positive step_ns".to_owned())
                 } else {
                     None
@@ -1058,7 +1060,7 @@ impl SignalRouter {
                 direction_binding(owner.dev.as_ref(), peripheral, pad_number, path, pad)
             }
             SignalPath::GpioInput { pad } => {
-                let (peripheral, bit) = resolve_pad_owner_idr(bus, pad, path)?;
+                let (peripheral, bit) = resolve_pad_number(bus, pad, path)?;
                 Ok(ReadBinding::Input { peripheral, bit })
             }
             SignalPath::GpioPad { pad } => {
@@ -1124,15 +1126,10 @@ impl SignalRouter {
     ) -> Result<WriteBinding, RoutingError> {
         match parsed {
             SignalPath::GpioInput { pad } => {
-                let (addr, bit) = SystemBus::resolve_pin_idr(bus, pad).ok_or_else(|| {
-                    RoutingError::UnknownPad {
-                        path: path.to_string(),
-                        pad: pad.clone(),
-                    }
-                })?;
+                let (peripheral, pad) = resolve_pad_number(bus, pad, path)?;
                 Ok(WriteBinding::PadInput {
-                    addr,
-                    bit,
+                    peripheral,
+                    pad,
                     level: false,
                 })
             }
@@ -1268,6 +1265,12 @@ impl SignalRouter {
         self.reads.iter().map(|(path, _)| path.as_str())
     }
 
+    pub(crate) fn claims_adc(&self, peripheral: &str, channel: u8) -> bool {
+        self.writes
+            .iter()
+            .any(|(_, w)| w.adc_endpoint() == Some((peripheral, channel)))
+    }
+
     /// Compare the resolved endpoints, not their spelling. For example,
     /// `board.analog.pa0_volts` and `adc.adc1.0_volts` can name one ADC input.
     pub(crate) fn validate_unique_writers(&self) -> Result<(), String> {
@@ -1303,7 +1306,6 @@ impl SignalRouter {
         let Some(index) = bus.find_peripheral_index_by_name(peripheral) else {
             return false;
         };
-        let owner = &bus.peripherals[index];
         self.reads.iter().any(|(_, binding)| match *binding {
             ReadBinding::PadLevel { peripheral, pad }
             | ReadBinding::PadVolts { peripheral, pad }
@@ -1314,11 +1316,9 @@ impl SignalRouter {
             }
             ReadBinding::MotorBackEmf { .. } | ReadBinding::MotorPhaseBackEmf { .. } => false,
         }) || self.writes.iter().any(|(_, binding)| match *binding {
-            WriteBinding::PadInput { addr, bit, .. } => {
-                addr >= owner.base
-                    && addr < owner.base + owner.size
-                    && pad_number(owner.dev.as_ref(), addr - owner.base, bit) == pin
-            }
+            WriteBinding::PadInput {
+                peripheral, pad, ..
+            } => peripheral == index && pad == pin,
             _ => false,
         })
     }
@@ -1450,7 +1450,11 @@ impl SignalRouter {
             };
             match binding {
                 WriteBinding::DeviceSupply { .. } => {} // Published in the atomic batch above.
-                WriteBinding::PadInput { addr, bit, level } => {
+                WriteBinding::PadInput {
+                    peripheral,
+                    pad,
+                    level,
+                } => {
                     let next = match value {
                         CosimSignalValue::F64(volts) => {
                             match InputThresholds::next_level_for_bus(bus, *level, *volts) {
@@ -1476,7 +1480,7 @@ impl SignalRouter {
                         },
                     };
                     *level = next;
-                    if !bus.drive_input_bit(*addr, *bit, next) {
+                    if !bus.set_peripheral_gpio_input(*peripheral, *pad, next) {
                         errors.push(RoutingError::DriveRejected { path: path.clone() });
                     }
                 }
@@ -1799,11 +1803,14 @@ fn signal_as_f64(value: &CosimSignalValue) -> Option<f64> {
 /// Resolve a pad label to `(owning peripheral index, pad number)`, the shape
 /// the live-pad probe and own-drive queries take.
 fn resolve_pad_number(bus: &SystemBus, pad: &str, path: &str) -> Result<(usize, u8), RoutingError> {
-    let (addr, bit) =
-        SystemBus::resolve_pin_idr(bus, pad).ok_or_else(|| RoutingError::UnknownPad {
-            path: path.to_string(),
-            pad: pad.to_string(),
-        })?;
+    let Some((addr, bit)) = SystemBus::resolve_pin_idr(bus, pad) else {
+        return bus
+            .resolve_named_pad(pad)
+            .ok_or_else(|| RoutingError::UnknownPad {
+                path: path.to_string(),
+                pad: pad.to_string(),
+            });
+    };
     let idx = bus
         .find_peripheral_index(addr)
         .ok_or_else(|| RoutingError::UnknownGpio {
@@ -1834,7 +1841,8 @@ fn resolve_pad_owner_odr(
             path: path.to_string(),
             pad: pad.to_string(),
         })?;
-    Ok((idx, bit))
+    let owner = &bus.peripherals[idx];
+    Ok((idx, pad_number(owner.dev.as_ref(), addr - owner.base, bit)))
 }
 
 /// Register offset of the ESP32 family's second output bank (`GPIO_OUT1`),
@@ -1842,17 +1850,23 @@ fn resolve_pad_owner_odr(
 /// bits.
 const ESP32_GPIO_OUT1_OFFSET: u64 = 0x10;
 
-/// The pad NUMBER an `(ODR address, bit)` resolution names.
+/// The pad NUMBER an `(ODR or IDR address, bit)` resolution names.
 ///
 /// A GPIO port's bit is its pad (`Peripheral::gpio_port_offsets` says so). The
 /// ESP32 family's single `gpio` block is the exception: its resolver splits
 /// pads 32.. into `GPIO_OUT1` as bank-relative bits, while
 /// `read_gpio_is_output` numbers pads absolutely. Handing it the bank bit
-/// would report GPIO1's direction for GPIO33.
+/// would report GPIO1's direction for GPIO33. S3 IN1 at +0x40 uses
+/// the same bank-relative encoding and must be expanded for input probes too.
 fn pad_number(owner: &dyn Peripheral, register_offset: u64, bit: u8) -> u8 {
     let is_port = owner.gpio_port_offsets().is_some();
-    if !is_port && register_offset == ESP32_GPIO_OUT1_OFFSET {
-        bit.saturating_add(32)
+    if let Some(bank) = owner.gpio_register_banks().iter().find(|bank| {
+        (register_offset == bank.input || register_offset == bank.output) && bit < bank.pad_count
+    }) {
+        return bank.first_pad + bit;
+    }
+    if !is_port && bit < 32 && register_offset == ESP32_GPIO_OUT1_OFFSET {
+        bit + 32
     } else {
         bit
     }
@@ -1882,26 +1896,6 @@ fn direction_binding(
         peripheral,
         pad: pad_number,
     })
-}
-
-/// [`resolve_pad_owner_odr`]'s input-register twin.
-fn resolve_pad_owner_idr(
-    bus: &SystemBus,
-    pad: &str,
-    path: &str,
-) -> Result<(usize, u8), RoutingError> {
-    let (addr, bit) =
-        SystemBus::resolve_pin_idr(bus, pad).ok_or_else(|| RoutingError::UnknownPad {
-            path: path.to_string(),
-            pad: pad.to_string(),
-        })?;
-    let idx = bus
-        .find_peripheral_index(addr)
-        .ok_or_else(|| RoutingError::UnknownGpio {
-            path: path.to_string(),
-            pad: pad.to_string(),
-        })?;
-    Ok((idx, bit))
 }
 
 /// A co-simulation bound to one machine: the runner, the pin routing, the
@@ -2413,6 +2407,18 @@ impl CosimSession {
         machine: &mut Machine<C>,
         request: AdvanceRequest,
     ) -> Result<CosimAdvance, CosimAdvanceError> {
+        // Co-simulation adapters may perform work for every elapsed cycle.
+        // Until they expose their own work accounting, conservatively spend
+        // at most the work allowance as ordinary fuel across ALL chunks.
+        let work_is_binding = request
+            .limits()
+            .work
+            .is_some_and(|work| request.limits().fuel.is_none_or(|fuel| work < fuel));
+        let request = if work_is_binding {
+            request.with_fuel_limit(request.limits().work)
+        } else {
+            request
+        };
         let limits = request.limits();
         let mut total: Option<CosimAdvance> = None;
         loop {
@@ -2453,7 +2459,7 @@ impl CosimSession {
 
             let budget_spent = match chunk_report.stop {
                 // The chunk's fuel was everything that was left.
-                AdvanceStop::FuelLimit => true,
+                AdvanceStop::FuelLimit | AdvanceStop::WorkLimit => true,
                 // Either the request's own cycle budget, or just a boundary.
                 AdvanceStop::CycleLimit => {
                     cycles_left.is_some_and(|left| chunk_report.elapsed_cycles >= left)
@@ -2466,7 +2472,11 @@ impl CosimSession {
             };
             let made_no_progress = chunk_report.primary_steps == 0 && chunk_report.idle_cycles == 0;
             if budget_spent || made_no_progress {
-                return Ok(total.expect("at least one chunk ran"));
+                let mut total = total.expect("at least one chunk ran");
+                if work_is_binding && total.report.stop == AdvanceStop::FuelLimit {
+                    total.report.stop = AdvanceStop::WorkLimit;
+                }
+                return Ok(total);
             }
         }
     }

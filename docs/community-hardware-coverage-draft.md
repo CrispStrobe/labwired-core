@@ -263,6 +263,226 @@ void setup() {
 void loop() {}
 ```
 
+### Adafruit ESP32-S3 Feather (PID 5477, 4 MB flash / 2 MB PSRAM)
+
+This is board-depth maintenance for the **ESP32-family rank 1** target, not a
+new silicon pick. Adafruit's live listing checked 2026-11-30 05:16 UTC shows
+the selected 4 MB / 2 MB PSRAM variant at $17.50 and 80 in stock. The local
+smoke enables the NeoPixel supply on GPIO21, sends a red WS2812 frame through
+the S3 RMT0 model to GPIO33, and checks both the UART marker and decoded pixel
+artifact.
+It does not claim ROM boot, PSRAM, or physical-board validation.
+
+- [Board scope, copy-paste sketch, and smoke command](../examples/adafruit-feather-esp32s3/README.md)
+- [Live Adafruit availability and pin-map receipt](../examples/adafruit-feather-esp32s3/evidence/vendor-status.md)
+- [Committed local smoke evidence](../examples/adafruit-feather-esp32s3/evidence/rgb/)
+
+### Adafruit ESP32-S3 Reverse TFT Feather (PID 5691)
+
+ESP32 remains demand rank 1 (38% of reported MCU use); this board-specific
+profile adds the onboard ST7789 controller on SPI2/FSPI. The exact Adafruit
+listing is out of stock, while DigiKey lists manufacturer part 5691 as active
+and in stock. The smoke checks three RGB565 color blocks in the simulated
+controller framebuffer and includes a wrong-D/C negative control. It does not
+claim the physical glass crop, orientation, power switching, or backlight.
+
+- [Board scope, copy-paste sketch, and smoke command](../examples/adafruit-feather-esp32s3-reverse-tft/README.md)
+- [Live Adafruit and DigiKey status receipt](../examples/adafruit-feather-esp32s3-reverse-tft/vendor-status.md)
+- [Committed UART and display artifact evidence](../examples/adafruit-feather-esp32s3-reverse-tft/evidence/)
+
+```cpp
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+#include <SPI.h>
+
+Adafruit_ST7789 display(7, 39, 40);  // CS, D/C, reset
+void setup() {
+  pinMode(21, OUTPUT); digitalWrite(21, HIGH);  // TFT/STEMMA power
+  pinMode(45, OUTPUT); digitalWrite(45, HIGH); // TFT backlight
+  SPI.begin(36, 37, 35, 7);                    // SCK, MISO, MOSI, CS
+  display.init(135, 240);
+  display.setRotation(3);
+  display.fillScreen(ST77XX_BLACK);
+  display.fillRect(8, 8, 32, 24, ST77XX_RED);
+}
+void loop() {}
+```
+
+```cpp
+#include <Adafruit_NeoPixel.h>
+
+constexpr int kPixelPower = 21;
+constexpr int kPixelData = 33;
+Adafruit_NeoPixel pixel(1, kPixelData, NEO_GRB + NEO_KHZ800);
+
+void setup() {
+  pinMode(kPixelPower, OUTPUT);
+  digitalWrite(kPixelPower, HIGH);
+  pixel.begin();
+  pixel.setPixelColor(0, pixel.Color(255, 0, 0));
+  pixel.show();
+}
+
+void loop() {}
+```
+
+The MAX17048, battery charger and path, STEMMA QT power and I2C path, native
+USB, RF, PSRAM, modeled power rails, and GPIO21 electrical gating remain outside
+this smoke. `system`, `rtc_cntl_stub`, and `efuse_stub` remain declaration
+placeholders; the test does not access them.
+
+### ESP32-S2-DevKitC-1-N8R2 onboard RGB LED
+
+This is board-depth maintenance for the **ESP32-family rank 1** target, not a
+new silicon pick. Espressif's live guide recommends the exact N8R2 SKU with
+8 MB flash and 2 MB PSRAM; Mouser's exact MPN page showed 133 in stock and
+ready to ship on 2026-11-30. The smoke uses the S2 RMT TX model and GPIO matrix
+to send one red WS2812 frame on the onboard GPIO18 LED, then checks both the
+UART completion marker and decoded pixel artifact. It does not claim ROM boot,
+PSRAM, or physical-board validation.
+
+- [Board scope, copy-paste sketch, and smoke command](../examples/esp32s2-devkitc-1-n8r2/README.md)
+- [Live exact-SKU availability receipt](../examples/esp32s2-devkitc-1-n8r2/evidence/vendor-status.md)
+- [Committed local RGB smoke evidence](../examples/esp32s2-devkitc-1-n8r2/evidence/rgb/)
+
+```cpp
+#include <Adafruit_NeoPixel.h>
+
+Adafruit_NeoPixel pixel(1, 18, NEO_GRB + NEO_KHZ800);
+
+void setup() {
+  pixel.begin();
+  pixel.setPixelColor(0, pixel.Color(255, 0, 0));
+  pixel.show();
+}
+
+void loop() {}
+```
+
+The mask ROM, flash-cache/MMU boot, UART baud timing and RX, general IO_MUX,
+USB OTG, Wi-Fi, PSRAM controller, ADC, buttons, and board power remain outside
+this profile. The USB-UART bridge is represented by the host-console endpoint.
+
+### LilyGO T-Display (ESP32, 4 MB [Q224])
+
+This is board depth for the **ESP32-family rank 1** target and the first
+classic-ESP32 (LX6) board with an onboard display. LilyGO's store listed the
+4 MB [Q224] variant as available at USD 8.04 on 2026-12-01. The smoke sends
+ST7789 commands and three RGB565 blocks on SPI3/VSPI, then checks the UART
+marker and the decoded framebuffer. A wrong-D/C negative control keeps the
+framebuffer black.
+
+- [Board scope, copy-paste sketch, and smoke command](../examples/lilygo-t-display-esp32/README.md)
+- [Live availability receipt](../examples/lilygo-t-display-esp32/vendor-status.md)
+- [Committed local display smoke evidence](../examples/lilygo-t-display-esp32/evidence/)
+
+```cpp
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+#include <SPI.h>
+
+Adafruit_ST7789 display(5, 16, 23);  // CS, DC, RST
+
+void setup() {
+  pinMode(4, OUTPUT);
+  digitalWrite(4, HIGH);  // backlight
+  SPI.begin(18, -1, 19, 5);  // SCK, MISO, MOSI, CS
+  display.init(135, 240);
+  display.fillScreen(ST77XX_BLACK);
+  display.fillRect(8, 8, 32, 24, ST77XX_RED);
+}
+
+void loop() {}
+```
+
+The 135x240 glass crop, orientation, backlight, buttons, battery ADC, CH9102
+USB-serial bridge, and RF remain outside this profile.
+
+### M5Stack ATOM Lite (ESP32-PICO-D4)
+
+This is board depth for the **ESP32-family rank 1** target and the first
+classic-ESP32 (LX6) board with an onboard addressable LED. M5Stack's store
+listed SKU C008 as in stock at USD 7.50 on 2026-12-07. The smoke sends one
+SK6812 pixel from RMT0 on G27 and checks the decoded GRB bytes. A negative
+control moves the LED input to G26 and requires zero lit pixels. The same
+change makes the classic RMT divider count APB or REF_TICK, not core cycles.
+
+- [Board scope, copy-paste sketch, and smoke command](../examples/m5stack-atom-lite/README.md)
+- [Live availability receipt](../examples/m5stack-atom-lite/vendor-status.md)
+- [Committed local LED smoke evidence](../examples/m5stack-atom-lite/evidence/)
+
+```cpp
+void setup() {
+  rgbLedWrite(27, 0x12, 0x34, 0x56);  // SK6812 on G27: red, green, blue
+}
+
+void loop() {}
+```
+
+The smoke does not run this sketch. Its fast-boot fixture writes the RMT
+registers directly and bypasses Arduino/IDF startup.
+
+The G39 button, G12 IR LED, Grove port, USB-serial bridge, and RF remain
+outside this profile.
+
+### M5Stack AtomS3U (ESP32-S3FN8)
+
+This is board depth for the **ESP32-family rank 1** target on the S3 (LX7).
+M5Stack's store listed SKU K125 as in stock at USD 12.50 on 2026-12-07. The
+smoke sends one WS2812 pixel from RMT0 on G35 and checks the decoded GRB
+bytes. A negative control moves the LED input to G36 and requires zero lit
+pixels. The same change makes the S3 RMT divider count the SYS_CONF group
+clock (APB, RC_FAST or XTAL), not core cycles.
+
+- [Board scope, copy-paste sketch, and smoke command](../examples/m5stack-atoms3u/README.md)
+- [Live availability receipt](../examples/m5stack-atoms3u/vendor-status.md)
+- [Committed local LED smoke evidence](../examples/m5stack-atoms3u/evidence/)
+
+```cpp
+void setup() {
+  rgbLedWrite(35, 0x12, 0x34, 0x56);  // WS2812 on G35: red, green, blue
+}
+
+void loop() {}
+```
+
+The G41 button, G12 IR LED, PDM microphone, Grove port, USB, and RF remain
+outside this profile.
+
+### Adafruit QT Py ESP32-S3 (PID 5426) + BME280
+
+This is board depth for the **ESP32-family rank 1** target on the S3 (LX7).
+Adafruit listed PID 5426 as "42 in stock" at USD 12.50 on 2026-12-07. The
+smoke reads a BME280 on the STEMMA QT port through I2C1 (GPIO41/GPIO40) and
+sends one WS2812 pixel from RMT0 to the NeoPixel on GPIO39. A negative
+control moves the breakout to the Wire pads and the LED input to GPIO38. It
+requires an I2C NACK and zero lit pixels.
+
+- [Board scope, copy-paste sketch, and smoke command](../examples/adafruit-qtpy-esp32s3/README.md)
+- [Live availability receipt](../examples/adafruit-qtpy-esp32s3/vendor-status.md)
+- [Committed local sensor and LED smoke evidence](../examples/adafruit-qtpy-esp32s3/evidence/)
+
+```cpp
+#include <Wire.h>
+
+void setup() {
+  Serial.begin(115200);
+  Wire1.begin(SDA1, SCL1, 100000);  // STEMMA QT: GPIO41 / GPIO40
+  Wire1.beginTransmission(0x77);
+  Wire1.write(0xD0);
+  Wire1.endTransmission(false);
+  Wire1.requestFrom(0x77, 1);
+  Serial.printf("BME280_ID=0x%02X\n", Wire1.read());
+  pinMode(NEOPIXEL_POWER, OUTPUT);
+  digitalWrite(NEOPIXEL_POWER, NEOPIXEL_POWER_ON);
+  rgbLedWrite(PIN_NEOPIXEL, 0x12, 0x34, 0x56);
+}
+
+void loop() {}
+```
+
+The BOOT button, castellated pads, USB, and RF remain outside this profile.
+
 ## Arduino kit boards — rank 3, 37% of main-project kits
 
 ### Arduino UNO R4 Minima + BME280
@@ -910,6 +1130,10 @@ not physical-silicon or side-channel validation.
 
 ## WCH — Tier C vendor bet (not a measured survey rank)
 
+CH32V203 follow-up work is a Tier C WCH capability investment, not a measured
+survey pick. It is outside the MCU survey's ranked list; future demand picks
+should return to the Tier A/B targets.
+
 ### WCH CH32V003EVT
 
 This exact evaluation board is currently listed in stock by two retailers. The
@@ -941,3 +1165,127 @@ void main(void) {
   }
 }
 ```
+
+### WCH CH32V203C8T6 — USART1 RX interrupt
+
+The exact CH32V203C8T6 was listed by LCSC as in stock on 2026-11-27; WCH's live
+product page describes the CH32V203 family and links its datasheet. The current
+model boots a ch32fun-based fixture, receives injected `wch!` through USART1
+RXNE, vectors IRQ 53 through the QingKe PFIC, and transmits the received bytes
+back through USART1 TX. The no-IRQ negative control prints a timeout marker
+instead of echoing bytes. This is local simulator evidence; it is not hardware
+confirmation. USART2 IRQ
+54 is wired but has no firmware smoke yet. I2C, CAN and USB
+remain outside the model.
+
+- [Copy-paste C example, smoke command, and stated model scope](../examples/ch32v203c8t6/README.md#usart-rx-irq)
+- [Live WCH product and LCSC availability receipt](../examples/ch32v203c8t6/evidence/vendor-status.md)
+- [Committed USART1 RX IRQ smoke evidence](../examples/ch32v203c8t6/evidence/ch32fun-usart-rx-irq-smoke/)
+
+### WCH CH32V203C8T6 — SPI2 TX on DMA1
+
+A ch32fun-based fixture runs SPI2 as a 16-bit master fed by DMA1 channel 5 in
+circular mode. The channel 5 interrupt (PFIC IRQ 31) logs half-transfer and
+transfer-complete for three laps, and USART1 prints
+`SPI2_DMA events=HTHTHT laps=3 cntr=8`. With the DMA channel IRQ lines removed
+from the descriptor, no handler runs. This is local simulator evidence; it is
+not hardware confirmation. SPI1, SPI RX and the other DMA channels have no
+V203 smoke.
+
+- [Copy-paste C example, smoke command, and stated model scope](../examples/ch32v203c8t6/README.md#spi2-tx-dma)
+- [Committed SPI2 DMA smoke evidence](../examples/ch32v203c8t6/evidence/spi-dma-smoke/)
+
+### WCH CH32V203C8T6 — TIM2 update and TIM1 compare interrupts
+
+A ch32fun-based fixture runs TIM2 and TIM1 at 1 kHz. The TIM2 update
+interrupt (PFIC IRQ 44) and the TIM1 CH1 compare interrupt (PFIC IRQ 43)
+count events, and USART1 prints `TIM2_UP=11 ms=10 TIM1_CC1=11`: 10 update
+periods measure 10 ms of SysTick time. With the TIM2 IRQ line removed from
+the descriptor, no TIM2 handler runs. This is local simulator evidence; it is
+not hardware confirmation. Timer outputs and capture inputs do not reach GPIO
+pads, and TIM3/TIM4 have no V203 smoke.
+
+- [Copy-paste C example, smoke command, and stated model scope](../examples/ch32v203c8t6/README.md#timer-interrupts)
+- [Committed timer interrupt smoke evidence](../examples/ch32v203c8t6/evidence/tim-irq-smoke/)
+
+### WCH CH32V203C8T6 — ADC1 end-of-conversion interrupt and ADC2
+
+A ch32fun-based fixture calibrates ADC1 and ADC2 and starts single
+conversions by software. With PA0 held at 1650 mV and PA1 at 825 mV, USART1
+prints `ADC1_IN0=2047 VREF=1489 ADC2_IN1=1023 irqs=2`: ADC1 returns IN0 and
+VREFINT through the EOC interrupt (PFIC IRQ 34), and ADC2 is polled. With the
+ADC1 IRQ line removed from the descriptor, no ADC1 handler runs. This is
+local simulator evidence; it is not hardware confirmation. The V20x PGA,
+TKey and dual-ADC modes are not modelled.
+
+- [Copy-paste C example, smoke command, and stated model scope](../examples/ch32v203c8t6/README.md#adc)
+- [Committed ADC smoke evidence](../examples/ch32v203c8t6/evidence/adc-irq-smoke/)
+
+### WCH CH32V203C8T6 — I2C1 polled and I2C2 interrupt-driven BME280 reads
+
+A ch32fun-based fixture runs I2C1 (PB6/PB7) and I2C2 (PB10/PB11) as masters,
+each with a BME280 model. USART1 prints
+`I2C1 id=60 dig_T1=28528 T2l=43 I2C2 id=60 ev_irqs=8`: I2C1 reads the chip id
+and three calibration bytes polled, and I2C2 reads the chip id through the
+event interrupt (PFIC IRQ 49). With the I2C2 IRQ line removed from the
+descriptor, the I2C2 read times out. This is local simulator evidence; it is
+not hardware confirmation. Slave mode, the error interrupts and the I2C1
+remap to PB8/PB9 are not smoke-tested.
+
+- [Copy-paste C example, smoke command, and stated model scope](../examples/ch32v203c8t6/README.md#i2c)
+- [Committed I2C smoke evidence](../examples/ch32v203c8t6/evidence/i2c-bme280-smoke/)
+
+### WeAct BluePill Plus (CH32V203C8T6)
+
+A buyable WeAct core board (live AliExpress listing, 2026-11-28: "+1,000
+sold", €3.35) on the existing CH32V203C8T6 model. The board profile wires the
+blue LED on PB2 and the user KEY on PA0, as WeAct's MIT board repository
+documents. A clean-room rewrite of WeAct's own CH32V203 template prints the
+WeAct banner on USART1, blinks PB2 every 250 ms, and blinks every 100 ms after
+a KEY press. A checker measures the PB2 half-periods from the run:
+251.06 ms before the press, 100.43 ms after it. With the press removed, the
+rate stays at 250 ms and the smoke fails. The firmware stays on the 8 MHz HSI
+because the model has no V20x PLL x18. USB is not modelled. This is local
+simulator evidence; it is not hardware confirmation.
+
+- [Board scope, copy-paste example, and smoke command](../examples/weact-bluepill-plus-ch32v203/README.md)
+- [Live WeAct listing receipt](../examples/weact-bluepill-plus-ch32v203/vendor-status.md)
+- [Committed smoke, checker and negative-control evidence](../examples/weact-bluepill-plus-ch32v203/evidence/template-smoke/)
+
+### WCH CH32V307VCT6 — hardware floating point (QingKe V4F)
+
+LCSC listed the exact CH32V307VCT6 with 1,745 in stock on 2026-11-28; WCH's
+live product page describes the part as a QingKe V4F with an FPU, 256 KB
+flash and 64 KB SRAM. This is the first slice of the part. The model now runs
+the RV32F extension: ch32fun builds every CH32V30x image with
+`-march=rv32imafc`, so no default image ran before. A ch32fun-based fixture
+does single-precision arithmetic in `main` and in the SysTick handler and
+prints 23 results on USART1. The stream is byte-identical to the output of
+the same C file built for the host. On the V4B core (no FPU) the same image
+stops at its first F instruction. The arithmetic also matches 7,271,629
+results and exception flags produced by x86-64 hardware in four rounding
+modes. Unmodified ch32fun `blink` and `debugprintfdemo` for the V30x pass.
+Only RCC, GPIO A to E, USART1 TX, SysTick and the debug printf channel are in
+the descriptor; every other V307 peripheral is absent. This is local
+simulator evidence; it is not hardware confirmation.
+
+- [Copy-paste C example, smoke commands, and stated model scope](../examples/ch32v307vct6/README.md)
+- [Live WCH product and LCSC availability receipt](../examples/ch32v307vct6/evidence/vendor-status.md)
+- [Committed smoke evidence](../examples/ch32v307vct6/evidence/)
+
+### WCH CH32V307V-EVT-R1 evaluation board
+
+WCH is the Tier C vendor bet; the demand survey gives CH32V307 no separate
+rank. LCSC listed the exact CH32V307V-EVT-R1 evaluation board in stock on
+2026-11-29. The local board profile maps the two active-low user LEDs to PD0
+and PD1. WCH's manual identifies LED header J3; Zephyr maps J3 LED1/LED2 to
+PD0/PD1 on J4 and states that jumper wires are required. The committed
+ch32fun smoke toggles LED1 on PD0 and requires two GPIO edges. The smoke
+checks only PD0 edges; its scoreboard
+counts 11 chip descriptor windows and 0 known zero-answering stubs. The board's
+WCH-LinkE MCU, Ethernet, USB, and user-button behavior remain unmodelled. The
+existing debug-printf channel does not model the WCH-LinkE MCU.
+
+- [Board scope, copy-paste C example, and smoke command](boards/ch32v307v-evt-r1.md)
+- [WCH and LCSC availability evidence](../examples/ch32v307vct6/evidence/vendor-status.md)
+- [Committed board smoke logs](../examples/ch32v307vct6/evidence/evt-r1-onboarding-smoke/)

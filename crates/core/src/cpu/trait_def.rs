@@ -173,6 +173,9 @@ pub trait Cpu: Send {
     /// Reset-cause registers owned by the CPU rather than a bus peripheral
     /// (for example AVR MCUSR). Called after a supply-triggered reset.
     fn on_supply_reset(&mut self, _cause: crate::power::SupplyResetCause) {}
+    /// Exchange this CPU's World-node boot session (thread-local thunk state)
+    /// with the thread's active slots. Only Arduino-ESP32 World nodes own one.
+    fn swap_world_session(&mut self) {}
     /// JIT engine counters for this CPU, if it ran a JIT that was created.
     /// Default `None` (interpreter-only CPUs / non-JIT builds). Lets generic
     /// `C: Cpu` callers — e.g. the CLI oracle loop — assert the compiled path
@@ -561,6 +564,17 @@ pub trait Cpu: Send {
         _f: &mut dyn FnMut(Option<&str>, crate::inspect::AttachedDeviceRef<'_>),
     ) {
     }
+
+    /// Walk drivable simulated inputs on SPI/I²C devices held directly by the
+    /// CPU (e.g. AVR TWI slaves and SPI devices moved onto the CPU). Default:
+    /// nothing. [`crate::Machine`] folds these into `list_inputs` /
+    /// `resolve_input` / `set_input` / `set_inputs` alongside bus peripherals.
+    fn for_each_attached_sim_input(
+        &mut self,
+        _f: &mut dyn FnMut(&str, &mut dyn crate::sim_input::SimInput) -> bool,
+    ) -> bool {
+        false
+    }
 }
 
 // Forwarding impl so `Machine<Box<dyn Cpu>>` is valid — used by the WASM
@@ -762,5 +776,12 @@ impl Cpu for Box<dyn Cpu> {
         f: &mut dyn FnMut(Option<&str>, crate::inspect::AttachedDeviceRef<'_>),
     ) {
         (**self).for_each_attached_device(f)
+    }
+
+    fn for_each_attached_sim_input(
+        &mut self,
+        f: &mut dyn FnMut(&str, &mut dyn crate::sim_input::SimInput) -> bool,
+    ) -> bool {
+        (**self).for_each_attached_sim_input(f)
     }
 }

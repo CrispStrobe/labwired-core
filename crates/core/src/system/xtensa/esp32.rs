@@ -31,6 +31,12 @@ fn build_i2c_external_device(
     crate::peripherals::components::build_i2c_tree(manifest, ext)
 }
 
+/// Default CPU clock of the classic ESP32 model, in Hz.
+///
+/// Matches `configs/chips/esp32.yaml` and the UART/SPI dividers in
+/// `peripherals::esp32`. Pinned by `tests/bus/cpu_hz_single_source.rs`.
+pub const ESP32_CPU_CLOCK_HZ: u64 = 240_000_000;
+
 /// Attach external devices declared in `manifest.external_devices` to an
 /// ESP32-classic bus that was already set up by `configure_xtensa_esp32`.
 ///
@@ -53,6 +59,28 @@ pub fn attach_esp32_external_devices(
     // `SystemBus::from_config`, so this is the runtime contract boundary for
     // browser/WASM manifests as well as native callers.
     crate::bus::part_pack::validate_manifest(manifest)?;
+    // Honor a manifest-level `cpu_hz:` override on programmatic Xtensa buses
+    // before attaching self-timed external devices (mirrors `from_config`,
+    // where `manifest.cpu_hz` beats `chip.cpu_hz`). Reject zero, out-of-range,
+    // or post-SYSTIMER mismatched overrides rather than silently splitting the
+    // bus clock from SYSTIMER.
+    if let Some(hz) = manifest.cpu_hz {
+        if hz == 0 {
+            anyhow::bail!("manifest cpu_hz must be > 0 (got 0)");
+        }
+        let has_systimer = bus.peripherals.iter().any(|p| p.name == "systimer");
+        if has_systimer {
+            crate::system::xtensa::validate_esp32s3_cpu_hz(hz)?;
+            if bus.cpu_hz > 0 && bus.cpu_hz != hz {
+                anyhow::bail!(
+                    "manifest cpu_hz ({hz} Hz) disagrees with configured ESP32-S3 bus/SYSTIMER clock ({} Hz); \
+                     configure Esp32s3Opts via for_system/with_manifest_cpu_hz before configure_xtensa_esp32s3",
+                    bus.cpu_hz
+                );
+            }
+        }
+        bus.cpu_hz = hz;
+    }
     // Classic ESP32 builds its peripheral bank in Rust and never runs
     // `SystemBus::from_config`'s peripheral loop, so it must record the
     // manifest's external-device declarations itself. Without this the devices
@@ -62,7 +90,7 @@ pub fn attach_esp32_external_devices(
 
     // Devices wired behind an I²C bus switch are attached as part of that
     // switch by `build_i2c_tree`, never straight onto a controller.
-    let mux_children = crate::peripherals::components::i2c_mux_child_ids(manifest);
+    let mux_children = crate::peripherals::components::validate_i2c_mux_topology(manifest)?;
 
     for ext in &manifest.external_devices {
         if mux_children.contains(&ext.id.as_str()) {
@@ -113,7 +141,7 @@ pub fn attach_esp32_external_devices(
     // peripherals above. `add_peripheral` rebuilds the peripheral ranges on
     // every registration, so — unlike `from_config`, which pushes entries
     // directly — there is nothing left to rebuild here.
-    bus.attach_board_io_buttons(manifest);
+    bus.attach_board_io_buttons(manifest)?;
     // Motor plants: DeclarativeDeviceKit no-ops `dc_motor` / `bldc_motor` so
     // attach can succeed, then this pass converts `external_devices` motors
     // (and any typed `motor_models:`) into runtime plants — the same call
@@ -124,6 +152,26 @@ pub fn attach_esp32_external_devices(
     // `peripherals:` entry), e.g. a DAC pad jumpered to an ADC1 pad.
     bus.wire_manifest_analog_links(manifest)?;
     Ok(())
+}
+
+/// BROM `phy_get_romfuncs` (esp32.rom.ld).
+const PHY_GET_ROMFUNCS: u32 = 0x4000_4100;
+/// An address past the end of the real mask ROM, used only as a no-op target.
+const PHY_ROM_NOP: u32 = 0x4006_FF00;
+/// The PHY ROM function table, in the unused head of the BROM `.data` window.
+const PHY_ROM_TABLE: u32 = 0x3FFA_0000;
+/// Entries seeded; larger than the IDF `phy_rom_funcs` struct.
+const PHY_ROM_TABLE_ENTRIES: u32 = 512;
+
+fn phy_get_romfuncs(cpu: &mut XtensaLx7, _bus: &mut dyn crate::Bus) -> crate::SimResult<()> {
+    rom_thunks::RomThunkBank::return_with(cpu, PHY_ROM_TABLE);
+    Ok(())
+}
+
+fn seed_phy_rom_table(bus: &mut SystemBus) {
+    for i in 0..PHY_ROM_TABLE_ENTRIES {
+        let _ = bus.write_u32(u64::from(PHY_ROM_TABLE + i * 4), PHY_ROM_NOP);
+    }
 }
 
 /// Register a minimum-viable ESP32 (classic, Xtensa LX6) memory map on
@@ -143,7 +191,8 @@ pub fn attach_esp32_external_devices(
 ///
 /// What's NOT wired (silicon has these but they're out of scope for
 /// the hello-world / survival-test slice):
-///   * Wi-Fi MAC, Bluetooth controller, RTC, eFuse, GPIO matrix,
+///   * Bluetooth controller, RTC, eFuse, GPIO matrix (the Wi-Fi MAC and
+///     RF blocks are register-backed air-gap windows, see below),
 ///     SPI0/SPI1/SPI2/SPI3, I²C0/I²C1, TIMG0/TIMG1, second LX6 core,
 ///     ULP coprocessor, hardware crypto.
 ///
@@ -159,6 +208,12 @@ pub fn configure_xtensa_esp32(bus: &mut SystemBus) -> XtensaLx7 {
     // peripherals and disable Cortex-M bit-band — neither applies to Xtensa.
     bus.peripherals.clear();
     bus.bit_band_enabled = false;
+    // Programmatic classic-ESP32 builders skip `SystemBus::from_config`; seed
+    // the chip's nominal core clock when the caller has not already populated
+    // `bus.cpu_hz` from a chip descriptor or manifest override.
+    if bus.cpu_hz == 0 {
+        bus.cpu_hz = ESP32_CPU_CLOCK_HZ;
+    }
 
     // IRAM (SRAM0, 128 KiB).
     bus.add_peripheral(
@@ -403,6 +458,12 @@ pub fn configure_xtensa_esp32(bus: &mut SystemBus) -> XtensaLx7 {
     for &(addr, thunk) in rom_thunks::ESP32_ROM_LIBGCC_FP {
         rom_bank.register(addr, thunk);
     }
+    // No radio is modelled. The PHY blob reaches the BROM's PHY routines
+    // through the table `phy_get_romfuncs` returns; every entry points at a
+    // no-op, so channel/power calls made by the Wi-Fi stack return 0 instead
+    // of jumping through an empty ROM. See `seed_phy_rom_table`.
+    rom_bank.register(PHY_GET_ROMFUNCS, phy_get_romfuncs);
+    rom_bank.register(PHY_ROM_NOP, rom_thunks::nop_return_zero);
     // esp_crc8 — used by get_efuse_factory_mac to validate the MAC blob
     // against the stored CRC byte. Dallas/Maxim 1-Wire CRC-8 algorithm.
     rom_bank.register(0x4005_d144, rom_thunks::rom_esp_crc8);
@@ -534,17 +595,9 @@ pub fn configure_xtensa_esp32(bus: &mut SystemBus) -> XtensaLx7 {
         Box::new(crate::peripherals::esp_xtensa_common::system_stub::SystemStub::new()),
     );
 
-    // IO_MUX (TRM §4.11). Firmware configures pin function + drive strength
-    // here before VSPI/GPIO signals reach the package pins. Sim doesn't
-    // route through IO_MUX — SPI bytes go straight to attached devices —
-    // so we just round-trip writes.
-    bus.add_peripheral(
-        "io_mux",
-        0x3FF4_9000,
-        0x1000,
-        None,
-        Box::new(crate::peripherals::esp_xtensa_common::system_stub::SystemStub::new()),
-    );
+    // IO_MUX (TRM §4.11) is registered via `ESP32_PERIPHERALS` as `Esp32IoMux`
+    // and shared with `Esp32Gpio` by `bus.wire_esp32_pad_controls()` below so
+    // `FUN_WPU` (Arduino `INPUT_PULLUP`) drives undriven pad reads.
 
     // RTC_CNTL (TRM §13). Real ESP32-classic peripheral — seeds POWERON_RESET
     // for both cores at construction, pre-loads RTC_APB_FREQ_REG with the
@@ -586,7 +639,8 @@ pub fn configure_xtensa_esp32(bus: &mut SystemBus) -> XtensaLx7 {
     // canonical register-pointer device, lets firmware drive a full
     // write-pointer / repeated-start / read transaction and read back genuine
     // device data (CHIP_ID 0x58). Source 49 = ETS_I2C_EXT0_INTR_SOURCE.
-    let i2c0 = crate::peripherals::esp32::i2c::Esp32I2c::new();
+    let mut i2c0 = crate::peripherals::esp32::i2c::Esp32I2c::new();
+    i2c0.arm_next_slave_as_board_default();
     bus.add_peripheral("i2c0", 0x3FF5_3000, 0x1000, None, Box::new(i2c0));
     // Register first, then attach through the single bus choke point so the
     // slave is wrapped into the shared bus trace (universal logic analyzer).
@@ -606,6 +660,7 @@ pub fn configure_xtensa_esp32(bus: &mut SystemBus) -> XtensaLx7 {
     // `pad_lines_arc` CREATES the wire cell, and a controller owning a cell no
     // route reaches narrates into nothing.
     bus.wire_esp32_i2c_pads();
+    bus.wire_esp32_pad_controls();
     // Same for VSPI (the `spi3` instance at 0x3FF6_5000 — the controller
     // arduino-esp32's `SPI` object drives) and each UART's TX, so those buses
     // are measurable on this part rather than reading as a flat line. Must come
@@ -719,7 +774,6 @@ pub fn configure_xtensa_esp32(bus: &mut SystemBus) -> XtensaLx7 {
         // (FE2_TX_INTERP_CTRL, FE_GEN_CTRL, NRXPD_CTRL, BBPD_CTRL) before
         // every light or deep sleep, so the windows must decode.
         ("fe2", 0x3FF4_5000),
-        ("fe", 0x3FF4_6000),
         ("nrx", 0x3FF5_C000),
         ("bb", 0x3FF5_D000),
         // pcnt (0x3FF5_7000) is the real Esp32Pcnt model from
@@ -731,6 +785,38 @@ pub fn configure_xtensa_esp32(bus: &mut SystemBus) -> XtensaLx7 {
             0x1000,
             None,
             Box::new(crate::peripherals::esp_xtensa_common::system_stub::SystemStub::new()),
+        );
+    }
+
+    // RF air-gap cut, as on the C3 (`Esp32c3ForcedStatus`). Wi-Fi start runs
+    // the real libphy calibration and libpp MAC bring-up, which launch analog,
+    // PLL and MAC operations and then busy-poll "done" bits only a real radio
+    // sets. These windows are register-backed and report each polled
+    // operation complete. Without them `WiFi.softAP()` faulted on the
+    // unmapped RF block at 0x3FF4_E168, or spun forever.
+    for (name, base, size, forced) in [
+        // FE: IQ-estimate done (ram_iq_est_enable).
+        ("fe", 0x3FF4_6000u64, 0x1000usize, vec![(0x7C, 1u32 << 31)]),
+        // RF analog/PLL control (TRM "reserved"): TX DC cal done, PLL set done.
+        (
+            "rf_ana",
+            0x3FF4_E000,
+            0x1000,
+            vec![(0x4C, 1 << 24), (0xC4, 1 << 31)],
+        ),
+        // Bluetooth/coexistence registers the Wi-Fi coexist init reads.
+        ("bt", 0x3FF5_1000, 0x1000, vec![]),
+        // Wi-Fi MAC (0x3FF7_3000..0x3FF7_6000): reset done (hal_init).
+        ("wifi_mac", 0x3FF7_3000, 0x3000, vec![(0xD24, 1)]),
+    ] {
+        bus.add_peripheral(
+            name,
+            base,
+            size as u64,
+            None,
+            Box::new(
+                crate::peripherals::esp32c3::forced_status::Esp32c3ForcedStatus::new(size, forced),
+            ),
         );
     }
 
@@ -844,6 +930,7 @@ pub fn configure_xtensa_esp32(bus: &mut SystemBus) -> XtensaLx7 {
     // `ets_printf` executes correctly and prints nothing, because real silicon
     // installs putc1 during a boot path we skip. See `seed_rom_console_state`.
     super::seed_rom_console_state(bus);
+    seed_phy_rom_table(bus);
 
     // Walk-deletion decision. DERIVED, never asserted — see
     // `SystemBus::derive_walk_deletable`. The flag is only read under the
@@ -970,6 +1057,7 @@ pub(crate) const ESP32_PERIPHERALS: &[(&str, &str, u64, u64, Option<u32>)] = &[
     // between EQUAL starts, and there the LAST registered wins. Getting that
     // backwards is what left SYSCON dead behind apb_ctrl for a year.
     ("sens_sar_adc", "esp32_sar_adc", 0x3FF4_8800, 0x0100, None),
+    ("io_mux",   "esp32_io_mux",   0x3FF4_9000, 0x1000, None),
     ("gpio",     "esp32_gpio",     0x3FF4_4000, 0x1000, None),
     ("dport",    "esp32_dport",    0x3FF0_0000, 0x1000, None),
     ("sha",      "esp32_sha",      0x3FF0_3000, 0x0100, None),
@@ -979,7 +1067,7 @@ pub(crate) const ESP32_PERIPHERALS: &[(&str, &str, u64, u64, Option<u32>)] = &[
     ("efuse",    "esp32_efuse",    0x3FF5_A000, 0x1000, None),
     ("syscon",   "esp32_syscon",   0x3FF6_6000, 0x0100, None),
     ("ledc",     "esp32_ledc",     0x3FF5_9000, 0x1000, None),
-    ("twai",     "esp32_twai",     0x3FF6_B000, 0x1000, None),
+    ("twai",     "esp32_twai",     0x3FF6_B000, 0x1000, Some(45)),
     ("mcpwm0",   "esp32_mcpwm",    0x3FF5_E000, 0x1000, None),
     // PCNT (TRM §17, `DR_REG_PCNT_BASE`): 8 pulse-counter units, inputs from
     // the GPIO input matrix (signals 39..58, 71..82) through
@@ -1277,5 +1365,237 @@ mod dac_tests {
                 "{links} must not attach"
             );
         }
+    }
+
+    #[test]
+    fn io_mux_fun_wpu_drives_undriven_esp32_gpio_inputs() {
+        const IO_MUX_GPIO21: u64 = 0x3FF4_907C;
+        const IO_MUX_GPIO22: u64 = 0x3FF4_9080;
+        const IO_MUX_GPIO34: u64 = 0x3FF4_9014;
+        const GPIO_IN: u64 = 0x3FF4_403C;
+        const GPIO_IN1: u64 = 0x3FF4_4040;
+        const FUN_WPU: u32 = 1 << 8;
+
+        let mut bus = crate::bus::SystemBus::new();
+        let _cpu = configure_xtensa_esp32(&mut bus);
+
+        // Negative control: unpulled GPIO21/22 read LOW before FUN_WPU is set.
+        let initial = bus.read_u32(GPIO_IN).unwrap();
+        assert_eq!(initial & ((1 << 21) | (1 << 22)), 0);
+
+        // Positive control: setting FUN_WPU on GPIO21/22 pulls both inputs HIGH.
+        bus.write_u32(IO_MUX_GPIO21, FUN_WPU | (1 << 9)).unwrap();
+        bus.write_u32(IO_MUX_GPIO22, FUN_WPU | (1 << 9)).unwrap();
+        let pulled = bus.read_u32(GPIO_IN).unwrap();
+        assert_eq!(pulled & ((1 << 21) | (1 << 22)), (1 << 21) | (1 << 22));
+
+        // Negative control: clearing FUN_WPU drops GPIO21 back to LOW.
+        bus.write_u32(IO_MUX_GPIO21, 1 << 9).unwrap();
+        let cleared = bus.read_u32(GPIO_IN).unwrap();
+        assert_eq!(cleared & ((1 << 21) | (1 << 22)), 1 << 22);
+
+        // Negative control: input-only GPIO34 has no internal pull-up on ESP32 silicon.
+        bus.write_u32(IO_MUX_GPIO34, FUN_WPU | (1 << 9)).unwrap();
+        let bank1 = bus.read_u32(GPIO_IN1).unwrap();
+        assert_eq!(bank1 & (1 << (34 - 32)), 0);
+    }
+
+    fn esp32_i2c0_read_reg(bus: &mut crate::bus::SystemBus, addr7: u8, reg: u8) -> Result<u8, u32> {
+        const I2C0_BASE: u64 = 0x3FF5_3000;
+        const REG_CTR: u64 = I2C0_BASE + 0x04;
+        const REG_SR: u64 = I2C0_BASE + 0x08;
+        const REG_FIFO_CONF: u64 = I2C0_BASE + 0x18;
+        const REG_DATA: u64 = I2C0_BASE + 0x1C;
+        const REG_INT_RAW: u64 = I2C0_BASE + 0x20;
+        const REG_INT_CLR: u64 = I2C0_BASE + 0x24;
+        const REG_CMD0: u64 = I2C0_BASE + 0x58;
+        const CMD_RSTART: u32 = 0;
+        const CMD_WRITE: u32 = 1;
+        const CMD_READ: u32 = 2;
+        const CMD_STOP: u32 = 3;
+        const ACK_CHECK_EN: u32 = 1 << 8;
+        const ACK_VALUE_NACK: u32 = 1 << 10;
+        const INT_ACK_ERR: u32 = 1 << 10;
+        const CTR_TRANS_START: u32 = 1 << 5;
+        let cmd = |op: u32, len: u32, flags: u32| (op << 11) | (len & 0xFF) | flags;
+
+        bus.write_u32(REG_INT_CLR, 0xFFFF).unwrap();
+        bus.write_u32(REG_FIFO_CONF, (1 << 12) | (1 << 13)).unwrap();
+        bus.write_u32(REG_DATA, (addr7 as u32) << 1).unwrap();
+        bus.write_u32(REG_DATA, reg as u32).unwrap();
+        bus.write_u32(REG_DATA, ((addr7 as u32) << 1) | 1).unwrap();
+        bus.write_u32(REG_CMD0, cmd(CMD_RSTART, 0, 0)).unwrap();
+        bus.write_u32(REG_CMD0 + 4, cmd(CMD_WRITE, 2, ACK_CHECK_EN))
+            .unwrap();
+        bus.write_u32(REG_CMD0 + 8, cmd(CMD_RSTART, 0, 0)).unwrap();
+        bus.write_u32(REG_CMD0 + 12, cmd(CMD_WRITE, 1, ACK_CHECK_EN))
+            .unwrap();
+        bus.write_u32(REG_CMD0 + 16, cmd(CMD_READ, 1, ACK_VALUE_NACK))
+            .unwrap();
+        bus.write_u32(REG_CMD0 + 20, cmd(CMD_STOP, 0, 0)).unwrap();
+        bus.write_u32(REG_CTR, (1 << 4) | CTR_TRANS_START).unwrap();
+
+        let int_raw = bus.read_u32(REG_INT_RAW).unwrap();
+        let rx_cnt = (bus.read_u32(REG_SR).unwrap() >> 8) & 0x3F;
+        if (int_raw & INT_ACK_ERR) != 0 || rx_cnt == 0 {
+            return Err(int_raw);
+        }
+        Ok((bus.read_u32(REG_DATA).unwrap() & 0xFF) as u8)
+    }
+
+    /// Regression for P2 (`ESP32 + BME280 + OLED`): `configure_xtensa_esp32`
+    /// seeds an undeclared BMP280 at 0x76, which previously shadowed a
+    /// manifest-declared BME280 at 0x76 and answered 0x58 instead of 0x60.
+    #[test]
+    fn esp32_manifest_bme280_reads_chip_id_0x60_and_nacks_wrong_address() {
+        let manifest: SystemManifest = serde_yaml::from_str(
+            r#"
+name: esp32-bme280-oled
+chip: esp32
+external_devices:
+  - id: bme
+    type: bme280
+    connection: i2c0
+    config:
+      i2c_address: 0x76
+  - id: oled
+    type: oled-ssd1306
+    connection: i2c0
+    config:
+      i2c_address: 0x3c
+"#,
+        )
+        .expect("parse manifest");
+
+        let mut bus = crate::bus::SystemBus::new();
+        let cpu = configure_xtensa_esp32(&mut bus);
+        attach_esp32_external_devices(&mut bus, &manifest).expect("attach manifest devices");
+
+        assert_eq!(
+            esp32_i2c0_read_reg(&mut bus, 0x76, 0xD0),
+            Ok(0x60),
+            "BME280 at 0x76 must answer CHIP_ID 0x60, not default BMP280 0x58"
+        );
+        // Negative control: wrong I2C address 0x77 must raise INT_NACK (bit 10).
+        const INT_NACK: u32 = 1 << 10;
+        let err_int_raw = esp32_i2c0_read_reg(&mut bus, 0x77, 0xD0)
+            .expect_err("probing wrong address 0x77 must fail");
+        assert_ne!(
+            err_int_raw & INT_NACK,
+            0,
+            "probing wrong address 0x77 must assert INT_NACK (got 0x{err_int_raw:x})"
+        );
+
+        // Stimulus targeting the BME280 must succeed unambiguously.
+        bus.set_input(Some("bme"), "humidity", 65.0)
+            .expect("BME280 humidity channel must be reachable");
+
+        let machine = crate::Machine::new(cpu, bus);
+        let inspect = machine.inspect(None, &crate::inspect::InspectOpts::default());
+        let at_76: Vec<_> = inspect
+            .devices
+            .iter()
+            .filter(|d| d.attachment.address == Some(0x76))
+            .collect();
+        assert_eq!(at_76.len(), 1, "default BMP280 must be evicted at 0x76");
+        assert_eq!(at_76[0].id, "bme");
+        assert_eq!(at_76[0].device_type.as_deref(), Some("bme280"));
+        assert!(at_76[0].declared);
+    }
+
+    #[test]
+    fn esp32_bmp280_preserves_chip_id_0x58() {
+        // Bare board default still answers 0x58 (tier-1 fixture contract).
+        let mut bare_bus = crate::bus::SystemBus::new();
+        let _cpu = configure_xtensa_esp32(&mut bare_bus);
+        assert_eq!(esp32_i2c0_read_reg(&mut bare_bus, 0x76, 0xD0), Ok(0x58));
+
+        // Explicit manifest BMP280 also answers 0x58.
+        let manifest: SystemManifest = serde_yaml::from_str(
+            r#"
+name: esp32-bmp280
+chip: esp32
+external_devices:
+  - id: bmp
+    type: bmp280
+    connection: i2c0
+    config:
+      i2c_address: 0x76
+"#,
+        )
+        .expect("parse manifest");
+        let mut bus = crate::bus::SystemBus::new();
+        let _cpu = configure_xtensa_esp32(&mut bus);
+        attach_esp32_external_devices(&mut bus, &manifest).expect("attach bmp280");
+        assert_eq!(esp32_i2c0_read_reg(&mut bus, 0x76, 0xD0), Ok(0x58));
+    }
+
+    #[test]
+    fn esp32_mux_child_at_0x76_evicts_default_bmp280() {
+        let manifest: SystemManifest = serde_yaml::from_str(
+            r#"
+name: esp32-mux-bme280
+chip: esp32
+external_devices:
+  - id: mux
+    type: tca9548a
+    connection: i2c0
+    config:
+      i2c_address: 0x70
+  - id: bme
+    type: bme280
+    connection: mux
+    channel: 0
+    config:
+      i2c_address: 0x76
+"#,
+        )
+        .expect("parse manifest");
+        let mut bus = crate::bus::SystemBus::new();
+        let _cpu = configure_xtensa_esp32(&mut bus);
+        attach_esp32_external_devices(&mut bus, &manifest).expect("attach mux + bme280");
+        // With all mux channels disabled, 0x76 must NACK rather than falling back to default BMP280.
+        let err_int_raw = esp32_i2c0_read_reg(&mut bus, 0x76, 0xD0)
+            .expect_err("disabled mux channel must not fall back to default BMP280");
+        assert_ne!(err_int_raw & (1 << 10), 0, "expected INT_NACK on 0x76");
+
+        // Unpowered nested mux: outer@0x70 (unpowered) -> inner@0x71 -> bme@0x76
+        // must also evict the board-default BMP280 regardless of supply state or depth.
+        let nested: SystemManifest = serde_yaml::from_str(
+            r#"
+name: esp32-nested-unpowered-mux-bme280
+chip: esp32
+external_devices:
+  - id: outer
+    type: tca9548a
+    connection: i2c0
+    config:
+      i2c_address: 0x70
+      powered: false
+  - id: inner
+    type: tca9548a
+    connection: outer
+    channel: 0
+    config:
+      i2c_address: 0x71
+  - id: bme
+    type: bme280
+    connection: inner
+    channel: 1
+    config:
+      i2c_address: 0x76
+"#,
+        )
+        .expect("parse nested manifest");
+        let mut nested_bus = crate::bus::SystemBus::new();
+        let _cpu = configure_xtensa_esp32(&mut nested_bus);
+        attach_esp32_external_devices(&mut nested_bus, &nested).expect("attach nested mux");
+        let err_nested = esp32_i2c0_read_reg(&mut nested_bus, 0x76, 0xD0)
+            .expect_err("unpowered nested mux must not fall back to default BMP280");
+        assert_ne!(
+            err_nested & (1 << 10),
+            0,
+            "expected INT_NACK on nested 0x76"
+        );
     }
 }

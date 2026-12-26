@@ -467,11 +467,16 @@ fn motor_time_ns(cycle: u64, clock_hz: u64) -> u64 {
 }
 
 impl SystemBus {
+    /// Next cycle at which a motor or a controller-driven servo needs service.
     pub(crate) fn next_motor_service_deadline_cycle(&self) -> Option<u64> {
-        (!self.motors.is_empty()).then(|| {
+        let motors = if self.motors.is_empty() {
+            u64::MAX
+        } else {
             self.motor_cycle_anchor
                 .saturating_add(MOTOR_SERVICE_QUANTUM_CYCLES)
-        })
+        };
+        let due = motors.min(self.servo_sample_due);
+        (due != u64::MAX).then_some(due)
     }
 
     #[cfg(test)]
@@ -511,7 +516,10 @@ impl SystemBus {
         let peripheral = self.find_peripheral_index(addr).ok_or_else(|| {
             anyhow::anyhow!("motor '{motor}': {role} pin '{label}' has no GPIO peripheral")
         })?;
-        Ok(ResolvedPin { peripheral, bit })
+        Ok(ResolvedPin {
+            peripheral,
+            bit: self.motor_pad_number(peripheral, addr, bit),
+        })
     }
 
     fn resolve_motor_input(
@@ -526,7 +534,26 @@ impl SystemBus {
         let peripheral = self.find_peripheral_index(addr).ok_or_else(|| {
             anyhow::anyhow!("motor '{motor}': {role} pin '{label}' has no GPIO peripheral")
         })?;
-        Ok(ResolvedPin { peripheral, bit })
+        Ok(ResolvedPin {
+            peripheral,
+            bit: self.motor_pad_number(peripheral, addr, bit),
+        })
+    }
+
+    /// Convert a register-local bit to the pad number expected by the motor's
+    /// live-pad input and output methods. The owning peripheral publishes the
+    /// mapping; do not identify GPIO models by concrete type or pin spelling.
+    fn motor_pad_number(&self, peripheral: usize, addr: u64, register_bit: u8) -> u8 {
+        let owner = &self.peripherals[peripheral];
+        let offset = addr - owner.base;
+        owner
+            .dev
+            .gpio_register_banks()
+            .iter()
+            .find(|bank| {
+                (offset == bank.input || offset == bank.output) && register_bit < bank.pad_count
+            })
+            .map_or(register_bit, |bank| bank.first_pad + register_bit)
     }
 
     /// The PWM output snapshot of the peripheral at `index`, or `None` when it
@@ -1029,6 +1056,10 @@ impl SystemBus {
     /// that as a cadence signal, not a motor bug.
     #[inline]
     pub(crate) fn service_motor_models(&mut self) {
+        if self.current_cycle >= self.servo_sample_due {
+            self.sync_pwm_sourced_servos();
+            self.arm_servo_sampling();
+        }
         if self.motors.is_empty() {
             return;
         }
@@ -1470,7 +1501,8 @@ impl SystemBus {
     /// Run-long speed (`motor.<id>.speed_rpm`, rpm) and current
     /// (`motor.<id>.current_a`, A) change-point series of every motor, in the
     /// same shape as the analog netlist's series, plus the latest time any of
-    /// them covers. Empty when the bus has no motor.
+    /// them covers. Each servo adds its commanded pulse width
+    /// (`servo.<id>.pulse_us`, us). Empty when the bus has no motor or servo.
     pub fn motor_series(&self) -> (Vec<crate::analog::AnalogSeriesChannel>, u64) {
         let mut channels = Vec::new();
         let mut end = 0;
@@ -1491,6 +1523,14 @@ impl SystemBus {
             channels.push(series.speed.clone());
             channels.push(series.current.clone());
             end = end.max(series.end_time_ns);
+        }
+        self.sync_pwm_sourced_servos();
+        for (channel, end_ns) in self
+            .observed_of::<crate::peripherals::components::Servo>()
+            .filter_map(|servo| servo.pulse_series())
+        {
+            channels.push(channel);
+            end = end.max(end_ns);
         }
         (channels, end)
     }
@@ -1844,7 +1884,9 @@ impl SystemBus {
         // `self.motors`. Fold them so run evidence carries `position_rad`
         // (shaft angle). LabWired's prove oracle asserts that field; core's
         // built-in TestAssertion does not yet have a motor_position clause.
-        for m in self.observed_of::<crate::peripherals::components::step_dir_motor::StepDirMotor>()
+        for m in self
+            .observed_of::<crate::peripherals::components::declarative_stepper::DeclarativeStepper>(
+            )
         {
             if m.id().is_empty() {
                 continue;
@@ -1879,40 +1921,6 @@ impl SystemBus {
                 } else {
                     vec![UNPOWERED_FAULT.to_owned()]
                 },
-            });
-        }
-        // IN1..IN4 unipolar steppers (28BYJ-48 behind a ULN2003) are also
-        // GPIO-observer twins. Fold them the same way so a motors oracle sees
-        // their shaft angle instead of reporting the motor as missing.
-        for m in
-            self.observed_of::<crate::peripherals::components::unipolar_stepper::UnipolarStepper>()
-        {
-            if m.id().is_empty() {
-                continue;
-            }
-            out.push(MotorSnapshot {
-                id: m.id().to_string(),
-                kind: STEPPER_SNAPSHOT_KIND,
-                position_rad: m.angle_degrees_f64().to_radians(),
-                // Speed/torque/bus are not modelled for unipolar steppers.
-                speed_rpm: 0.0,
-                speed_rpm_peak_abs: 0.0,
-                speed_rpm_max: 0.0,
-                speed_rpm_min: 0.0,
-                torque_nm: 0.0,
-                current_a: None,
-                phase_currents_a: None,
-                bus_voltage_v: Some(0.0),
-                commutation_sector: None,
-                // No enable input: "step" after the first half-step change.
-                control_state: if m.is_commanded() {
-                    "step".to_owned()
-                } else {
-                    "idle".to_owned()
-                },
-                coupling: None,
-                quadratic_drag_nm_per_rad_s2: None,
-                faults: Vec::new(),
             });
         }
         out

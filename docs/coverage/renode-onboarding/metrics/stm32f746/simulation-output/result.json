@@ -1,9 +1,9 @@
 {
   "result_schema_version": "1.0",
   "status": "pass",
-  "steps_executed": 8006000,
-  "cycles": 6090000,
-  "instructions": 8006000,
+  "steps_executed": 8000000,
+  "cycles": 8000000,
+  "instructions": 8000000,
   "stop_reason": "max_steps",
   "stop_reason_details": {
     "triggered_stop_condition": "max_steps",
@@ -13,7 +13,7 @@
     },
     "observed": {
       "name": "steps_executed",
-      "value": 8006000
+      "value": 8000000
     }
   },
   "limits": {
@@ -177,13 +177,17 @@
     "pending_exceptions_hi": [
       0,
       0,
+      0,
+      0,
+      0,
+      0,
       0
     ],
     "vtor": 0,
     "waiting_for_event": false,
     "event_register": true
   },
-  "firmware_hash": "05462e5ee5c1fb27bf7a714d001c2249065c8b1a9428f38b8cdfdc6b0458a645",
+  "firmware_hash": "e984aefc46293dc7474cc42d7869ad14c18517a2cc04763fc42590e81aad2c09",
   "config": {
     "firmware": "examples/renode-onboarding/../../target/thumbv7em-none-eabi/release/firmware-stm32f746-smoke",
     "system": "examples/renode-onboarding/../../configs/systems/onboarding/stm32f746.yaml",
@@ -718,7 +722,7 @@
   ],
   "logic_edges": {
     "dropped": 0,
-    "now_cycle": 6090000,
+    "now_cycle": 8000000,
     "channels": [
       {
         "ch": 0,
@@ -1248,9 +1252,9 @@
     "heap_top": 537198592
   },
   "metrics": {
-    "cycles": 6090000,
-    "instructions": 8006000,
-    "steps_executed": 8006000,
+    "cycles": 8000000,
+    "instructions": 8000000,
+    "steps_executed": 8000000,
     "memory_reads": 12814,
     "memory_writes": 1681,
     "peripheral_accesses": 1084789,
@@ -1258,7 +1262,7 @@
     "pc_samples": [
       {
         "pc": 134248122,
-        "count": 7500,
+        "count": 14961,
         "symbol": "firmware_stm32f746_smoke::__cortex_m_rt_main"
       },
       {

@@ -7,6 +7,8 @@ on:
     paths:
       - 'docs/**'
       - 'mkdocs.yml'
+      - 'overrides/**'
+      - 'scripts/docs/sitemap_lastmod.py'
       # docs/boards/VALIDATION_STATUS.md is rendered at deploy time from the
       # manifest and the source it watches, so those changes republish it.
       - 'validation/boards/**'
@@ -22,7 +24,7 @@ permissions:
 
 concurrency:
   group: deploy-docs
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   deploy:
@@ -102,4 +104,6 @@ jobs:
             core.info(`Freed ${(freedBytes / (1024 * 1024)).toFixed(2)} MiB.`);
 
       - name: Build and Deploy
+        env:
+          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
         run: mkdocs gh-deploy --force

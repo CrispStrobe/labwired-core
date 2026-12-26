@@ -4,6 +4,7 @@
 // This software is released under the MIT License.
 // See the LICENSE file in the project root for full license information.
 
+mod analog_resistance;
 mod analog_source;
 mod behavior;
 mod external_process;
@@ -16,10 +17,13 @@ pub mod shm;
 
 // `adapter: ngspice`: the contract shared by the browser and native hosts.
 pub mod ngspice;
+// `adapter: analog` models translated for the native ngspice host.
+pub mod analog_ngspice;
 
 pub use external_process::{ExternalProcessCosimAdapter, ExternalProcessCosimOptions};
 pub use registry::{
-    build_cosim_adapter, build_cosim_adapter_with_base, validate_analog_models, CosimModelStep,
+    build_cosim_adapter, build_cosim_adapter_with_base, build_cosim_adapter_with_base_and_registry,
+    validate_analog_models, validate_analog_models_with_registry, CosimModelStep,
     CosimRoutedModelStep, CosimRunner, CosimRunnerModel,
 };
 
@@ -164,6 +168,12 @@ pub trait CosimAdapter: Send {
         })?;
         *outputs = result.outputs;
         Ok(())
+    }
+
+    /// Whether a step with the inputs of the last one changes nothing, at any
+    /// later time. The runner skips such steps.
+    fn acts_on_input_change_only(&self) -> bool {
+        false
     }
 
     /// Adopt the runner's shared analog-sample ring, naming this model's

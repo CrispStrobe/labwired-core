@@ -15,8 +15,10 @@ use crate::analog::{
 use crate::cosim::{CosimRunner, CosimSignalValue, CosimSignals};
 use crate::flex_console::{Console, FlexConsoleCapture, FlexConsoleSummary};
 use crate::flex_i2c::{FlexI2cBusSummary, FlexI2cTraceBatch, FlexI2cTransfer, I2cBuses};
+use crate::flex_pads::PadQueue;
 use crate::flex_sinks::{FlexSinkSummary, Sinks};
 use crate::flex_spi::{FlexSpiBusSummary, FlexSpiTraceBatch, FlexSpiTransfer, SpiBuses};
+use crate::flex_uart::{FlexUartBusSummary, FlexUartTraceBatch, UartBuses};
 use crate::logic_capture::{LogicCapture, PadEvent};
 use crate::{SimResult, SimulationError};
 use labwired_config::{
@@ -162,6 +164,9 @@ pub struct FlexRunReport {
     /// The I2C buses and their catalog device models. Absent without a bus.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub i2c_buses: Vec<FlexI2cBusSummary>,
+    /// The UART buses and their catalog device models. Absent without a bus.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uart_buses: Vec<FlexUartBusSummary>,
     /// The SPI buses and their catalog device models. Absent without a bus.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub spi_buses: Vec<FlexSpiBusSummary>,
@@ -350,6 +355,9 @@ pub struct FlexRuntime {
     digital: DigitalCapture,
     i2c: I2cBuses,
     spi: SpiBuses,
+    uart: UartBuses,
+    /// Levels the bus transfers still have to put on their pads.
+    pads: PadQueue,
     sinks: Sinks,
     console: Option<Console>,
     time_ns: u64,
@@ -426,19 +434,6 @@ impl FlexRuntime {
                 signals.insert(port.signal.clone(), Self::port_value(port, initial)?);
             }
         }
-        // Resolve the actual initial outputs before consumers sample them.
-        // Cycles require an explicit initialization contract and are rejected.
-        runner.prime_routed_with_signals(&mut signals)?;
-        for model in &manifest.cosim_models {
-            for path in model.inputs.values().chain(model.outputs.values()) {
-                if !signals.contains_key(path) {
-                    return Err(error(format!(
-                        "model '{}' did not initialize routed signal '{path}'",
-                        model.id
-                    )));
-                }
-            }
-        }
         let mut units = BTreeMap::new();
         for port in &manifest.ports {
             if port.access == FlexPortAccess::Write {
@@ -457,19 +452,48 @@ impl FlexRuntime {
             }
         }
         for model in &manifest.cosim_models {
-            let analog_source = model_device_type(model).is_some_and(|device_type| {
+            let output_unit = model_device_type(model).and_then(|device_type| {
                 match crate::flex_parts::descriptor(&manifest.parts, device_type) {
-                    Ok(Some(descriptor)) => descriptor.behavior.primitive == "analog_source",
+                    Ok(Some(descriptor)) => match descriptor.behavior.primitive.as_str() {
+                        "analog_source" => Some("mV"),
+                        "analog_resistance" => Some("ohm"),
+                        _ => None,
+                    },
                     // A registered Rust analog-source kit has no descriptor.
-                    _ => true,
+                    _ => Some("mV"),
                 }
             });
-            if model.adapter == CosimAdapter::Behavior && analog_source {
-                for signal in model.outputs.values() {
-                    units.insert(signal.clone(), "mV".to_owned());
+            if model.adapter == CosimAdapter::Behavior {
+                if let Some(unit) = output_unit {
+                    for signal in model.outputs.values() {
+                        units.insert(signal.clone(), unit.to_owned());
+                    }
                 }
             }
         }
+        for bus in &manifest.uart_buses {
+            for device in &bus.devices {
+                for signal in device.outputs.values() {
+                    units.insert(signal.clone(), "count".to_owned());
+                }
+            }
+        }
+        let mut uart = UartBuses::new(&manifest.uart_buses, &units, &manifest.parts)?;
+        uart.publish(&mut signals);
+        // Resolve the actual initial outputs before consumers sample them.
+        // Cycles require an explicit initialization contract and are rejected.
+        runner.prime_routed_with_signals(&mut signals)?;
+        for model in &manifest.cosim_models {
+            for path in model.inputs.values().chain(model.outputs.values()) {
+                if !signals.contains_key(path) {
+                    return Err(error(format!(
+                        "model '{}' did not initialize routed signal '{path}'",
+                        model.id
+                    )));
+                }
+            }
+        }
+        uart.sync_inputs(&signals)?;
         for port in &manifest.ports {
             if port.access == FlexPortAccess::Read
                 && port.kind == FlexPortKind::Number
@@ -489,7 +513,7 @@ impl FlexRuntime {
         let sinks = Sinks::new(&manifest.sinks, &manifest.parts, &signals)?;
         let digital = DigitalCapture::new(&signals, &manifest.ports)?;
         let console = manifest.console.as_ref().map(Console::new);
-        let runtime = Self {
+        let mut runtime = Self {
             manifest,
             manifest_sha256: format!("{:x}", Sha256::digest(yaml.as_bytes())),
             source_pins,
@@ -499,11 +523,15 @@ impl FlexRuntime {
             digital,
             i2c,
             spi,
+            uart,
+            pads: PadQueue::new(),
             sinks,
             console,
             time_ns: 0,
             failure: None,
         };
+        runtime.spi.sync_selects(&runtime.signals);
+        runtime.check_devices()?;
         runtime.validate_observations()?;
         Ok(runtime)
     }
@@ -543,6 +571,7 @@ impl FlexRuntime {
                 .map(|model| model_summary(model, self.source_pins.get(&model.id)))
                 .collect(),
             i2c_buses: self.i2c.summaries().to_vec(),
+            uart_buses: self.uart.summaries().to_vec(),
             spi_buses: self.spi.summaries().to_vec(),
             console: self.console.as_ref().map(Console::summary),
             sinks: self.sinks.summaries().to_vec(),
@@ -557,11 +586,16 @@ impl FlexRuntime {
 
     /// What every device holds at the current time, as inspect artifacts
     /// named by the manifest id: sinks, bus devices, then models. This is
-    /// the device state a `device_state` assertion reads.
-    pub fn device_artifacts(&self) -> Vec<crate::inspect::Artifact> {
-        let mut artifacts = self.sinks.artifacts();
-        artifacts.extend(self.i2c.artifacts());
-        artifacts.extend(self.spi.artifacts());
+    /// the device state a `device_state` assertion reads. Bus devices and
+    /// sinks add their pixels when `opts` asks for bytes.
+    pub fn device_artifacts(
+        &self,
+        opts: &crate::inspect::InspectOpts,
+    ) -> Vec<crate::inspect::Artifact> {
+        let mut artifacts = self.sinks.artifacts(opts);
+        artifacts.extend(self.i2c.artifacts(opts));
+        artifacts.extend(self.spi.artifacts(opts));
+        artifacts.extend(self.uart.artifacts(opts));
         artifacts.extend(self.runner.model_artifacts());
         artifacts
     }
@@ -573,11 +607,30 @@ impl FlexRuntime {
             .ok_or_else(|| error(format!("unknown Flex port '{name}'")))
     }
 
+    /// Why the runtime stopped accepting calls, after a model failed.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
     fn ensure_healthy(&self) -> SimResult<()> {
         if let Some(failure) = &self.failure {
             return Err(error(format!("Flex runtime stopped: {failure}")));
         }
         Ok(())
+    }
+
+    /// Stop the run when a bus device reports that it failed in a call that
+    /// can only return bytes.
+    fn check_devices(&mut self) -> SimResult<()> {
+        let fault = self
+            .i2c
+            .fault()
+            .or_else(|| self.spi.fault())
+            .or_else(|| self.uart.fault());
+        self.failure = fault.map(str::to_owned);
+        self.failure
+            .clone()
+            .map_or(Ok(()), |fault| Err(error(fault)))
     }
 
     fn port(&self, id: u32, access: FlexPortAccess) -> SimResult<&FlexPort> {
@@ -624,19 +677,26 @@ impl FlexRuntime {
             return Ok(());
         }
         self.signals.insert(port.signal.clone(), value);
+        self.signals_written()
+    }
+
+    /// Show the signals a firmware call changed to everything that watches them.
+    fn signals_written(&mut self) -> SimResult<()> {
         self.digital.sample(self.time_ns, &self.signals);
         self.sinks.sample(self.time_ns, &self.signals);
+        self.spi.sync_selects(&self.signals);
         // A bus device takes its input at the write, so the next transfer
         // reads it. A value the device rejects stops the runtime.
         if let Err(failure) = self
             .i2c
             .sync_inputs(&self.signals)
             .and_then(|_| self.spi.sync_inputs(&self.signals))
+            .and_then(|_| self.uart.sync_inputs(&self.signals))
         {
             self.failure = Some(failure.to_string());
             return Err(failure);
         }
-        Ok(())
+        self.check_devices()
     }
 
     pub fn read(&self, port_id: u32) -> SimResult<f64> {
@@ -691,32 +751,67 @@ impl FlexRuntime {
                 let boundaries = target / model.step_ns - self.time_ns / model.step_ns;
                 boundaries.saturating_mul(model_step_cost(model))
             })
-            .fold(0u64, u64::saturating_add);
+            .fold(self.uart.work_cost(delta_ns), u64::saturating_add);
         if steps > MAX_MODEL_STEPS_PER_ADVANCE {
             return Err(error(format!("Flex advance requests {steps} simulation steps (including analog substeps); maximum per call is {MAX_MODEL_STEPS_PER_ADVANCE}")));
         }
         let digital = &mut self.digital;
         let sinks = &mut self.sinks;
-        let result = self
-            .runner
-            .step_until_with_signals_observed(target, &mut self.signals, |time_ns, signals| {
-                digital.sample(time_ns, signals);
-                sinks.sample(time_ns, signals);
+        let mut observe = |time_ns: u64, signals: &CosimSignals| {
+            digital.sample(time_ns, signals);
+            sinks.sample(time_ns, signals);
+        };
+        // Stop at each pad level of a bus transfer, so models and traces see
+        // it at its own time.
+        // Two buses can run at once; each queued its own levels in time order.
+        let pads = self.pads.make_contiguous();
+        if !pads.is_sorted_by_key(|next| next.time_ns) {
+            pads.sort_by_key(|next| next.time_ns);
+        }
+        let mut stepped = Ok(Vec::new());
+        while let Some(next) = self.pads.pop_front_if(|next| next.time_ns <= target) {
+            stepped = self.runner.step_until_with_signals_observed(
+                next.time_ns,
+                &mut self.signals,
+                &mut observe,
+            );
+            if stepped.is_err() {
+                break;
+            }
+            let level = CosimSignalValue::Bool(next.level);
+            if self.signals.get(&*next.signal) != Some(&level) {
+                self.signals.insert(next.signal.to_string(), level);
+                observe(next.time_ns, &self.signals);
+            }
+        }
+        let result = stepped
+            .and_then(|_| {
+                self.runner.step_until_with_signals_observed(
+                    target,
+                    &mut self.signals,
+                    &mut observe,
+                )
             })
             .and_then(|_| self.validate_observations())
             .and_then(|_| self.i2c.sync_inputs(&self.signals))
-            .and_then(|_| self.spi.sync_inputs(&self.signals));
+            .and_then(|_| self.spi.sync_inputs(&self.signals))
+            .and_then(|_| self.uart.sync_inputs(&self.signals));
         if let Err(failure) = result {
             self.failure = Some(failure.to_string());
             return Err(failure);
         }
+        if let Err(failure) = self.uart.advance_ns(delta_ns, &self.signals) {
+            self.failure = Some(failure.to_string());
+            return Err(failure);
+        }
+        self.uart.publish(&mut self.signals);
         self.i2c.advance_ns(delta_ns);
         self.spi.advance_ns(delta_ns);
         if !self.sinks.is_empty() {
             self.sinks.service(target);
         }
         self.time_ns = target;
-        Ok(())
+        self.check_devices()
     }
 
     /// [`Self::advance_ns`] in pieces that each fit the per-call work
@@ -725,7 +820,7 @@ impl FlexRuntime {
     /// second is ordinary, and with a 1 µs model step it is 1,000,000 steps.
     /// A failed piece latches as in [`Self::advance_ns`].
     pub fn advance_ns_in_pieces(&mut self, delta_ns: u64) -> SimResult<()> {
-        let models = self.manifest.cosim_models.len() as u64;
+        let models = self.manifest.cosim_models.len() as u64 + self.uart.device_count();
         // Each model gets an equal share of the budget. A piece of
         // `(share - 1) * step_ns` crosses at most `share` boundaries of it.
         let piece_ns = self
@@ -737,7 +832,11 @@ impl FlexRuntime {
                 share.saturating_sub(1).saturating_mul(model.step_ns)
             })
             .min()
-            .unwrap_or(u64::MAX);
+            .unwrap_or(u64::MAX)
+            .min(
+                self.uart
+                    .chunk_ns(MAX_MODEL_STEPS_PER_ADVANCE / models.max(1)),
+            );
         if piece_ns == 0 {
             // One boundary is already over the budget: report it.
             return self.advance_ns(delta_ns);
@@ -751,6 +850,38 @@ impl FlexRuntime {
                 return Ok(());
             }
         }
+    }
+
+    pub fn uart_bus_id(&self, name: &str) -> SimResult<u32> {
+        self.uart.bus_id(name)
+    }
+
+    pub fn uart_configure(&mut self, bus: u32, baud: u32) -> SimResult<()> {
+        self.ensure_healthy()?;
+        self.uart.configure(bus, baud)
+    }
+
+    /// Enqueue one outgoing octet. The caller advances by one 8N1 character.
+    pub fn uart_write(&mut self, bus: u32, byte: u8) -> SimResult<()> {
+        self.ensure_healthy()?;
+        self.uart
+            .write(bus, byte, self.time_ns, &self.signals, &mut self.pads)?;
+        self.uart.publish(&mut self.signals);
+        self.check_devices()
+    }
+
+    pub fn uart_available(&self, bus: u32) -> SimResult<usize> {
+        self.ensure_healthy()?;
+        self.uart.available(bus)
+    }
+
+    pub fn uart_read(&mut self, bus: u32) -> SimResult<Option<u8>> {
+        self.ensure_healthy()?;
+        self.uart.read(bus)
+    }
+
+    pub fn uart_trace_snapshot(&self, cursor: u64) -> FlexUartTraceBatch {
+        self.uart.snapshot(cursor)
     }
 
     pub fn i2c_bus_id(&self, name: &str) -> SimResult<u32> {
@@ -771,8 +902,16 @@ impl FlexRuntime {
         read_len: usize,
     ) -> SimResult<FlexI2cTransfer> {
         self.ensure_healthy()?;
-        self.i2c
-            .transfer(bus_id, self.time_ns, address, write, read_len)
+        let transfer = self.i2c.transfer(
+            bus_id,
+            self.time_ns,
+            address,
+            write,
+            read_len,
+            &mut self.pads,
+        )?;
+        self.check_devices()?;
+        Ok(transfer)
     }
 
     /// Exact number of transfers on a bus since the start, optionally of one
@@ -796,19 +935,32 @@ impl FlexRuntime {
             .ok_or_else(|| error(format!("unknown Flex SPI bus '{name}'")))
     }
 
-    /// The id of a manifest bus of either kind, for a `{ bus: name }` entry
-    /// argument. Bus names are unique across both kinds.
+    /// The id of a manifest bus, for a `{ bus: name }` entry argument.
+    /// Bus names are unique across I2C, SPI and UART transports.
     pub fn bus_id(&self, name: &str) -> SimResult<u32> {
         self.i2c
             .bus_id(name)
             .or_else(|_| self.spi_bus_id(name))
+            .or_else(|_| self.uart_bus_id(name))
             .map_err(|_| error(format!("unknown Flex bus '{name}'")))
+    }
+
+    /// Set the SCK frequency and SPI mode of a bus's next transfers, as
+    /// `SPI.beginTransaction` does.
+    pub fn spi_configure(&mut self, bus_id: u32, frequency_hz: u32, mode: u32) -> SimResult<()> {
+        self.ensure_healthy()?;
+        if let Some((sck, idle)) = self.spi.configure(bus_id, frequency_hz, mode)? {
+            self.signals.insert(sck, CosimSignalValue::Bool(idle));
+            self.signals_written()?;
+        }
+        Ok(())
     }
 
     /// One SPI transfer as the bus controller: select `cs`, shift out `mosi`
     /// one byte at a time while the device shifts in the returned `miso`, and
     /// release `cs`. A chip select with no device is `selected: false` and
-    /// returns no MISO bytes, not an error.
+    /// returns no MISO bytes, not an error. `FLEX_SPI_CS_HELD` moves no chip
+    /// select: the device whose `cs_signal` the firmware holds low answers.
     ///
     /// Virtual time does not move here. The caller advances it by the
     /// returned `duration_ns`, through its own time limits.
@@ -819,7 +971,17 @@ impl FlexRuntime {
         mosi: &[u8],
     ) -> SimResult<FlexSpiTransfer> {
         self.ensure_healthy()?;
-        self.spi.transfer(bus_id, self.time_ns, cs, mosi)
+        let transfer = self
+            .spi
+            .transfer(bus_id, self.time_ns, cs, mosi, &mut self.pads)?;
+        self.check_devices()?;
+        Ok(transfer)
+    }
+
+    /// Record the SPI frames whose chip select is still low as the run ends.
+    #[cfg(any(test, feature = "flex-script"))]
+    pub(crate) fn close_spi_frames(&mut self) {
+        self.spi.close_frames();
     }
 
     /// Exact number of transfers on a bus since the start, optionally of one
@@ -835,6 +997,31 @@ impl FlexRuntime {
 
     pub fn spi_trace_snapshot(&self, cursor: u64) -> FlexSpiTraceBatch {
         self.spi.snapshot(cursor)
+    }
+
+    pub fn console_inject(&mut self, bytes: &[u8]) -> SimResult<()> {
+        self.ensure_healthy()?;
+        self.console
+            .as_mut()
+            .ok_or_else(|| error("Flex manifest has no console"))?
+            .inject(bytes)
+            .map_err(error)
+    }
+    pub fn console_available(&self) -> SimResult<usize> {
+        self.ensure_healthy()?;
+        self.console
+            .as_ref()
+            .ok_or_else(|| error("Flex manifest has no console"))?
+            .available()
+            .map_err(error)
+    }
+    pub fn console_read(&mut self) -> SimResult<Option<u8>> {
+        self.ensure_healthy()?;
+        self.console
+            .as_mut()
+            .ok_or_else(|| error("Flex manifest has no console"))?
+            .read()
+            .map_err(error)
     }
 
     /// Append firmware output to the manifest console at the current virtual
@@ -1297,6 +1484,71 @@ cosim_models:
                 sha2::Sha256::digest(b"Vsrc in 0 dc 0\nR1 in out 1k\nC1 out 0 1u\n")
             )
         );
+    }
+
+    const TRACE_ONLY_CIRCUIT: &str = r#"
+schema_version: 1
+name: trace-only current
+ports:
+  - {name: voltage, signal: circuit.voltage, access: read, kind: number, unit: V}
+cosim_models:
+  - id: circuit
+    adapter: analog
+    step_ns: 1000
+    outputs: { voltage: circuit.voltage }
+    config:
+      input_sampling: previous_boundary
+      netlist_text: |
+        Vsrc in 0 dc 5
+        Vsense in out dc 0
+        Rload out 0 10
+      probes: { voltage: 'v(out)' }
+"#;
+
+    #[test]
+    fn analog_trace_only_probes_report_current_without_new_firmware_ports() {
+        let yaml = format!("{TRACE_ONLY_CIRCUIT}      trace: ['i(Vsense)', 'v(in)']\n");
+        let mut traced = FlexRuntime::from_yaml(&yaml).unwrap();
+        let mut baseline = FlexRuntime::from_yaml(TRACE_ONLY_CIRCUIT).unwrap();
+        traced.advance_ns(5_000).unwrap();
+        baseline.advance_ns(5_000).unwrap();
+        let trace = traced.analog_trace_snapshot(0);
+        let original = baseline.analog_trace_snapshot(0);
+        assert_eq!(trace.time_unit, "ns");
+        assert_eq!(trace.channels.len(), 3);
+        assert_eq!(trace.channels[0].name, "circuit.voltage");
+        assert_eq!(trace.channels[0].port_names, ["voltage"]);
+        assert_eq!(trace.channels[1].name, "circuit.i(Vsense)");
+        assert_eq!(trace.channels[1].unit, "A");
+        assert!(trace.channels[1].port_names.is_empty());
+        assert_eq!(trace.channels[2].name, "circuit.v(in)");
+        assert_eq!(trace.channels[2].unit, "V");
+        assert!(trace.channels[2].port_names.is_empty());
+        assert_eq!(trace.dropped, 0);
+        assert_eq!(trace.samples.len(), original.samples.len());
+        for (sample, untraced) in trace.samples.iter().zip(&original.samples) {
+            assert_eq!(sample.time_ns, untraced.time_ns);
+            assert_eq!(sample.values[0], untraced.values[0]);
+            assert!((sample.values[1] - 0.5).abs() < 1e-6);
+            assert!((sample.values[2] - 5.0).abs() < 1e-6);
+        }
+        assert!(traced.port_id("i(Vsense)").is_err());
+        assert!(traced.port_id("circuit.i(Vsense)").is_err());
+        let voltage = traced.port_id("voltage").unwrap();
+        assert!((traced.read(voltage).unwrap() - 5.0).abs() < 1e-6);
+        assert!(traced.write(voltage, 0.0).is_err());
+        assert!(traced
+            .analog_trace_snapshot(trace.next_cursor)
+            .samples
+            .is_empty());
+    }
+
+    #[test]
+    fn analog_trace_only_probe_targets_are_checked_by_the_adapter() {
+        for expression in ["v(missing)", "i(missing)", "i(Rload)"] {
+            let yaml = format!("{TRACE_ONLY_CIRCUIT}      trace: ['{expression}']\n");
+            assert!(FlexRuntime::from_yaml(&yaml).is_err(), "{expression}");
+        }
     }
 
     #[test]

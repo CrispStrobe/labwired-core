@@ -20,7 +20,8 @@
 //! - phase-correct PWM: cleared on the match going up, set on the match
 //!   going down, so high while `TCNT < OCR`, and at `TCNT == OCR` on the
 //!   down slope (duty `OCR / TOP`, period `2 * TOP`). Timer1 and Timer2 (in
-//!   WGM 1) count down as on silicon. Timer0 still counts up and wraps in
+//!   WGM 1) count down as on silicon. Timer0 does too on the 1284P, 644P and
+//!   168. On other parts Timer0 still counts up and wraps in
 //!   phase-correct mode, so its period there is half the silicon's (Arduino
 //!   runs Timer0 in fast PWM).
 //!
@@ -30,6 +31,8 @@
 //! On the mega parts the 16-bit Timer1/3/4/5 drive their A, B and C units
 //! the same way (DS2549 17.9.3, 17.9.4, Tables 17-4 and 17-5), and OC0A and
 //! OC1C share PB7 through the output compare modulator (DS2549 section 19).
+//! The ATmega328PB drives OC3A/OC4A on PD0/PD1, and OC3B and OC4B share PD2
+//! through its modulator (DS40001906C section 22).
 
 use super::timer1::Timer1;
 use super::{Avr, AvrModel, AVR_IO_MIRROR_BASE, AVR_PINB, AVR_PIND};
@@ -62,13 +65,14 @@ pub(super) fn oc_level(
     Some(if com & 0x03 == 3 { !high } else { high })
 }
 
-/// Timer0/Timer2 waveform. Only the TOP = 0xFF modes count the way the
-/// counters here do; the TOP = OCRnA modes (5, 7) are left to `PORTx`.
-fn wave_8bit(tccra: u8, tccrb: u8) -> Waveform {
-    match (tccra & 0x03) | ((tccrb & 0x08) >> 1) {
-        1 => Waveform::PhaseCorrect,
-        3 => Waveform::Fast,
-        _ => Waveform::NonPwm,
+/// WGM 5 and 7 use OCRnA as TOP on parts with the shared 8-bit counter.
+fn wave_8bit(model: AvrModel, a: u8, b: u8, ocra: u8) -> (Waveform, u16) {
+    match super::timer8::wgm(a, b) {
+        1 => (Waveform::PhaseCorrect, 255),
+        3 => (Waveform::Fast, 255),
+        5 if model.is_x4_x8() => (Waveform::PhaseCorrect, u16::from(ocra)),
+        7 if model.is_x4_x8() => (Waveform::Fast, u16::from(ocra)),
+        _ => (Waveform::NonPwm, 255),
     }
 }
 
@@ -82,6 +86,11 @@ const UNITS: usize = 16;
 pub(super) struct OcMap {
     ports: [u16; PORT_SLOTS],
     pins: [Option<(usize, u8)>; UNITS],
+    /// The two units the output compare modulator combines on one pad.
+    modulator: Option<(usize, usize)>,
+    /// The modulator also gates a single enabled unit: its pad then follows
+    /// the unit only while the `PORTx` latch bit is set (328PB).
+    modulator_gates_single: bool,
 }
 
 /// Port slots of an [`OcMap`].
@@ -95,12 +104,13 @@ const PORTG: u16 = 0x34;
 const PORTH: u16 = 0x102;
 const PORTL: u16 = 0x10B;
 
-/// Index of OC0A and OC1C in [`OcMap::pins`]: the output compare modulator
-/// pair.
+/// Indices in [`OcMap::pins`] of the output compare modulator pairs.
 const OC0A: usize = 0;
 const OC1C: usize = 4;
+const OC3B: usize = 8;
+const OC4B: usize = 11;
 
-/// ATmega328P (and 328PB) pins: OC0A = PD6, OC0B = PD5, OC1A = PB1,
+/// ATmega168 (DS40002074A §1) and 328P pins: OC0A = PD6, OC0B = PD5, OC1A = PB1,
 /// OC1B = PB2, OC2A = PB3, OC2B = PD3 (DS40002061B, section 5.1).
 const MAP_328P: OcMap = OcMap {
     ports: [PORTB, PORTD, 0, 0, 0],
@@ -122,6 +132,69 @@ const MAP_328P: OcMap = OcMap {
         None,
         None,
     ],
+    modulator: None,
+    modulator_gates_single: false,
+};
+
+/// ATmega328PB pins (DS40001906C, section 17.3.3): the 328P pins plus
+/// OC3A = PD0, OC4A = PD1 and OC3B = OC4B = PD2, the modulator pad. "For
+/// OC3B or OC4B when not using the Output Compare Modulator, PORTD2 must also
+/// be set in order to enable the output" (section 19.11.8).
+const MAP_328PB: OcMap = OcMap {
+    ports: [PORTB, PORTD, 0, 0, 0],
+    pins: [
+        Some((1, 6)),
+        Some((1, 5)),
+        Some((0, 1)),
+        Some((0, 2)),
+        None,
+        Some((0, 3)),
+        Some((1, 3)),
+        Some((1, 0)),
+        Some((1, 2)),
+        None,
+        Some((1, 1)),
+        Some((1, 2)),
+        None,
+        None,
+        None,
+        None,
+    ],
+    modulator: Some((OC3B, OC4B)),
+    modulator_gates_single: true,
+};
+
+/// ATmega644P (DS40002071A §11): OC0A/B on PB3/4, OC1A/B on PD5/4,
+/// OC2A/B on PD7/6. Only the 1284P adds OC3A/B on PB6/7 (8059D §12).
+const MAP_644P: OcMap = OcMap {
+    ports: [PORTB, PORTD, 0, 0, 0],
+    pins: [
+        Some((0, 3)),
+        Some((0, 4)),
+        Some((1, 5)),
+        Some((1, 4)),
+        None,
+        Some((1, 7)),
+        Some((1, 6)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ],
+    modulator: None,
+    modulator_gates_single: false,
+};
+
+const MAP_1284P: OcMap = {
+    let mut map = MAP_644P;
+    map.pins[7] = Some((0, 6));
+    map.pins[8] = Some((0, 7));
+    map
 };
 
 /// ATmega2560 pins (DS2549, section 13.3 "Alternate Port Functions"):
@@ -149,6 +222,8 @@ const MAP_MEGA2560: OcMap = OcMap {
         Some((4, 4)),
         Some((4, 5)),
     ],
+    modulator: Some((OC0A, OC1C)),
+    modulator_gates_single: false,
 };
 
 /// ATmega1281: the 2560's pins, but its 64-pin package has no port H or L,
@@ -173,6 +248,8 @@ const MAP_MEGA1281: OcMap = OcMap {
         None,
         None,
     ],
+    modulator: Some((OC0A, OC1C)),
+    modulator_gates_single: false,
 };
 
 /// ATmega32U4 pins (DS7766, section 10.3 "Alternate Port Functions"):
@@ -199,12 +276,14 @@ const MAP_M32U4: OcMap = OcMap {
         None,
         None,
     ],
+    modulator: None,
+    modulator_gates_single: false,
 };
 
 /// What the output-compare units drive, as last pushed to the bus-side port
 /// model: per port slot the pads they own and the level there, and the
-/// OC0A/OC1C levels while the output compare modulator combines them on one
-/// pad (whose level then also depends on its `PORTx` latch bit).
+/// levels of the modulator pair while the output compare modulator combines
+/// them on one pad (whose level then also depends on its `PORTx` latch bit).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OcState {
     mask: [u8; PORT_SLOTS],
@@ -229,7 +308,10 @@ impl Avr {
         match self.model {
             AvrModel::Atmega2560 => &MAP_MEGA2560,
             AvrModel::Atmega1281 => &MAP_MEGA1281,
+            AvrModel::Atmega644p => &MAP_644P,
+            AvrModel::Atmega1284p => &MAP_1284P,
             AvrModel::Atmega32u4 => &MAP_M32U4,
+            AvrModel::Atmega328pb => &MAP_328PB,
             _ => &MAP_328P,
         }
     }
@@ -243,15 +325,29 @@ impl Avr {
 
     /// What the output-compare units own and drive right now.
     fn oc_override(&self) -> OcState {
-        let w0 = wave_8bit(self.tccr0a, self.tccr0b);
+        let (w0, top0) = wave_8bit(self.model, self.tccr0a, self.tccr0b, self.ocr0a);
         let t0 = u16::from(self.tcnt0);
-        let w2 = wave_8bit(self.tccr2a, self.tccr2b);
+        let (w2, top2) = wave_8bit(self.model, self.tccr2a, self.tccr2b, self.ocr2a);
         let t2 = u16::from(self.tcnt2);
         let [oc1a, oc1b, oc1c] = oc16_levels(&self.t1);
         let mut levels = [None; UNITS];
         levels[..7].copy_from_slice(&[
-            oc_level(w0, self.tccr0a >> 6, t0, false, u16::from(self.ocr0a), 0xFF),
-            oc_level(w0, self.tccr0a >> 4, t0, false, u16::from(self.ocr0b), 0xFF),
+            oc_level(
+                w0,
+                self.tccr0a >> 6,
+                t0,
+                self.t0_down,
+                u16::from(self.ocr0a),
+                top0,
+            ),
+            oc_level(
+                w0,
+                self.tccr0a >> 4,
+                t0,
+                self.t0_down,
+                u16::from(self.ocr0b),
+                top0,
+            ),
             oc1a,
             oc1b,
             oc1c,
@@ -261,7 +357,7 @@ impl Avr {
                 t2,
                 self.t2_down,
                 u16::from(self.ocr2a),
-                0xFF,
+                top2,
             ),
             oc_level(
                 w2,
@@ -269,10 +365,10 @@ impl Avr {
                 t2,
                 self.t2_down,
                 u16::from(self.ocr2b),
-                0xFF,
+                top2,
             ),
         ]);
-        if self.is_mega() {
+        if self.has_timer3() {
             for (k, t) in self.t16.t.iter().enumerate() {
                 levels[7 + 3 * k..10 + 3 * k].copy_from_slice(&oc16_levels(t));
             }
@@ -287,14 +383,16 @@ impl Avr {
                 }
             }
         }
-        // DS2549 section 19: with both OC1C and OC0A enabled on the shared
-        // pad, the modulator combines them; the pad level is then resolved
-        // against its PORTx latch bit in `port_pad_value`.
-        if let (Some(a), Some(c), Some(pa), Some(pc)) =
-            (levels[OC0A], levels[OC1C], map.pins[OC0A], map.pins[OC1C])
-        {
-            if pa == pc {
-                st.modulated = Some((a, c));
+        // DS2549 section 19, DS40001906C section 22: with both units enabled
+        // on the shared pad, the modulator combines them; the pad level is
+        // then resolved against its PORTx latch bit in `port_pad_value`. On
+        // the 328PB a disabled unit enters the gate as low.
+        if let Some((ia, ic)) = map.modulator {
+            let (a, c) = (levels[ia], levels[ic]);
+            let both = a.is_some() && c.is_some();
+            let gated = map.modulator_gates_single && (a.is_some() || c.is_some());
+            if map.pins[ia] == map.pins[ic] && (both || gated) {
+                st.modulated = Some((a.unwrap_or(false), c.unwrap_or(false)));
             }
         }
         st
@@ -307,10 +405,11 @@ impl Avr {
             return latch;
         };
         let (mask, mut level) = (self.oc.mask[i], self.oc.level[i]);
-        if let (Some((a, c)), Some((port, bit))) = (self.oc.modulated, map.pins[OC1C]) {
+        let modulator_pin = map.modulator.and_then(|(_, c)| map.pins[c]);
+        if let (Some((a, c)), Some((port, bit))) = (self.oc.modulated, modulator_pin) {
             if port == i {
-                // PORTB7 = 0: OC1C AND OC0A; PORTB7 = 1: OC1C OR OC0A
-                // (DS2549 19.2, Figure 19-3).
+                // Latch bit 0: AND; latch bit 1: OR (DS2549 19.2, Figure
+                // 19-3; DS40001906C 22.2, Figure 22-2).
                 let on = if latch & (1 << bit) != 0 {
                     a || c
                 } else {
@@ -337,7 +436,12 @@ impl Avr {
         let modulator_moved = prev.modulated != next.modulated;
         for (i, &port_addr) in self.oc_map().ports.iter().enumerate() {
             let same = next.mask[i] == prev.mask[i] && next.level[i] == prev.level[i];
-            let mod_here = modulator_moved && self.oc_map().pins[OC1C].is_some_and(|(p, _)| p == i);
+            let mod_here = modulator_moved
+                && self
+                    .oc_map()
+                    .modulator
+                    .and_then(|(_, c)| self.oc_map().pins[c])
+                    .is_some_and(|(p, _)| p == i);
             if port_addr == 0 || (same && !mod_here) {
                 continue;
             }
@@ -347,6 +451,9 @@ impl Avr {
             // the window has no pad to drive.
             let _mirror = bus.write_u8(AVR_IO_MIRROR_BASE + u64::from(port_addr), pad);
         }
+        // A timer can drive LOAD without a PORT instruction. Observe the
+        // new pad levels without treating this as a software clock write.
+        self.sync_spi_cs(bus);
     }
 }
 
@@ -391,6 +498,57 @@ mod tests {
         );
         assert!(cycle()
             .all(|(t, d)| oc_level(Waveform::PhaseCorrect, 2, t, d, 0xFF, 0xFF) == Some(true)));
+    }
+
+    /// Timer3 (`t16.t[0]`) and Timer4 (`t16.t[1]`) in 8-bit fast PWM
+    /// (WGM 5) with the given `COMnA`/`COMnB` bits, counter at `tcnt`.
+    fn atmega_with_t34(chip: &str, com3: u8, com4: u8, tcnt: u16) -> Avr {
+        let mut cpu = Avr::for_chip_name(chip);
+        for (t, com) in cpu.t16.t.iter_mut().zip([com3, com4]) {
+            (t.tccra, t.tccrb, t.tcnt, t.ocra, t.ocrb) = (com | 0x01, 0x08, tcnt, 100, 100);
+        }
+        cpu.oc = cpu.oc_override();
+        cpu
+    }
+
+    #[test]
+    fn atmega328pb_timer34_units_drive_pd0_pd1_pd2() {
+        // COM3A = COM4A = 2: OC3A on PD0, OC4A on PD1, high while TCNT <= OCR.
+        let cpu = atmega_with_t34("ATmega328PB-AU", 0x80, 0x80, 50);
+        assert_eq!(cpu.port_pad_value(PORTD, 0x00), 0b0000_0011);
+        let cpu = atmega_with_t34("ATmega328PB-AU", 0x80, 0x80, 150);
+        assert_eq!(cpu.port_pad_value(PORTD, 0x03), 0x00, "units own PD0/PD1");
+        // The 328P has no Timer3/Timer4: PORTD passes through.
+        let cpu = atmega_with_t34("ATmega328P", 0x80, 0x80, 50);
+        assert_eq!(cpu.port_pad_value(PORTD, 0x00), 0x00);
+    }
+
+    #[test]
+    fn atmega328pb_pd2_modulator_gates_on_portd2() {
+        const PD2: u8 = 1 << 2;
+        // OC3B alone (COM3B = 2, level high): PORTD2 must be set
+        // (DS40001906C 19.11.8).
+        let cpu = atmega_with_t34("ATmega328PB-AU", 0x20, 0x00, 50);
+        assert_eq!(cpu.port_pad_value(PORTD, 0x00) & PD2, 0);
+        assert_eq!(cpu.port_pad_value(PORTD, PD2) & PD2, PD2);
+        // OC3B high, OC4B low (inverting): PORTD2 = 0 ANDs, 1 ORs (22.2).
+        let cpu = atmega_with_t34("ATmega328PB-AU", 0x20, 0x30, 50);
+        assert_eq!(cpu.oc.modulated, Some((true, false)));
+        assert_eq!(cpu.port_pad_value(PORTD, 0x00) & PD2, 0);
+        assert_eq!(cpu.port_pad_value(PORTD, PD2) & PD2, PD2);
+        // Both high: the pad is high under either gate.
+        let cpu = atmega_with_t34("ATmega328PB-AU", 0x20, 0x20, 50);
+        assert_eq!(cpu.port_pad_value(PORTD, 0x00) & PD2, PD2);
+        // OC4B alone takes the same gate as OC3B alone.
+        let cpu = atmega_with_t34("ATmega328PB-AU", 0x00, 0x20, 50);
+        assert_eq!(cpu.oc.modulated, Some((false, true)));
+        assert_eq!(cpu.port_pad_value(PORTD, 0x00) & PD2, 0);
+        assert_eq!(cpu.port_pad_value(PORTD, PD2) & PD2, PD2);
+        // Both B units disconnected: PD2 follows its PORTD latch.
+        let cpu = atmega_with_t34("ATmega328PB-AU", 0x80, 0x80, 50);
+        assert_eq!(cpu.oc.modulated, None);
+        assert_eq!(cpu.port_pad_value(PORTD, PD2) & PD2, PD2);
+        assert_eq!(cpu.port_pad_value(PORTD, 0x00) & PD2, 0);
     }
 
     #[test]

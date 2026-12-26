@@ -130,11 +130,10 @@ pub struct Nrf52Rtc {
     /// CPU cycle of the last advance (`Cell` so `&self` read-sync is idempotent).
     anchor: Cell<u64>,
     arm_seq: u32,
-    /// Cycles at which queued wakes arrive. Every wake re-evaluates the
-    /// counter and re-arms for what is due next, so a re-arm is queued only
-    /// when no wake already arrives by its deadline: repeated CC/INTEN
-    /// writes then leave a few live events, not one each.
-    live_wakes: Vec<u64>,
+    /// The next wake re-evaluates every channel. A nearer compare replaces
+    /// it, so a tickless kernel can reprogram CC without accumulating wakes
+    /// a full 24-bit wrap into the future.
+    wake_at: Option<u64>,
     /// IRQ latched by a lazy advance that has not yet been claimed by `on_event`.
     pending_irq: Cell<bool>,
     /// Event bitmap (INTEN/EVTEN bit positions) for PPI `fired_events` not yet
@@ -162,7 +161,7 @@ impl Default for Nrf52Rtc {
             clock: None,
             anchor: Cell::new(0),
             arm_seq: 0,
-            live_wakes: Vec::new(),
+            wake_at: None,
             pending_irq: Cell::new(false),
             pending_fired: Cell::new(0),
         }
@@ -241,13 +240,6 @@ impl Nrf52Rtc {
 
     fn capped_delay(d: u64) -> u64 {
         d.min(Self::WAKE_HORIZON)
-    }
-
-    /// A queued wake arrives in `[now, deadline]`.
-    fn wake_arrives_by(&self, now: u64, deadline: u64) -> bool {
-        self.live_wakes
-            .iter()
-            .any(|&at| at >= now && at <= deadline)
     }
 
     /// INTEN/EVTEN compare-bit mask: bits 16..16+num_cc.
@@ -662,6 +654,10 @@ impl Peripheral for Nrf52Rtc {
         self.advance_to(now_cycle);
     }
 
+    fn replaces_scheduled_wake(&self) -> bool {
+        true
+    }
+
     fn take_scheduled_events(&mut self) -> Vec<(u64, u32)> {
         if !self.scheduler_mode() || !self.running {
             return Vec::new();
@@ -677,10 +673,13 @@ impl Peripheral for Nrf52Rtc {
             }
         };
         if let Some(now) = self.clock.as_ref().map(|c| c.now()) {
-            if self.wake_arrives_by(now, now + delay) {
+            // MMIO schedules at now + 1 + delay. An earlier wake will
+            // re-evaluate this compare, even if already due this batch.
+            let deadline = now + 1 + delay;
+            if self.wake_at.is_some_and(|at| at <= deadline) {
                 return Vec::new();
             }
-            self.live_wakes.push(now + delay);
+            self.wake_at = Some(deadline);
         }
         self.arm_seq = self.arm_seq.wrapping_add(1);
         vec![(delay, self.arm_seq)]
@@ -696,20 +695,15 @@ impl Peripheral for Nrf52Rtc {
             return crate::sched::EventResult::default();
         }
         let now = sched.now();
-        self.live_wakes.retain(|&at| at > now);
         // Bring lazy free-running state up to the drain cycle; this
         // materialises events this wake was scheduled for (and is a no-op
         // if a prior COUNTER/EVENTS poll already advanced to `now`).
         self.advance_to(now);
         let irq = self.pending_irq.replace(false);
         let fired_mask = self.pending_fired.replace(0);
-        let next = self
-            .cycles_until_next_event()
-            .map(|d| Self::capped_delay(d.saturating_sub(1)))
-            .filter(|&d| !self.wake_arrives_by(now, now + d));
-        if let Some(d) = next {
-            self.live_wakes.push(now + d);
-        }
+        // Unlike the MMIO path, a self-reschedule is relative to now.
+        let next = self.cycles_until_next_event().map(Self::capped_delay);
+        self.wake_at = next.map(|d| now + d);
         crate::sched::EventResult {
             raise_own_irq: irq,
             fired_events: self.fired_mask_to_events(fired_mask),
@@ -868,6 +862,121 @@ mod tests {
             rtc.events_tick.get(),
             std::array::from_fn(|i| rtc.events_compare[i].get()),
         )
+    }
+
+    // Nordic nRF52840 PS, "Resolution versus overflow and the PRESCALER":
+    // START, CLEAR and TRIGOVRFLW restart the divider. LFCLK itself is
+    // independent; these tests count LFCLK edges using the 1:1 test clock.
+    fn advance_test(r: &mut Nrf52Rtc, clock: &Option<CycleClock>, cycles: u64) {
+        if let Some(clock) = clock {
+            clock.publish(clock.now() + cycles);
+            r.sync_to(clock.now());
+        } else {
+            for _ in 0..cycles {
+                r.tick();
+            }
+        }
+    }
+
+    fn divider_fixture(scheduled: bool) -> (Nrf52Rtc, Option<CycleClock>) {
+        let mut r = Nrf52Rtc::new_fast();
+        let clock = scheduled.then(CycleClock::default);
+        if let Some(clock) = &clock {
+            r.attach_cycle_clock(clock.clone());
+            assert!(r.uses_scheduler());
+        }
+        r.write_u32(OFF_PRESCALER, 3).unwrap(); // four LFCLK edges
+        r.write_u32(OFF_TASKS_START, 1).unwrap();
+        (r, clock)
+    }
+
+    fn start_restarts_partial_divider(scheduled: bool) {
+        for stop in [false, true] {
+            let (mut r, clock) = divider_fixture(scheduled);
+            advance_test(&mut r, &clock, 6); // COUNTER=1, half a divider left
+            assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), 1);
+            if stop {
+                r.write_u32(OFF_TASKS_STOP, 1).unwrap();
+                advance_test(&mut r, &clock, 10);
+                assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), 1);
+            }
+            r.write_u32(OFF_TASKS_START, 1).unwrap();
+            advance_test(&mut r, &clock, 3);
+            assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), 1);
+            advance_test(&mut r, &clock, 1);
+            assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), 2);
+        }
+    }
+
+    fn trigovrflw_restarts_partial_divider(scheduled: bool) {
+        let (mut r, clock) = divider_fixture(scheduled);
+        r.write_u32(OFF_EVTENSET, EN_OVRFLW).unwrap();
+        advance_test(&mut r, &clock, 2);
+        r.write_u32(OFF_TASKS_TRIGOVRFLW, 1).unwrap();
+        assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), 0x00ff_fff0);
+        advance_test(&mut r, &clock, 63);
+        assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), COUNTER_MASK);
+        assert_eq!(r.read_u32(OFF_EVENTS_OVRFLW).unwrap(), 0);
+        advance_test(&mut r, &clock, 1);
+        assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), 0);
+        assert_eq!(r.read_u32(OFF_EVENTS_OVRFLW).unwrap(), 1);
+    }
+
+    #[test]
+    fn start_restarts_prescaler_on_legacy_path() {
+        start_restarts_partial_divider(false);
+    }
+
+    #[test]
+    fn trigovrflw_restarts_prescaler_on_legacy_path() {
+        trigovrflw_restarts_partial_divider(false);
+    }
+
+    #[test]
+    fn zero_task_writes_preserve_partial_divider() {
+        let (mut r, clock) = divider_fixture(false);
+        advance_test(&mut r, &clock, 2);
+        for task in [OFF_TASKS_START, OFF_TASKS_CLEAR, OFF_TASKS_TRIGOVRFLW] {
+            r.write_u32(task, 0).unwrap();
+        }
+        advance_test(&mut r, &clock, 2);
+        assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), 1);
+    }
+
+    #[test]
+    fn start_and_trigovrflw_preserve_the_lfclk_fraction() {
+        for task in [OFF_TASKS_START, OFF_TASKS_TRIGOVRFLW] {
+            let (mut r, clock) = divider_fixture(false);
+            r.lfclk_period = 3;
+            advance_test(&mut r, &clock, 2); // partial LFCLK edge
+            r.write_u32(task, 1).unwrap();
+            let initial = r.read_u32(OFF_COUNTER).unwrap();
+            advance_test(&mut r, &clock, 9);
+            assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), initial);
+            advance_test(&mut r, &clock, 1);
+            assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), initial + 1);
+        }
+    }
+
+    #[test]
+    fn trigovrflw_does_not_start_a_stopped_counter() {
+        let mut r = Nrf52Rtc::new_fast();
+        r.write_u32(OFF_TASKS_TRIGOVRFLW, 1).unwrap();
+        for _ in 0..20 {
+            r.tick();
+        }
+        assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), 0x00ff_fff0);
+    }
+
+    #[test]
+    fn tasks_restart_prescaler_on_scheduler_path() {
+        let mut probe = Nrf52Rtc::new_fast();
+        probe.attach_cycle_clock(CycleClock::default());
+        if !probe.uses_scheduler() {
+            return; // Feature-off build: only the legacy path exists.
+        }
+        start_restarts_partial_divider(true);
+        trigovrflw_restarts_partial_divider(true);
     }
 
     #[test]

@@ -469,6 +469,16 @@ const CHIPS: &[ChipConf] = &[
         reset_oracle: None,
         behavior_gate: None,
     },
+    // Adafruit Feather ESP32-S3, 4 MB flash / 2 MB PSRAM. This shares the
+    // esp32s3 silicon model. Its board-specific fast-boot RMT0/NeoPixel smoke
+    // is run by core-onboarding-smoke through the CLI, not a Rust behavior
+    // gate, and there is no Feather-specific silicon reset capture.
+    ChipConf {
+        name: "esp32s3-feather-4m",
+        yaml: "configs/chips/esp32s3-feather-4m.yaml",
+        reset_oracle: None,
+        behavior_gate: None,
+    },
     ChipConf {
         name: "esp32-devkitc-32e-gpio-smoke",
         yaml: "configs/chips/esp32-devkitc-32e-gpio-smoke.yaml",
@@ -1012,6 +1022,18 @@ const CHIPS: &[ChipConf] = &[
         // and that five contacts read at their own idle polarities.
         behavior_gate: Some("efr32_deck_behavior::the_deck_firmware_drives_every_part"),
     },
+    ChipConf {
+        name: "efr32mg24",
+        yaml: "configs/chips/efr32mg24.yaml",
+        reset_oracle: None,
+        behavior_gate: None,
+    },
+    ChipConf {
+        name: "sixg301",
+        yaml: "configs/chips/sixg301.yaml",
+        reset_oracle: None,
+        behavior_gate: None,
+    },
     // Classic Arduino Nano / ATmega328P — sim-smoke twin (PORT/Timer0/USART0).
     // Behavior: PlatformIO nanoatmega328 golden (serial nano-ok + D13 toggle).
     // No silicon SWD capture yet → stays below L2 reg-match.
@@ -1081,6 +1103,27 @@ const CHIPS: &[ChipConf] = &[
         yaml: "configs/chips/mimxrt1062-teensy41.yaml",
         reset_oracle: None,
         behavior_gate: None,
+    },
+    // ATmega1284P on the shared AVR core, checked with the part's own CRT.
+    ChipConf {
+        name: "atmega1284p",
+        yaml: "configs/chips/atmega1284p.yaml",
+        reset_oracle: None,
+        behavior_gate: Some(
+            "avr_atmega1284p::atmega1284p_firmware_echoes_usart1_after_three_timer3_compares",
+        ),
+    },
+    ChipConf {
+        name: "atmega644p",
+        yaml: "configs/chips/atmega644p.yaml",
+        reset_oracle: None,
+        behavior_gate: Some("avr_mega_timer1::atmega644p_usart1_echo_after_int2_pcint3_and_timer1"),
+    },
+    ChipConf {
+        name: "atmega168",
+        yaml: "configs/chips/atmega168.yaml",
+        reset_oracle: None,
+        behavior_gate: Some("avr_mega_timer1::atmega168_usart_echo_after_int0_pcint1_and_timer1"),
     },
     // 64-pin ATmega1281. The committed AVR-GCC image exercises the exact
     // two-byte-PC profile, USART0 output and PB5 package pin. No silicon
@@ -1318,6 +1361,17 @@ const CHIPS: &[ChipConf] = &[
             "ch32_compiled_firmware::every_ch32_compiled_blink_toggles_its_pin_and_only_its_pin",
         ),
     },
+    // CH32V307VCT6 (QingKe V4F, RV32IMAFC). SIM-DERIVED: no silicon capture,
+    // so no reset_oracle. The gate boots a committed ELF whose RV32F results
+    // on USART1 must equal the output of the same C file built for the host.
+    ChipConf {
+        name: "ch32v307vct6",
+        yaml: "configs/chips/ch32v307vct6.yaml",
+        reset_oracle: None,
+        behavior_gate: Some(
+            "ch32v307_fpu_firmware::ch32v307_fpu_firmware_matches_the_host_reference_on_usart1",
+        ),
+    },
     // CH32V003 package variants (QFN20 F4U6, SOP16 A4M6, SOP8 J4M6). Same
     // die and SIM-DERIVED status as the F4P6 above; each descriptor differs
     // only in package and bonded pins (CH32V003DS0 V1.8 Table 2-1), which
@@ -1382,6 +1436,16 @@ const CHIPS: &[ChipConf] = &[
         reset_oracle: None,
         behavior_gate: None,
     },
+    // ESP32-S31 HP cores booting Espressif's unmodified esp-mosaico-bsp
+    // button_led_test on the real rev0 ROM. SIM-DERIVED: no silicon capture.
+    // esp32s31_mosaico needs out-of-tree vendor inputs and skips in CI, so it
+    // cannot stand as a behavior_gate yet.
+    ChipConf {
+        name: "esp32s31",
+        yaml: "configs/chips/esp32s31.yaml",
+        reset_oracle: None,
+        behavior_gate: None,
+    },
     // nRF54L05 / nRF54L10 application-core subsets (#1865). SIM-DERIVED: no
     // silicon capture. Their UARTE20 + P2.09 smokes run as CLI scripts
     // (examples/nrf54l05-l10), not as Rust tests, so no behavior_gate
@@ -1419,6 +1483,16 @@ const CHIPS: &[ChipConf] = &[
         yaml: "configs/chips/esp32s2-arduino.yaml",
         reset_oracle: None,
         behavior_gate: Some("esp32s2_arduino_boot::stock_arduino_l0_prints_over_uart0"),
+    },
+    // ESP8266EX (Xtensa LX106 CALL0 profile, 4 MiB SPI flash + ROM thunks).
+    // SIM-DERIVED: no silicon capture. Proven by 14 integration tests in
+    // tests/esp8266_lx106.rs and real PlatformIO Arduino-ESP8266 blinds
+    // firmware in examples/esp8266-blinds-arduino with two negative controls.
+    ChipConf {
+        name: "esp8266",
+        yaml: "configs/chips/esp8266.yaml",
+        reset_oracle: None,
+        behavior_gate: Some("esp8266_lx106::both_apb_uarts_drain_and_share_line_five"),
     },
     // Adafruit Feather RP2040 variant of the rp2040 die. Its BME280 I2C1 smoke
     // runs as a CLI script in core-onboarding-smoke, not as a Rust test.

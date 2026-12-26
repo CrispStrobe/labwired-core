@@ -1,0 +1,32 @@
+id: nrf54lm20a
+doc: examples/nrf54lm20a-snake/README.md
+chip: configs/chips/nrf54lm20a.yaml
+tier: sim-validated
+note: Simulation coverage includes register addresses and GPIO port isolation, pin
+  configuration and widths. TAMPC, RRAMC, regulators and DPPIC are stubs. No silicon
+  capture.
+offline_tests:
+- nrf54lm20a_peripheral_estate::the_estate_answers_at_its_own_addresses
+- nrf54lm20a_peripheral_estate::the_gpio_ports_are_not_each_other
+- nrf54lm20a_peripheral_estate::pin_cnf_reaches_the_ports_through_the_bus
+- nrf54lm20a_peripheral_estate::port_widths_match_the_devicetree
+models:
+- crates/core/src/cpu/cortex_m.rs
+- crates/core/src/decoder/arm.rs
+- crates/core/src/peripherals/gpio.rs
+- crates/core/src/peripherals/nrf52/egu.rs
+- crates/core/src/peripherals/nrf52/saadc.rs
+- crates/core/src/peripherals/nrf52/gpiote.rs
+- crates/core/src/peripherals/nrf52/temp.rs
+- crates/core/src/peripherals/nrf52/timer.rs
+- crates/core/src/peripherals/nrf52/wdt.rs
+- crates/core/src/peripherals/nrf54l/clock.rs
+- crates/core/src/peripherals/nrf54l/grtc.rs
+- crates/core/src/peripherals/nrf54l/twim.rs
+- crates/core/src/peripherals/nrf54l/uarte.rs
+- crates/core/src/peripherals/spi.rs
+- crates/core/src/peripherals/stub.rs
+- crates/core/src/peripherals/systick.rs
+- configs/chips/nrf54lm20a.yaml
+- crates/core/src/peripherals/nrf54l/factory.rs
+- crates/core/src/peripherals/generic_factory.rs

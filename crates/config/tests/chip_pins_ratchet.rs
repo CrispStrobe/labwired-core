@@ -68,19 +68,21 @@ const PARSE_FALLBACK_CHIPS: &[&str] = &[
     // (PB2 = port B, bit 2) straight through the datasheet and UG594, so the
     // label-letter parse is the datasheet truth here, not a guess. There is no
     // alternate package-label scheme to transcribe a `pins:` override from.
+    "efr32mg24",
     "efr32mg26",
+    "sixg301",
     "esp32",
     "esp32c3",
     "esp32c6",
+    // The 4 MB Feather shares the S3 GPIO<n> labels.
+    "esp32s3-feather-4m",
     "esp32s3",
     "esp32s3-zero",
+    // The S31 profile uses the same GPIO<n> labels; no `pins:` map yet.
+    "esp32s31",
     // The LiteX VexRiscv SoC models a UART and a timer and no GPIO bank, so
     // there are no pads to read, by parse or by map.
     "litex-vexriscv",
-    // The Arty's pads are addressed numerically through the Control-and-Status
-    // CSR (`board_io` binds `cas` pin N); no `P<bank><bit>` label exists to
-    // parse, and the CAS model is the authoritative pad surface.
-    "arty-litex-vexriscv",
     // The Vega board's SoC models UARTs and timers and no GPIO bank, so there
     // are no pads to read, by parse or by map.
     "vegaboard-ri5cy",
@@ -109,7 +111,6 @@ const PARSE_FALLBACK_CHIPS: &[&str] = &[
     // this part specifically because it is the first nRF with FOUR ports: P3.04
     // resolves to gpio3 bit 4, and the chip declares gpio3.
     "nrf54lm20a",
-    "rp2350",
     "stm32f103",
     "stm32f401",
     "stm32f401cdu6",
@@ -121,6 +122,10 @@ const PARSE_FALLBACK_CHIPS: &[&str] = &[
     // directly onto gpio<port>/bit; no alternate package-label scheme exists
     // to transcribe a `pins:` override from (same reasoning as the peers above).
     "stm32g071",
+    "stm32g474re",
+    "stm32l031k6",
+    // The LaunchPad exposes the MSPM0 GPIOA and GPIOB banks as PA<n>/PB<n>.
+    "mspm0g3507",
     "stm32h563",
     "stm32h735",
     "stm32l073",

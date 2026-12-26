@@ -15,26 +15,13 @@ use crate::snapshot::{AvrCpuSnapshot, CpuSnapshot};
 use crate::{Bus, Cpu, SimResult, SimulationConfig, SimulationError, SimulationObserver};
 use std::sync::{Arc, Mutex};
 
-/// Master TWI phase after a completed bus event (status already latched).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum TwiPhase {
-    #[default]
-    Idle,
-    /// START/REP_START sent; next TWDR is SLA+R/W.
-    Started,
-    /// Master transmitter (write).
-    Mt,
-    /// Master receiver (read).
-    Mr,
-}
-
 /// ATmega328P geometry (the default model). Other AVR values live on
 /// [`AvrModel`]; a CPU built for a chip reads them from its own fields.
 pub const FLASH_SIZE: usize = 32 * 1024;
 pub const RAMEND: u16 = 0x08FF;
 pub const SRAM_START: u16 = 0x0100;
 
-/// The AVR parts this interpreter runs. ATmega16 and ATmega168 select their
+/// The AVR parts this interpreter runs. ATmega16 selects its
 /// exact flash / SRAM geometry while retaining the shared classic AVR8 path;
 /// its imported profile claims no peripherals. The imported ATmega1280 profile is
 /// routed through ATmega1281 geometry for CPU-only execution: both descriptors
@@ -59,8 +46,9 @@ pub const SRAM_START: u16 = 0x0100;
 /// OC4x = PH3..5, OC5x = PL3..5; see `avr/oc_pins.rs`). Timer1 gains its
 /// compare unit C and Timer3/4/5 run on the mega parts (`avr/timer345.rs`).
 /// INT0..7 and PCINT0..23 on the mega pins (`avr/mega_ext_int.rs`), the
-/// timed, auto-triggered ADC (`avr/mega_adc.rs`), the timed SPI block
-/// (`avr/mega_spi.rs`) and USART0..3 (`avr/usart.rs`) are the mega's own.
+/// timed, auto-triggered ADC (`avr/mega_adc.rs`) and USART0..3
+/// (`avr/usart.rs`) are the mega's own; the timed SPI block
+/// (`avr/mega_spi.rs`) also serves the ATmega328PB SPI1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AvrModel {
     #[default]
@@ -69,13 +57,14 @@ pub enum AvrModel {
     Atmega328pb,
     /// ATmega16 geometry for CPU/SRAM-only imported-profile execution.
     Atmega16,
-    /// ATmega168 geometry for CPU/SRAM-only imported-profile execution.
+    /// ATmega168: ports B, C (seven bits), D, one USART and Timer0..2.
     Atmega168,
     /// ATmega128 geometry, with 128 KiB flash and 4 KiB SRAM. Its imported
     /// onboarding profile is CPU/SRAM-only and does not claim peripherals.
     Atmega128,
-    /// ATmega1284P flash and SRAM geometry. Peripheral behavior remains
-    /// outside this profile until its register map is modeled and exercised.
+    /// ATmega644P: ports A..D, two USARTs and Timer0..2. Distinct from the 644.
+    Atmega644p,
+    /// ATmega1284P: ports A..D, two USARTs, Timer0..3 and its own vector table.
     Atmega1284p,
     // Classic megaAVR parts imported from simavr for CPU/SRAM-only execution.
     // Without these arms each resolved to Atmega328p geometry. No peripheral,
@@ -149,6 +138,13 @@ fn classic_mega_model(lower_name: &str) -> Option<AvrModel> {
     lower_name
         .split(|character: char| !character.is_ascii_alphanumeric())
         .find_map(|token| {
+            // These devices have their own peripheral decoders. Match
+            // before stripping suffixes so siblings keep their old geometry.
+            match token {
+                "atmega644p" => return Some(AvrModel::Atmega644p),
+                "atmega168" => return Some(AvrModel::Atmega168),
+                _ => {}
+            }
             let base = ["pa", "p", "a", "l", ""]
                 .iter()
                 .find_map(|suffix| token.strip_suffix(suffix))?;
@@ -246,8 +242,6 @@ impl AvrModel {
             model
         } else if n.contains("1284") {
             AvrModel::Atmega1284p
-        } else if n.contains("atmega168") {
-            AvrModel::Atmega168
         } else if n
             .split(|character: char| !character.is_ascii_alphanumeric())
             .any(|part| part == "atmega16")
@@ -285,7 +279,7 @@ impl AvrModel {
             AvrModel::Atmega8 | AvrModel::Atmega88 => 8 * 1024,
             AvrModel::Atmega164 => 16 * 1024,
             AvrModel::Atmega32 | AvrModel::Atmega324 => 32 * 1024,
-            AvrModel::Atmega644 => 64 * 1024,
+            AvrModel::Atmega644 | AvrModel::Atmega644p => 64 * 1024,
             AvrModel::Atmega169 | AvrModel::Atmega16m1 | AvrModel::At90usb162 => 16 * 1024,
             AvrModel::Atmega64m1 => 64 * 1024,
             AvrModel::Atmega128rfa1 | AvrModel::Atmega128rfr2 => 128 * 1024,
@@ -322,6 +316,7 @@ impl AvrModel {
             | AvrModel::Atmega164
             | AvrModel::Atmega324
             | AvrModel::Atmega644
+            | AvrModel::Atmega644p
             | AvrModel::Atmega169
             | AvrModel::Atmega16m1
             | AvrModel::Atmega64m1
@@ -371,7 +366,7 @@ impl AvrModel {
             AvrModel::Atmega48 => 0x02FF, // 0x0100 + 512B
             AvrModel::Atmega88 | AvrModel::Atmega164 => 0x04FF, // 0x0100 + 1KB
             AvrModel::Atmega324 => 0x08FF, // 0x0100 + 2KB
-            AvrModel::Atmega644 => 0x10FF, // 0x0100 + 4KB
+            AvrModel::Atmega644 | AvrModel::Atmega644p => 0x10FF, // 0x0100 + 4KB
             AvrModel::At90usb162 => 0x02FF, // 0x0100 + 512B
             AvrModel::Atmega169 | AvrModel::Atmega16m1 => 0x04FF, // 0x0100 + 1KB
             AvrModel::Atmega64m1 => 0x10FF, // 0x0100 + 4KB
@@ -412,26 +407,40 @@ impl AvrModel {
         match self {
             AvrModel::Atmega328p
             | AvrModel::Atmega328pb
-            | AvrModel::Atmega16
             | AvrModel::Atmega168
             | AvrModel::Atmega1284p
-            | AvrModel::Atmega8
             | AvrModel::Atmega48
             | AvrModel::Atmega88
-            | AvrModel::Atmega32
             | AvrModel::Atmega164
             | AvrModel::Atmega324
             | AvrModel::Atmega644
-            | AvrModel::Atmega169
+            | AvrModel::Atmega644p
             | AvrModel::Atmega16m1
             | AvrModel::Atmega64m1
-            | AvrModel::Atmega128rfa1
-            | AvrModel::Atmega128rfr2
             | AvrModel::At90usb162 => AVR_ADC_INPUT_BASE,
-            // The 32U4's PINF (0x2F) mirror sits where the 328P window starts.
-            AvrModel::Atmega128
+            // The 32U4's PINF (0x2F) mirror sits where the 328P window starts,
+            // the classic megas keep PIND..PINA at 0x30..0x3B, the
+            // ATtiny13/25/45/85 keep PINB at 0x36, the ATtiny24/44/84
+            // PINB/PINA at 0x36/0x39, the ATmega169P and ATmega128RFA1/RFR2
+            // mirror DDRF/PORTF and port G at 0x30..0x34, and the ATtiny1634
+            // keeps PINA..PUEA at 0x2F..0x32.
+            AvrModel::Attiny13
+            | AvrModel::Attiny24
+            | AvrModel::Attiny44
+            | AvrModel::Attiny84
+            | AvrModel::Attiny25
+            | AvrModel::Attiny45
+            | AvrModel::Attiny85
+            | AvrModel::Atmega8
+            | AvrModel::Atmega16
+            | AvrModel::Atmega32
+            | AvrModel::Atmega128
             | AvrModel::Atmega1281
             | AvrModel::Atmega2560
+            | AvrModel::Atmega169
+            | AvrModel::Atmega128rfa1
+            | AvrModel::Atmega128rfr2
+            | AvrModel::Attiny1634
             | AvrModel::Atmega32u4 => AVR_MEGA_ADC_INPUT_BASE,
             AvrModel::Atmega4809
             | AvrModel::Attiny202
@@ -445,23 +454,15 @@ impl AvrModel {
             | AvrModel::Attiny1604
             | AvrModel::Attiny1606
             | AvrModel::Attiny1607 => AVR_ADC_INPUT_BASE,
-            // Classic tinyAVR use the same ADC input window as the 328P side of
-            // the model; only the mega parts move it.
-            AvrModel::Attiny13
-            | AvrModel::Attiny2313
-            | AvrModel::Attiny25
-            | AvrModel::Attiny45
-            | AvrModel::Attiny85
+            // The other classic tinyAVR keep the 328P window; they have no
+            // modelled converter yet.
+            AvrModel::Attiny2313
             | AvrModel::Attiny261
             | AvrModel::Attiny461
             | AvrModel::Attiny861
-            | AvrModel::Attiny44
-            | AvrModel::Attiny84
             | AvrModel::Attiny48
             | AvrModel::Attiny88
-            | AvrModel::Attiny24
             | AvrModel::Attiny4313
-            | AvrModel::Attiny1634
             | AvrModel::Attiny10 => AVR_ADC_INPUT_BASE,
         }
     }
@@ -479,6 +480,45 @@ impl AvrModel {
     /// file: a variable at 0xC6 must not be sent out as a UDR0 byte.
     pub fn has_classic_io_file(self) -> bool {
         self.sram_start() == 0x0060
+    }
+
+    /// Classic parts whose ADC registers sit in the I/O file: ADCL 0x24,
+    /// ADCH 0x25, ADCSRA 0x26, ADMUX 0x27 (ATmega8 DS2486, ATmega16/32
+    /// DS2466/DS2503, ATmega128 DS2467, ATtiny13 DS2535, ATtiny25/45/85
+    /// DS2586 and ATtiny24/44/84 DS8006, "Register Summary"). The core moves
+    /// them onto the 328P converter (`adcl`/`adch`/`adcsra`/`admux`).
+    pub const fn has_classic_adc(self) -> bool {
+        matches!(
+            self,
+            AvrModel::Atmega8
+                | AvrModel::Atmega16
+                | AvrModel::Atmega32
+                | AvrModel::Atmega128
+                | AvrModel::Attiny13
+                | AvrModel::Attiny25
+                | AvrModel::Attiny45
+                | AvrModel::Attiny85
+                | AvrModel::Attiny24
+                | AvrModel::Attiny44
+                | AvrModel::Attiny84
+        )
+    }
+
+    /// ATtiny24/44/84: MUX5:0 has its own table and ADLAR is ADCSRB
+    /// (data 0x23) bit 4.
+    const fn is_tiny_x4(self) -> bool {
+        matches!(
+            self,
+            AvrModel::Attiny24 | AvrModel::Attiny44 | AvrModel::Attiny84
+        )
+    }
+
+    /// ATtiny25/45/85: REFS2 is ADMUX bit 4 and MUX3:0 has its own table.
+    const fn is_tiny_x5(self) -> bool {
+        matches!(
+            self,
+            AvrModel::Attiny25 | AvrModel::Attiny45 | AvrModel::Attiny85
+        )
     }
 
     /// Parts whose (first) USART sits in the classic I/O-file layout: UBRRL
@@ -516,12 +556,99 @@ impl AvrModel {
         )
     }
 
-    /// The ATmega328PB has a second polling USART at data-space 0xC8..0xCE.
-    /// Its USART interrupts are not yet modelled.
-    ///
-    /// The ATmega32U4's only USART is USART1, at the same addresses.
+    /// Four A..D pin-change groups and three asynchronous INT inputs.
+    const fn has_x4_interrupts(self) -> bool {
+        matches!(self, Self::Atmega644p | Self::Atmega1284p)
+    }
+
+    /// Parts with a cycle-timed USART, ADC or SPI unit that needs service at
+    /// instruction boundaries.
+    const fn has_timed_units(self) -> bool {
+        matches!(
+            self,
+            Self::Atmega1281
+                | Self::Atmega2560
+                | Self::Atmega328pb
+                | Self::Atmega644p
+                | Self::Atmega1284p
+                | Self::Atmega168
+        )
+    }
+
+    /// Classic x4/x8 parts with the shared timed peripheral set.
+    const fn is_x4_x8(self) -> bool {
+        matches!(self, Self::Atmega644p | Self::Atmega1284p | Self::Atmega168)
+    }
+
+    /// Data-space holes and partial registers in DS40002071A §29 and
+    /// DS40002074A §31. Reserved addresses must never reach the I/O shadow.
+    /// Peripheral-specific masks (e.g. TIMSK1) live in their own blocks.
+    fn io_mask(self, addr: u16) -> u8 {
+        if self == Self::Atmega1284p {
+            return match addr {
+                0x65 => 1,
+                0x7b => 0x47,
+                _ => 0xff,
+            };
+        }
+        if !matches!(self, Self::Atmega644p | Self::Atmega168) {
+            return 0xff;
+        }
+        let m168 = self == Self::Atmega168;
+        match addr {
+            0x20..=0x22 | 0x51 | 0x73 | 0xC8..=0xCA | 0xCC..=0xCE if m168 => 0,
+            0x2C..=0x34
+            | 0x38..=0x3A
+            | 0x49
+            | 0x4F
+            | 0x52
+            | 0x56
+            | 0x58..=0x5C
+            | 0x62..=0x63
+            | 0x65
+            | 0x67
+            | 0x6A
+            | 0x71..=0x72
+            | 0x74..=0x77
+            | 0x7D
+            | 0x83
+            | 0x8C..=0xAF
+            | 0xB5
+            | 0xB7
+            | 0xBE..=0xBF
+            | 0xC3
+            | 0xC7
+            | 0xCB
+            | 0xCF..=0xFF => 0,
+            0x26..=0x28 | 0x6C if m168 => 0x7f, // PC6..0, PCINT14..8
+            0x43 => 0x83,
+            0x44 => 0xf3,
+            0x45 => 0x0f,
+            0x55 if m168 => 0x13,
+            0x55 => 0xf3,
+            0x57 if m168 => 0xdf,
+            0x5E if m168 => 0x07,
+            0x5E => 0x1f,
+            0x61 => 0x8f,
+            0x64 | 0x7C if m168 => 0xef, // no PRUSART1 or MUX4
+            0x7B => 0x47,                // ACME and ADTS, no MUX5
+            0x7E if m168 => 0x3f,
+            0x7F => 3,
+            _ => 0xff,
+        }
+    }
+
+    /// USART1 at 0xC8..0xCE. The 644P, 1284P and 2560 decode their timed USART
+    /// registers before the polling path used by the 328PB and 32U4.
     pub const fn has_usart1(self) -> bool {
-        matches!(self, AvrModel::Atmega328pb | AvrModel::Atmega32u4)
+        matches!(
+            self,
+            AvrModel::Atmega328pb
+                | AvrModel::Atmega32u4
+                | AvrModel::Atmega644p
+                | AvrModel::Atmega1284p
+                | AvrModel::Atmega2560
+        )
     }
 
     /// The watchdog's `WDTCSR` is at data space 0x60 (`avr/wdt.rs`).
@@ -530,6 +657,9 @@ impl AvrModel {
             self,
             AvrModel::Atmega328p
                 | AvrModel::Atmega328pb
+                | AvrModel::Atmega168
+                | AvrModel::Atmega644p
+                | AvrModel::Atmega1284p
                 | AvrModel::Atmega1281
                 | AvrModel::Atmega2560
         )
@@ -647,11 +777,13 @@ impl AvrGeometry {
     /// the name is not in the table (the part then keeps its model's geometry).
     pub fn for_chip_name(name: &str) -> Option<Self> {
         let n = name.trim().to_ascii_lowercase();
+        let n = n.strip_prefix("simavr-").unwrap_or(&n);
         CLASSIC_MEGA_GEOMETRY
             .iter()
             .find(|(part, ..)| {
                 n.strip_prefix(part).is_some_and(|suffix| {
                     matches!(suffix, "" | "a" | "l" | "v" | "p" | "pa" | "pv")
+                        || (*part == "atmega168" && suffix == "pb")
                 })
             })
             .map(|&(_, flash_size, sram_start, ramend)| Self {
@@ -660,6 +792,46 @@ impl AvrGeometry {
                 ramend,
             })
     }
+}
+
+/// ATmega644P, DS40002071A Table 9-1. Translate the shared peripherals'
+/// pending bits to one-based vector slots. Zero means no such source.
+pub fn atmega644p_vector(bit: u32) -> u32 {
+    match bit {
+        1..=3 => bit, // RESET, INT0, INT1
+        ext_int::VEC_INT2 => 4,
+        4..=6 => bit + 1, // PCINT0..2
+        ext_int::VEC_PCINT3 => 8,
+        7..=21 => bit + 2,  // WDT, Timer2/1/0, SPI, USART0
+        24 => 24,           // ANALOG_COMP precedes ADC here
+        22..=23 => bit + 3, // ADC, EE_READY
+        25..=26 => bit + 2, // TWI, SPM_READY
+        37..=39 => bit - 8, // USART1 RX, UDRE, TX
+        _ => 0,
+    }
+}
+
+/// ATmega1284P, 8059D Table 10-1. Timer3 follows the same first 31 slots.
+pub fn atmega1284p_vector(bit: u32) -> u32 {
+    match bit {
+        32..=35 => bit, // Timer3 CAPT, COMPA, COMPB, OVF
+        _ => atmega644p_vector(bit),
+    }
+}
+
+/// Arbitrate in hardware slot order. Keep the pending bit for flag clearing.
+fn highest_priority(pending: u64, vector: impl Fn(u32) -> u32) -> u32 {
+    let mut bits = pending & !1;
+    let mut best = (u32::MAX, 0);
+    while bits != 0 {
+        let bit = bits.trailing_zeros();
+        bits &= bits - 1;
+        let slot = vector(bit);
+        if slot != 0 && slot < best.0 {
+            best = (slot, bit);
+        }
+    }
+    best.1
 }
 
 /// ATmega2560 data-space addresses of PINx for ports A..L (DDRx = +1, PORTx = +2).
@@ -724,6 +896,8 @@ pub fn classify_avr_vma(vma: u64) -> (AvrLoadSpace, u64) {
 pub struct Avr {
     /// Which part this is: memory geometry, PC width, ports, ADC mux, vectors.
     pub model: AvrModel,
+    /// `model.has_timed_units()`, cached for the per-step hot path.
+    timed_units: bool,
     sram_start: u16,
     ramend: u16,
     pub r: [u8; 32],
@@ -751,6 +925,7 @@ pub struct Avr {
     /// A CPU write to TCNT0 blocks any compare match in the next timer clock
     /// (DS40002061 §15.6.2); set by the write, consumed by that clock.
     pub t0_match_blocked: bool,
+    t0_down: bool,
     /// Timer2, the counter Arduino `tone()` runs in CTC mode.
     ///
     /// Normal, CTC and phase-correct (WGM 1, TOP = 0xFF, up and down) count
@@ -770,6 +945,7 @@ pub struct Avr {
     pub t2_prescale_acc: u32,
     /// Timer2 is counting down (phase-correct mode only).
     pub t2_down: bool,
+    t2_match_blocked: bool,
     /// Timer1, the 16-bit counter (`avr/timer1.rs`).
     t1: timer1::Timer1,
     /// Timer3/4/5 and the ICPn pad watch of the mega parts
@@ -788,7 +964,8 @@ pub struct Avr {
     pub ucsr0b: u8,
     pub ucsr0c: u8,
     pub ubrr0: u16,
-    /// SPI control / status / data (ATmega328P data-space 0x4C..0x4E).
+    /// Untimed SPI0 control / status / data of the 328P-style cores
+    /// (data-space 0x4C..0x4E). The ATmega2560 family uses `mspi` instead.
     pub spcr: u8,
     pub spsr: u8,
     pub spdr: u8,
@@ -798,6 +975,7 @@ pub struct Avr {
     /// parking SPI controller and are clocked from SPDR via
     /// [`crate::bus::SystemBus::clock_parking_spi`] so inspect can see them.
     pub spi_devices: Vec<Box<dyn SpiDevice>>,
+    spi_cs_outputs: crate::peripherals::device::SpiCsOutputs,
     /// Soft-SPI bit-bang state (SPE=0): last sampled SCK level, the byte
     /// accumulating on rising edges, and how many bits are in it. The supported
     /// Uno mapping is DIN=D11/PB3 and CLK=D13/PB5, for example
@@ -807,16 +985,13 @@ pub struct Avr {
     soft_spi_sck: bool,
     soft_spi_shift: u8,
     soft_spi_bits: u8,
-    /// TWI (I²C) — TWBR/TWSR/TWAR/TWDR/TWCR (data-space 0xB8..0xBC).
-    pub twbr: u8,
-    pub twsr: u8,
-    pub twar: u8,
-    pub twdr: u8,
-    pub twcr: u8,
-    twi_phase: TwiPhase,
-    twi_slave: Option<usize>,
-    /// I²C slaves (e.g. matrix INA219) attached for L3.
+    /// TWI0 (I²C) — TWBR/TWSR/TWAR/TWDR/TWCR (data-space 0xB8..0xBC).
+    twi0: twi::Twi,
+    /// I²C slaves on TWI0 (e.g. matrix INA219).
     pub i2c_slaves: Vec<Box<dyn I2cDevice>>,
+    /// ATmega328PB TWI1 at data-space 0xD8..0xDD, and its slaves.
+    twi1: twi::Twi,
+    pub i2c1_slaves: Vec<Box<dyn I2cDevice>>,
     /// ADC (ADMUX/ADCSRA/ADCL/ADCH) — matrix L5 analogRead.
     pub admux: u8,
     pub adcsra: u8,
@@ -826,23 +1001,26 @@ pub struct Avr {
     pub eicra: u8,
     pub eimsk: u8,
     pub eifr: u8,
-    /// Pin-change interrupts: `PCICR`, `PCIFR`, `PCMSK0..2`.
+    /// Pin-change interrupts: `PCICR`, `PCIFR`, `PCMSK0..3` (3 = 328PB or 1284P).
     pub pcicr: u8,
     pub pcifr: u8,
-    pub pcmsk: [u8; 3],
+    pub pcmsk: [u8; 4],
     /// `SMCR`: sleep mode and sleep enable.
     pub smcr: u8,
     /// Stopped by `SLEEP` until an enabled interrupt wakes it.
     pub sleeping: bool,
-    /// Pad levels of ports B, C, D at the last boundary sample
+    /// Last pad levels in PCINT group order (A..D on the 1284P)
     /// (see `avr/ext_int.rs`). Only the watched ports are kept current.
-    ext_last: [u8; 3],
+    ext_last: [u8; 4],
     /// Set by `SEI` and `RETI`: the next instruction runs before any pending
     /// interrupt is taken. This is what makes `sei(); sleep_cpu();` atomic.
     irq_shadow: bool,
-    /// Ports sampled at every boundary (bit 0 = B, 1 = C, 2 = D); zero while
+    /// Ports sampled at every boundary (one bit per group). Zero while
     /// no INT/PCINT is configured, which keeps the step cost unchanged.
     ext_watch: u8,
+    /// Pre-write PINx sample and the instruction boundary where it is visible.
+    pin_sample: Option<(u16, u8, u64)>,
+    pin_before_write: Option<(u16, u8)>,
     /// AVRxt CCP window and CPUINT (`avr/avrxt.rs`).
     xt: avrxt::XtState,
     /// ATmega32U4 USB device controller and its host (`avr/usb.rs`).
@@ -852,7 +1030,7 @@ pub struct Avr {
     /// Data EEPROM and `EECR`/`EEDR`/`EEAR` (`avr/eeprom.rs`). Empty on the
     /// parts whose EEPROM is not modelled.
     eeprom: eeprom::Eeprom,
-    /// ATmega2560/1281 USART0..3 (`avr/usart.rs`). Behind a lock because a
+    /// Timed USARTs (`avr/usart.rs`). Behind a lock because a
     /// `UDRn` read pops the receive FIFO from the `&self` read path.
     musart: std::sync::Mutex<usart::MegaUsarts>,
     /// ATmega2560 family: INT0..7 / PCINT0..23 (`avr/mega_ext_int.rs`), the
@@ -860,6 +1038,8 @@ pub struct Avr {
     mx: mega_ext_int::MegaExt,
     madc: mega_adc::MegaAdc,
     mspi: mega_spi::MegaSpi,
+    /// ATmega328PB SPI1 at data-space 0xAC..0xAE (same timed block).
+    spi1: mega_spi::MegaSpi,
 }
 
 impl std::fmt::Debug for Avr {
@@ -873,9 +1053,10 @@ impl std::fmt::Debug for Avr {
             .field("spsr", &self.spsr)
             .field("spdr", &self.spdr)
             .field("spi_devices", &self.spi_devices.len())
-            .field("twcr", &self.twcr)
-            .field("twsr", &self.twsr)
+            .field("twi0", &self.twi0)
             .field("i2c_slaves", &self.i2c_slaves.len())
+            .field("twi1", &self.twi1)
+            .field("i2c1_slaves", &self.i2c1_slaves.len())
             .finish_non_exhaustive()
     }
 }
@@ -900,6 +1081,23 @@ pub const AVR_PINB: u16 = 0x0023;
 pub const AVR_PINC: u16 = 0x0026;
 /// `PIND` data-space address; `DDRD`/`PORTD` follow it.
 pub const AVR_PIND: u16 = 0x0029;
+/// `PINE` data-space address (ATmega328PB only); `DDRE`/`PORTE` follow it.
+pub const AVR_PINE: u16 = 0x002C;
+/// Classic I/O-file ADC registers (ATmega8/16/32/128, ATtiny13/x4/x5),
+/// data-space addresses.
+const CLASSIC_ADCL: u16 = 0x0024;
+const CLASSIC_ADCH: u16 = 0x0025;
+const CLASSIC_ADCSRA: u16 = 0x0026;
+const CLASSIC_ADMUX: u16 = 0x0027;
+/// ATtiny24/44/84 ADCSRB (I/O 0x03); the other classic parts have none here.
+const CLASSIC_ADCSRB: u16 = 0x0023;
+/// ATtiny1634 ADC registers (DS8303 "Register Summary"): ADCL, ADCH, ADCSRB,
+/// ADCSRA and ADMUX at I/O 0x00..0x04. ADCSRB is a stored byte.
+const TINY1634_ADCL: u16 = 0x0020;
+const TINY1634_ADCH: u16 = 0x0021;
+const TINY1634_ADCSRB: u16 = 0x0022;
+const TINY1634_ADCSRA: u16 = 0x0023;
+const TINY1634_ADMUX: u16 = 0x0024;
 /// Bus base of the `avr_adc` input window: two bytes of millivolts per channel.
 pub const AVR_ADC_INPUT_BASE: u64 = 0x0001_0030;
 /// Bus base of the ATmega2560's 16-channel `avr_adc` input window.
@@ -907,14 +1105,18 @@ pub const AVR_MEGA_ADC_INPUT_BASE: u64 = 0x0001_0200;
 /// AVcc on the 5 V boards this part is modelled for, and the internal bandgap.
 const AVR_AVCC_MV: u32 = 5000;
 const AVR_BANDGAP_MV: u32 = 1100;
+/// ATmega128RFA1/RFR2 analog supply: AVDD from the internal regulator.
+const AVR_RF_AVDD_MV: u32 = 1800;
 /// ATmega328P temperature sensor output at +25 °C, typical (table 24-2).
 const AVR_TEMP_SENSOR_25C_MV: u32 = 314;
 /// `adc_convert`'s channel marker for the temperature sensor (mux 0x08).
 const AVR_ADC_TEMP_SENSOR: u8 = 0xFE;
+/// `adc_convert`'s channel marker for the ATmega16M1/64M1 Vcc/4 input.
+const AVR_ADC_VCC_QUARTER: u8 = 0xFD;
 
 pub const VEC_TIMER0_OVF: u32 = 17; // datasheet 1-based; @0x40 = __vector_16
 /// TWI_vect is `_VECTOR(24)` → PC 0x60; pending bit uses vec=25 (`(vec-1)*4`).
-pub const VEC_TWI: u32 = 25;
+pub const VEC_TWI: u32 = twi::VEC_TWI0;
 /// USART_RX_vect, datasheet 1-based vector number (@0x24 = `__vector_18`).
 pub const VEC_USART_RX: u32 = 19;
 pub const UCSRA_RXC: u8 = 1 << 7;
@@ -949,27 +1151,6 @@ const TIFR2_OCF2B: u8 = 1 << 2;
 const ASSR_EXCLK: u8 = 1 << 6;
 const ASSR_AS2: u8 = 1 << 5;
 const T2_IRQ_MASK: u64 = (1 << VEC_TIMER2_COMPA) | (1 << VEC_TIMER2_COMPB) | (1 << VEC_TIMER2_OVF);
-
-// TWCR bits (ATmega328P datasheet).
-const TWINT: u8 = 1 << 7;
-const TWEA: u8 = 1 << 6;
-const TWSTA: u8 = 1 << 5;
-const TWSTO: u8 = 1 << 4;
-const TWWC: u8 = 1 << 3;
-const TWEN: u8 = 1 << 2;
-const TWIE: u8 = 1 << 0;
-
-// TW_STATUS codes (TWSR & 0xF8).
-const TW_START: u8 = 0x08;
-const TW_REP_START: u8 = 0x10;
-const TW_MT_SLA_ACK: u8 = 0x18;
-const TW_MT_SLA_NACK: u8 = 0x20;
-const TW_MT_DATA_ACK: u8 = 0x28;
-const TW_MT_DATA_NACK: u8 = 0x30;
-const TW_MR_SLA_ACK: u8 = 0x40;
-const TW_MR_SLA_NACK: u8 = 0x48;
-const TW_MR_DATA_ACK: u8 = 0x50;
-const TW_MR_DATA_NACK: u8 = 0x58;
 
 impl Default for Avr {
     fn default() -> Self {
@@ -1135,6 +1316,7 @@ impl Avr {
         let (sram_start, ramend) = (model.sram_start(), model.ramend());
         Self {
             model,
+            timed_units: model.has_timed_units(),
             sram_start,
             ramend,
             r: [0; 32],
@@ -1156,6 +1338,7 @@ impl Avr {
             ocr0b: 0,
             t0_prescale_acc: 0,
             t0_match_blocked: false,
+            t0_down: false,
             tcnt2: 0,
             tccr2a: 0,
             tccr2b: 0,
@@ -1166,8 +1349,9 @@ impl Avr {
             assr: 0,
             t2_prescale_acc: 0,
             t2_down: false,
+            t2_match_blocked: false,
             t1: timer1::Timer1::for_model(model),
-            t16: timer345::MegaTimers::default(),
+            t16: timer345::MegaTimers::for_model(model),
             oc: oc_pins::OcState::default(),
             serial_tx: Vec::new(),
             serial_sink: None,
@@ -1180,17 +1364,14 @@ impl Avr {
             spsr: 0,
             spdr: 0,
             spi_devices: Vec::new(),
+            spi_cs_outputs: Default::default(),
             soft_spi_sck: false,
             soft_spi_shift: 0,
             soft_spi_bits: 0,
-            twbr: 0,
-            twsr: 0xF8, // no-info status with prescaler 0
-            twar: 0,
-            twdr: 0xFF,
-            twcr: 0,
-            twi_phase: TwiPhase::Idle,
-            twi_slave: None,
+            twi0: twi::Twi::default(),
             i2c_slaves: Vec::new(),
+            twi1: twi::Twi::default(),
+            i2c1_slaves: Vec::new(),
             admux: 0,
             adcsra: 0,
             adcl: 0,
@@ -1200,11 +1381,17 @@ impl Avr {
             eifr: 0,
             pcicr: 0,
             pcifr: 0,
-            pcmsk: [0; 3],
+            pcmsk: [0; 4],
             smcr: 0,
             sleeping: false,
-            ext_last: [0; 3],
-            ext_watch: 0,
+            ext_last: [0; 4],
+            ext_watch: if model.has_x4_interrupts() {
+                1 << 3
+            } else {
+                u8::from(model == AvrModel::Atmega168)
+            },
+            pin_sample: None,
+            pin_before_write: None,
             xt: avrxt::XtState::default(),
             irq_shadow: false,
             usb: usb::UsbDevice::default(),
@@ -1213,7 +1400,8 @@ impl Avr {
             musart: std::sync::Mutex::new(usart::MegaUsarts::new(model)),
             mx: mega_ext_int::MegaExt::default(),
             madc: mega_adc::MegaAdc::default(),
-            mspi: mega_spi::MegaSpi::default(),
+            mspi: mega_spi::MegaSpi::primary(model),
+            spi1: mega_spi::MegaSpi::new(mega_spi::SPI1_328PB),
         }
     }
 
@@ -1241,15 +1429,62 @@ impl Avr {
         matches!(self.model, AvrModel::Atmega1281 | AvrModel::Atmega2560)
     }
 
+    /// Parts using the clocked converter, including ADCL/ADCH locking.
+    #[inline]
+    fn has_timed_adc(&self) -> bool {
+        self.is_mega() || self.model.is_x4_x8()
+    }
+
+    #[inline]
+    fn has_timer3(&self) -> bool {
+        self.is_mega() || matches!(self.model, AvrModel::Atmega328pb | AvrModel::Atmega1284p)
+    }
+
     #[inline]
     fn is_32u4(&self) -> bool {
         self.model == AvrModel::Atmega32u4
     }
 
-    /// INT0/INT1 and PCINT0..2 on the 328P pins (`avr/ext_int.rs`). The mega
-    /// and 32U4 bond them elsewhere; there only SMCR is live.
+    /// ATmega16M1/64M1: eleven inputs, MUX4:0 with Vcc/4 and a 2.56 V
+    /// reference. The registers sit at the 328P addresses.
     #[inline]
-    fn ext_int_328_pins(&self) -> bool {
+    fn is_mega_m1(&self) -> bool {
+        matches!(self.model, AvrModel::Atmega16m1 | AvrModel::Atmega64m1)
+    }
+
+    /// ATmega128RFA1/RFR2: MUX5 in ADCSRB bit 3, a 1.8 V AVDD and internal
+    /// 1.5 V / 1.6 V references. The registers sit at the 328P addresses.
+    #[inline]
+    fn is_mega_rf(&self) -> bool {
+        matches!(
+            self.model,
+            AvrModel::Atmega128rfa1 | AvrModel::Atmega128rfr2
+        )
+    }
+
+    /// ATtiny1634: ADC registers at I/O 0x00..0x04 and twelve inputs.
+    #[inline]
+    fn is_tiny1634(&self) -> bool {
+        self.model == AvrModel::Attiny1634
+    }
+
+    /// ATmega164/324/644/1284: five ADC mux bits and a 2.56 V reference.
+    #[inline]
+    fn is_mega_x4(&self) -> bool {
+        matches!(
+            self.model,
+            AvrModel::Atmega164
+                | AvrModel::Atmega324
+                | AvrModel::Atmega644
+                | AvrModel::Atmega644p
+                | AvrModel::Atmega1284p
+        )
+    }
+
+    /// External interrupt registers served by `avr/ext_int.rs`. The mega
+    /// family has a separate block and the 32U4 only uses SMCR here.
+    #[inline]
+    fn uses_ext_int(&self) -> bool {
         !self.is_mega() && !self.is_32u4()
     }
 
@@ -1342,7 +1577,6 @@ impl Avr {
             // The megaAVR x8 family (48/88/168/328) and ATtiny48/88 share one
             // register summary: PINB/DDRB/PORTB..PIND/DDRD/PORTD at 0x23..0x2B.
             AvrModel::Atmega328p
-            | AvrModel::Atmega328pb
             | AvrModel::Atmega168
             | AvrModel::Atmega88
             | AvrModel::Atmega48
@@ -1351,8 +1585,9 @@ impl Avr {
             | AvrModel::Attiny88 => {
                 matches!(addr, AVR_PINB | AVR_PINC | AVR_PIND)
             }
-            // ATmega16M1/64M1 add PINE/DDRE/PORTE at 0x2C..0x2E.
-            AvrModel::Atmega16m1 | AvrModel::Atmega64m1 => {
+            // ATmega16M1/64M1 add PINE/DDRE/PORTE at 0x2C..0x2E. So does the
+            // ATmega328PB (DS40001906C §17.4.11-13: PE0..PE3 only).
+            AvrModel::Atmega328pb | AvrModel::Atmega16m1 | AvrModel::Atmega64m1 => {
                 matches!(addr, AVR_PINB | AVR_PINC | AVR_PIND | 0x002C)
             }
             AvrModel::Atmega1281 | AvrModel::Atmega2560 => MEGA2560_PIN_ADDRS.contains(&addr),
@@ -1364,6 +1599,7 @@ impl Avr {
             AvrModel::Atmega164
             | AvrModel::Atmega324
             | AvrModel::Atmega644
+            | AvrModel::Atmega644p
             | AvrModel::Atmega1284p => {
                 matches!(addr, AVR_PINA | AVR_PINB | AVR_PINC | AVR_PIND)
             }
@@ -1436,14 +1672,15 @@ impl Avr {
     fn is_port_reg(&self, addr: u16) -> bool {
         match self.model {
             AvrModel::Atmega328p
-            | AvrModel::Atmega328pb
             | AvrModel::Atmega168
             | AvrModel::Atmega88
             | AvrModel::Atmega48
             | AvrModel::At90usb162
             | AvrModel::Attiny48
             | AvrModel::Attiny88 => (AVR_PINB..=AVR_PIND + 2).contains(&addr),
-            AvrModel::Atmega16m1 | AvrModel::Atmega64m1 => (AVR_PINB..=0x002E).contains(&addr),
+            AvrModel::Atmega328pb | AvrModel::Atmega16m1 | AvrModel::Atmega64m1 => {
+                (AVR_PINB..=0x002E).contains(&addr)
+            }
             AvrModel::Atmega1281 | AvrModel::Atmega2560 => {
                 (0x20..=0x34).contains(&addr) || (0x100..=0x10B).contains(&addr)
             }
@@ -1453,6 +1690,7 @@ impl Avr {
             AvrModel::Atmega164
             | AvrModel::Atmega324
             | AvrModel::Atmega644
+            | AvrModel::Atmega644p
             | AvrModel::Atmega1284p => (AVR_PINA..=AVR_PIND + 2).contains(&addr),
             AvrModel::Atmega16 | AvrModel::Atmega32 => (0x0030..=0x003B).contains(&addr),
             AvrModel::Atmega8 => (0x0030..=0x0038).contains(&addr),
@@ -1494,22 +1732,21 @@ impl Avr {
     }
 
     /// Synchronize GPIO CS for parking kits and legacy CPU-owned SPI devices.
+    /// Returns whether a parking device accepts software SPI clocks.
     fn sync_spi_cs(&mut self, bus: &mut dyn Bus) -> bool {
         let mut released = bus.sync_parking_spi_cs();
-        for device in &mut self.spi_devices {
-            let Some(high) = bus.read_gpio_output_by_label(device.cs_pin()) else {
-                continue;
-            };
-            match (device.is_selected(), device.cs_selected_at(high)) {
-                (false, true) => device.cs_select(),
-                (true, false) => {
-                    device.cs_release();
-                    released = true;
-                }
-                _ => {}
-            }
+        for (i, device) in self.spi_devices.iter_mut().enumerate() {
+            let level = bus.read_gpio_output_by_label(device.cs_pin());
+            released |= self.spi_cs_outputs.sync(i, device.as_mut(), level);
         }
-        released
+        // Reset the partial byte at the LOAD edge before any port/SPE return.
+        // Complete bytes still shift while LOAD is high on parts like MAX7219.
+        let accepts_clock = bus.parking_spi_accepts_clock();
+        if released || !accepts_clock {
+            self.soft_spi_shift = 0;
+            self.soft_spi_bits = 0;
+        }
+        accepts_clock
     }
 
     /// GPIO-CS and byte-aligned software SPI for Uno-compatible PORTB.
@@ -1521,14 +1758,7 @@ impl Avr {
     /// with SPE=1, so a hardware-SPDR transaction latches on its final GPIO
     /// write. Sub-byte transfers are outside this bridge's byte-level scope.
     fn soft_spi_after_port(&mut self, bus: &mut dyn Bus, addr: u16, port_value: u8) {
-        // Reset the partial byte at the LOAD edge before any port/SPE return.
-        // Complete bytes still shift while LOAD is high on parts like MAX7219.
-        let released = self.sync_spi_cs(bus);
-        let accepts_clock = bus.parking_spi_accepts_clock();
-        if released || !accepts_clock {
-            self.soft_spi_shift = 0;
-            self.soft_spi_bits = 0;
-        }
+        let accepts_clock = self.sync_spi_cs(bus);
         if !matches!(self.model, AvrModel::Atmega328p | AvrModel::Atmega328pb) {
             return;
         }
@@ -1564,7 +1794,7 @@ impl Avr {
             self.soft_spi_shift = (self.soft_spi_shift << 1) | u8::from(mosi);
             self.soft_spi_bits += 1;
             if self.soft_spi_bits == 8 {
-                let _ = bus.clock_parking_spi(self.soft_spi_shift);
+                let _ = self.clock_parking_spi_unit(bus, 0, self.soft_spi_shift);
                 self.soft_spi_shift = 0;
                 self.soft_spi_bits = 0;
             }
@@ -1702,6 +1932,11 @@ impl Avr {
             // PORTC 0x26, PORTD 0x29), mirrored to the same offsets in the
             // high window by `data_write`.
             a if self.is_pin_reg(a) => {
+                if let Some((pin, sample, cycle)) = self.pin_sample {
+                    if addr == pin && cycle == self.cycles {
+                        return Ok(sample);
+                    }
+                }
                 let ddr = self.io[(addr + 1 - 0x20) as usize];
                 // A pad an output-compare unit owns reads its waveform level,
                 // not the latch (the synchronizer samples the pad).
@@ -1711,8 +1946,15 @@ impl Avr {
                 // and a swallowed error would answer with a fabricated low — a
                 // released button reading as pressed forever, green.
                 let external = bus.read_u8(AVR_IO_MIRROR_BASE + u64::from(addr))?;
-                Ok((port & ddr) | (external & !ddr))
+                Ok(((port & ddr) | (external & !ddr)) & self.model.io_mask(addr))
             }
+            TINY1634_ADCL if self.is_tiny1634() => Ok(self.adcl),
+            TINY1634_ADCH if self.is_tiny1634() => Ok(self.adch),
+            TINY1634_ADCSRA if self.is_tiny1634() => Ok(self.adcsra),
+            TINY1634_ADMUX if self.is_tiny1634() => Ok(self.admux),
+            // The ATtiny1634's 0x78..0x7C are USART1/TWI registers, not the
+            // 328P ADC: stored bytes.
+            0x0078..=0x007C if self.is_tiny1634() => Ok(self.io[usize::from(addr - 0x20)]),
             0x005D => Ok((self.sp & 0xFF) as u8),
             0x005E => Ok((self.sp >> 8) as u8),
             0x005F => Ok(self.sreg),
@@ -1743,6 +1985,7 @@ impl Avr {
             {
                 Ok(self.timer16_read(addr))
             }
+            a if self.small_timer16_reg(a) => Ok(self.timer16_read(addr)),
             timer1::ADDR_TIFR1
             | timer1::ADDR_TIMSK1
             | timer1::ADDR_TCCR1A..=0x0082
@@ -1792,36 +2035,43 @@ impl Avr {
                     Ok(0)
                 }
             }
-            a if self.is_mega() && mega_spi::handles(a) => Ok(self.mega_spi_read(a)),
-            a if self.is_mega() && mega_adc::handles(a) => Ok(self.mega_adc_read(a)),
+            a if self.mega_spi_at(a).is_some() => Ok(self.mega_spi_read(a)),
+            a if self.has_timed_adc() && mega_adc::handles(a) => Ok(self.mega_adc_read(a)),
             a if self.is_mega() && mega_ext_int::handles(a) => Ok(self.mega_ext_read(a)),
             // SPI: SPCR/SPSR/SPDR (ATmega328P data space)
             0x004C => Ok(self.spcr),
             0x004D => Ok(self.spsr),
             0x004E => Ok(self.spdr),
-            // TWI: TWBR/TWSR/TWAR/TWDR/TWCR
-            0x00B8 => Ok(self.twbr),
-            0x00B9 => Ok(self.twsr),
-            0x00BA => Ok(self.twar),
-            0x00BB => Ok(self.twdr),
-            0x00BC => Ok(self.twcr),
+            // TWI: TWBR/TWSR/TWAR/TWDR/TWCR, plus TWAMR where decoded.
+            0xB8..=0xBD if addr != 0xBD || self.model.is_x4_x8() => Ok(self.twi0.read(addr - 0xB8)),
+            a if self.has_twi1(a) => Ok(self.twi1.read(a - twi::TWI1_BASE)),
             // ADC: ADCL/ADCH/ADCSRA/ADMUX (data space)
             0x0078 => Ok(self.adcl),
             0x0079 => Ok(self.adch),
             0x007A => Ok(self.adcsra),
             0x007C => Ok(self.admux),
+            ext_int::ADDR_PCMSK3 if self.has_pcint3() => {
+                Ok(self.ext_read(addr).unwrap_or_default())
+            }
             ext_int::ADDR_PCIFR..=ext_int::ADDR_EIMSK
             | ext_int::ADDR_SMCR
             | ext_int::ADDR_PCICR
             | ext_int::ADDR_EICRA
             | ext_int::ADDR_PCMSK0..=ext_int::ADDR_PCMSK2
-                if self.ext_int_328_pins() || addr == ext_int::ADDR_SMCR =>
+                if self.uses_ext_int() || addr == ext_int::ADDR_SMCR =>
             {
                 Ok(self.ext_read(addr).unwrap_or_default())
             }
             a if self.wdt.handles(a) => Ok(self.wdt.read(self.cycles)),
             a if self.eeprom.handles(a) => Ok(self.eeprom.read(a, self.cycles)),
-            0x0020..=0x00FF => Ok(self.io[(addr - 0x20) as usize]),
+            // Unbonded port ranges and reserved USART offsets must not
+            // become writable registers through the generic I/O shadow.
+            0x2C..=0x34 | 0xC3 | 0xC7 | 0xCB | 0xCF..=0xFF
+                if self.model == AvrModel::Atmega1284p =>
+            {
+                Ok(0)
+            }
+            0x0020..=0x00FF => Ok(self.io[(addr - 0x20) as usize] & self.model.io_mask(addr)),
             // ATmega2560 extended I/O (ports H..L, Timer3/4/5): stored
             // registers.
             0x0100..=0x01FF if self.is_mega() => Ok(self.io[(addr - 0x20) as usize]),
@@ -1847,6 +2097,19 @@ impl Avr {
             Ok(a) => a,
             Err(()) => return self.classic_data_write(addr, value, bus),
         };
+        let mask = self.model.io_mask(addr);
+        if mask == 0 {
+            return Ok(());
+        }
+        let value = value & mask;
+        // DS40002074A Fig. 14-4: a software pad change reaches PINx one
+        // clock after the output latch. Back-to-back writes sample the pad,
+        // not the previous synchronized value.
+        if self.model.is_x4_x8() && self.is_port_reg(addr) {
+            let pin = 0x20 + (addr - 0x20) / 3 * 3;
+            self.pin_sample = None;
+            self.pin_before_write = self.data_read(pin, bus).ok().map(|old| (pin, old));
+        }
         match addr {
             0x0000..=0x001F => {
                 self.r[addr as usize] = value;
@@ -1864,6 +2127,23 @@ impl Avr {
             a if !aliased && self.is_low_sram(a) => {
                 self.sram[(a - self.sram_start) as usize] = value;
                 bus.write_u8(a as u64, value)?;
+                Ok(())
+            }
+            TINY1634_ADCL if self.is_tiny1634() => {
+                self.adcl = value;
+                Ok(())
+            }
+            TINY1634_ADCH if self.is_tiny1634() => {
+                self.adch = value;
+                Ok(())
+            }
+            TINY1634_ADCSRA if self.is_tiny1634() => self.adc_write_csr(value, bus),
+            TINY1634_ADMUX if self.is_tiny1634() => {
+                self.admux = value;
+                Ok(())
+            }
+            0x0078..=0x007C if self.is_tiny1634() => {
+                self.io[usize::from(addr - 0x20)] = value;
                 Ok(())
             }
             0x005D => {
@@ -1897,6 +2177,11 @@ impl Avr {
                 // drops a request that has not been taken yet.
                 self.tifr2 &= !(value & 0x07);
                 self.sync_timer2_irq();
+                Ok(())
+            }
+            0x65 if self.model == AvrModel::Atmega1284p => {
+                self.io[0x65 - 0x20] = value;
+                self.timer3_power(value & 1 != 0, bus);
                 Ok(())
             }
             0x0044 => {
@@ -1945,6 +2230,7 @@ impl Avr {
             }
             0x00B2 => {
                 self.tcnt2 = value;
+                self.t2_match_blocked = self.model.is_x4_x8();
                 Ok(())
             }
             0x00B3 => {
@@ -1969,6 +2255,10 @@ impl Avr {
             | 0x0120..=0x012D
                 if self.is_mega() =>
             {
+                self.timer16_write(addr, value, bus);
+                Ok(())
+            }
+            a if self.small_timer16_reg(a) => {
                 self.timer16_write(addr, value, bus);
                 Ok(())
             }
@@ -2075,8 +2365,8 @@ impl Avr {
                 }
                 Ok(())
             }
-            a if self.is_mega() && mega_spi::handles(a) => self.mega_spi_write(a, value, bus),
-            a if self.is_mega() && mega_adc::handles(a) => self.mega_adc_write(a, value, bus),
+            a if self.mega_spi_at(a).is_some() => self.mega_spi_write(a, value, bus),
+            a if self.has_timed_adc() && mega_adc::handles(a) => self.mega_adc_write(a, value, bus),
             a if self.is_mega() && mega_ext_int::handles(a) => {
                 self.mega_ext_write(a, value, bus);
                 Ok(())
@@ -2092,29 +2382,29 @@ impl Avr {
             }
             0x004E => {
                 // SPI data: master clocks one byte through attached slaves.
-                self.spdr = self.spi_exchange(bus, value);
+                self.spdr = self.spi_exchange(bus, 0, value);
                 self.spsr |= 1 << 7; // SPIF
                 Ok(())
             }
-            0x00B8 => {
-                self.twbr = value;
+            0xB8..=0xBD if addr != 0xBD || self.model.is_x4_x8() => {
+                if addr == 0xBC {
+                    self.pending_irq &= !(1u64 << twi::VEC_TWI0);
+                }
+                if self.twi0.write(addr - 0x00B8, value, &mut self.i2c_slaves) {
+                    self.pending_irq |= 1u64 << twi::VEC_TWI0;
+                }
                 Ok(())
             }
-            0x00B9 => {
-                // Only prescaler bits [1:0] are writable; status is read-only.
-                self.twsr = (self.twsr & 0xF8) | (value & 0x03);
-                Ok(())
-            }
-            0x00BA => {
-                self.twar = value;
-                Ok(())
-            }
-            0x00BB => {
-                self.twdr = value;
-                Ok(())
-            }
-            0x00BC => {
-                self.twi_write_cr(value);
+            a if self.has_twi1(a) => {
+                if a == twi::TWI1_BASE + 4 {
+                    self.pending_irq &= !(1u64 << twi::VEC_TWI1);
+                }
+                if self
+                    .twi1
+                    .write(a - twi::TWI1_BASE, value, &mut self.i2c1_slaves)
+                {
+                    self.pending_irq |= 1u64 << twi::VEC_TWI1;
+                }
                 Ok(())
             }
             0x0078 => {
@@ -2125,31 +2415,13 @@ impl Avr {
                 self.adch = value;
                 Ok(())
             }
-            0x007A => {
-                // ADSC (bit 6): write 1 starts a conversion. It completes
-                // immediately (no conversion time is modelled), converting the
-                // millivolts the bus-side `avr_adc` model holds for the channel
-                // ADMUX selects, so a potentiometer on A0 moves analogRead(A0).
-                const ADSC: u8 = 1 << 6;
-                const ADIF: u8 = 1 << 4;
-                const ADEN: u8 = 1 << 7;
-                self.adcsra = value;
-                if value & ADEN != 0 && value & ADSC != 0 {
-                    let code = self.adc_convert(bus)?;
-                    let adlar = self.admux & (1 << 5) != 0;
-                    if adlar {
-                        self.adch = (code >> 2) as u8;
-                        self.adcl = ((code & 0x03) << 6) as u8;
-                    } else {
-                        self.adcl = (code & 0xFF) as u8;
-                        self.adch = (code >> 8) as u8;
-                    }
-                    self.adcsra = (value & !ADSC) | ADIF;
-                }
-                Ok(())
-            }
+            0x007A => self.adc_write_csr(value, bus),
             0x007C => {
                 self.admux = value;
+                Ok(())
+            }
+            ext_int::ADDR_PCMSK3 if self.has_pcint3() => {
+                self.ext_write(addr, value, bus);
                 Ok(())
             }
             ext_int::ADDR_PCIFR..=ext_int::ADDR_EIMSK
@@ -2157,7 +2429,7 @@ impl Avr {
             | ext_int::ADDR_PCICR
             | ext_int::ADDR_EICRA
             | ext_int::ADDR_PCMSK0..=ext_int::ADDR_PCMSK2
-                if self.ext_int_328_pins() || addr == ext_int::ADDR_SMCR =>
+                if self.uses_ext_int() || addr == ext_int::ADDR_SMCR =>
             {
                 self.ext_write(addr, value, bus);
                 Ok(())
@@ -2178,16 +2450,21 @@ impl Avr {
                 let _mirror = bus.write_u8(addr as u64, value);
                 Ok(())
             }
-            a if self.is_pin_reg(a) => {
-                self.write_pin_toggle(a, value, bus);
-                Ok(())
-            }
             a if self.wdt.handles(a) => {
                 self.wdt_write(value);
                 Ok(())
             }
             a if self.eeprom.handles(a) => {
                 self.cycles += self.eeprom.write(a, value, self.cycles);
+                Ok(())
+            }
+            a if self.is_pin_reg(a) => {
+                self.write_pin_toggle(a, value, bus);
+                Ok(())
+            }
+            0x2C..=0x34 | 0xC3 | 0xC7 | 0xCB | 0xCF..=0xFF
+                if self.model == AvrModel::Atmega1284p =>
+            {
                 Ok(())
             }
             0x0020..=0x00FF => {
@@ -2271,6 +2548,10 @@ impl Avr {
                 let external = bus.read_u8(AVR_IO_MIRROR_BASE + u64::from(addr))?;
                 Ok((port & ddr) | (external & !ddr))
             }
+            CLASSIC_ADCL if self.model.has_classic_adc() => Ok(self.adcl),
+            CLASSIC_ADCH if self.model.has_classic_adc() => Ok(self.adch),
+            CLASSIC_ADCSRA if self.model.has_classic_adc() => Ok(self.adcsra),
+            CLASSIC_ADMUX if self.model.has_classic_adc() => Ok(self.admux),
             0x005D => Ok((self.sp & 0xFF) as u8),
             0x005E => Ok((self.sp >> 8) as u8),
             0x005F => Ok(self.sreg),
@@ -2299,6 +2580,10 @@ impl Avr {
                     let _mirror = bus.write_u8(AVR_IO_MIRROR_BASE + u64::from(port_addr), latch);
                 }
             }
+            CLASSIC_ADCL if self.model.has_classic_adc() => self.adcl = value,
+            CLASSIC_ADCH if self.model.has_classic_adc() => self.adch = value,
+            CLASSIC_ADCSRA if self.model.has_classic_adc() => self.adc_write_csr(value, bus)?,
+            CLASSIC_ADMUX if self.model.has_classic_adc() => self.admux = value,
             0x005D => self.sp = (self.sp & 0xFF00) | value as u16,
             0x005E => self.sp = (self.sp & 0x00FF) | ((value as u16) << 8),
             0x005F => self.sreg = value,
@@ -2355,6 +2640,39 @@ impl Avr {
         }
     }
 
+    /// ADCSRA write. ADSC (bit 6): write 1 starts a conversion. It completes
+    /// immediately (no conversion time is modelled), converting the
+    /// millivolts the bus-side `avr_adc` model holds for the channel ADMUX
+    /// selects, so a potentiometer on A0 moves analogRead(A0).
+    fn adc_write_csr(&mut self, value: u8, bus: &dyn Bus) -> SimResult<()> {
+        const ADSC: u8 = 1 << 6;
+        const ADIF: u8 = 1 << 4;
+        const ADEN: u8 = 1 << 7;
+        self.adcsra = value;
+        if value & ADEN != 0 && value & ADSC != 0 {
+            let code = self.adc_convert(bus)?;
+            // ATtiny24/44/84 move ADLAR to ADCSRB bit 4 (DS8006 16.13.4)
+            // because MUX5 takes ADMUX bit 5.
+            // The ATtiny1634 keeps it in ADCSRB bit 3 (DS8303 19.13.4).
+            let adlar = if self.model.is_tiny_x4() {
+                self.io[(CLASSIC_ADCSRB - 0x20) as usize] & (1 << 4) != 0
+            } else if self.is_tiny1634() {
+                self.io[(TINY1634_ADCSRB - 0x20) as usize] & (1 << 3) != 0
+            } else {
+                self.admux & (1 << 5) != 0
+            };
+            if adlar {
+                self.adch = (code >> 2) as u8;
+                self.adcl = ((code & 0x03) << 6) as u8;
+            } else {
+                self.adcl = (code & 0xFF) as u8;
+                self.adch = (code >> 8) as u8;
+            }
+            self.adcsra = (value & !ADSC) | ADIF;
+        }
+        Ok(())
+    }
+
     /// One 10-bit conversion of the channel ADMUX selects.
     ///
     /// MUX 0..7 are the input pins, whose millivolts come from the bus-side
@@ -2365,6 +2683,25 @@ impl Avr {
     /// and the part-to-part offset (about ±10 °C uncalibrated) is not modelled.
     /// REFS selects the reference: 11 is the internal 1.1 V, anything else is
     /// taken as 5 V AVcc (AREF is not a modelled pin).
+    ///
+    /// The ATmega164/324/644/1284 and the ATmega32U4 have a different
+    /// reference table: 11 is the internal 2.56 V, and on the former 10 is the
+    /// internal 1.1 V (DS40002070 Table 23-3; DS7766 Table 24-3). The classic
+    /// ATmega8/16/32/128 also take 11 as 2.56 V (10 is reserved) and have
+    /// their own bandgap: 1.30 V on the ATmega8, 1.22 V on the ATmega16/32,
+    /// 1.23 V on the ATmega128.
+    ///
+    /// The ATtiny25/45/85 decode REFS2:0 (ADMUX bits 4, 7, 6): 010 is the
+    /// internal 1.1 V, 11x the internal 2.56 V, the rest Vcc (AREF on PB0 is
+    /// not a modelled pin). The ATtiny13 has REFS0 only: 1 is the internal
+    /// 1.1 V. The ATtiny24/44/84 take REFS = 10 as the internal 1.1 V and
+    /// 01 (AREF on PA0) as Vcc.
+    ///
+    /// The ATmega169P keeps the 328P reference table (11 is the internal
+    /// 1.1 V) with the five-bit MUX table above: no temperature sensor.
+    ///
+    /// The ATtiny1634 takes the ATtiny24/44/84 reference table (REFS = 10 is
+    /// the internal 1.1 V, 01 is AREF on PA0) with twelve inputs.
     ///
     /// The ATmega2560 family has its own converter (`avr/mega_adc.rs`).
     fn adc_convert(&self, bus: &dyn Bus) -> SimResult<u16> {
@@ -2380,10 +2717,88 @@ impl Avr {
                 0x1E => None,
                 _ => Some(0xFF),
             }
+        } else if self.model.is_tiny_x5() {
+            // DS2586 Table 17-4: MUX3:0 = 0x0..0x3 are ADC0..3, 0xC the 1.1 V
+            // bandgap, 0xD GND. The differential/gain codes and the
+            // temperature sensor (0xF) are not modelled and read 0.
+            match self.admux & 0x0F {
+                m @ 0x00..=0x03 => Some(m),
+                0x0C => None,
+                _ => Some(0xFF),
+            }
+        } else if self.model.is_tiny_x4() {
+            // DS8006 Table 16-4: MUX5:0 = 0x00..0x07 are ADC0..7, 0x20 GND,
+            // 0x21 the 1.1 V bandgap. The differential/gain codes and the
+            // temperature sensor (0x22) are not modelled and read 0.
+            match self.admux & 0x3F {
+                m @ 0x00..=0x07 => Some(m),
+                0x21 => None,
+                _ => Some(0xFF),
+            }
+        } else if self.is_mega_rf() {
+            // Atmel-8266F Table 27-11: MUX5:0 = 0x00..0x07 are ADC0..7, 0x1E
+            // the 1.2 V bandgap, 0x1F AVSS. The differential/gain codes, the
+            // temperature sensor (0x29) and VDRTBBP (0x34) are not modelled
+            // and read 0. MUX5 is read at the conversion start; the
+            // datasheet's buffering of MUX5 until the next ADMUX write is not
+            // modelled.
+            let mux5 = self.io[(0x7B - 0x20) as usize] & (1 << 3) != 0;
+            match (self.admux & 0x1F) | if mux5 { 0x20 } else { 0 } {
+                m @ 0x00..=0x07 => Some(m),
+                0x1E => None,
+                _ => Some(0xFF),
+            }
+        } else if self.is_tiny1634() {
+            // DS8303 Table 19-4: MUX3:0 = 0x0..0xB are ADC0..11, 0xC GND,
+            // 0xD the 1.1 V bandgap. The temperature sensor (0xE) is not
+            // modelled and reads 0; 0xF is reserved.
+            match self.admux & 0x0F {
+                m @ 0x00..=0x0B => Some(m),
+                0x0D => None,
+                _ => Some(0xFF),
+            }
+        } else if self.is_mega_m1() {
+            // Atmel-8209F Table 22-5: MUX4:0 = 0x00..0x0A are ADC0..10, 0x0C
+            // Vcc/4, 0x11 the 1.1 V bandgap, 0x12 GND. The temperature
+            // sensor (0x0B), ISRC (0x0D) and the AMP0..2 amplifiers
+            // (0x0E..0x10) are not modelled and read 0.
+            match self.admux & 0x1F {
+                m @ 0x00..=0x0A => Some(m),
+                0x0C => Some(AVR_ADC_VCC_QUARTER),
+                0x11 => None,
+                _ => Some(0xFF),
+            }
+        } else if self.model == AvrModel::Attiny13 {
+            // DS2535 Table 14-4: MUX1:0 = ADC0..3; there is no bandgap or
+            // GND channel.
+            Some(self.admux & 0x03)
+        } else if self.model == AvrModel::Atmega8 {
+            // DS2486 Table 75: MUX3:0 = 0x0..0x7 are ADC0..7, 0xE the 1.30 V
+            // bandgap, 0xF GND. There is no temperature sensor channel.
+            match self.admux & 0x0F {
+                m @ 0x00..=0x07 => Some(m),
+                0x0E => None,
+                _ => Some(0xFF),
+            }
+        } else if self.is_mega_x4()
+            || self.model.has_classic_adc()
+            || self.model == AvrModel::Atmega169
+        {
+            // DS40002070 Table 23-4 (DS2466 Table 84 for the ATmega16/32, the
+            // DS2467 ADMUX table for the ATmega128, DS8018 Table 23-4 for the
+            // ATmega169P):
+            // MUX4:0 = 0x00..0x07 are ADC0..7, 0x1E the bandgap, 0x1F GND.
+            // The differential and gain codes (0x08..0x1D) are not modelled
+            // and read 0. There is no temperature sensor channel.
+            match self.admux & 0x1F {
+                m @ 0x00..=0x07 => Some(m),
+                0x1E => None,
+                _ => Some(0xFF),
+            }
         } else {
             match self.admux & 0x0F {
                 m @ 0..=7 => Some(m),
-                0x08 => Some(AVR_ADC_TEMP_SENSOR),
+                0x08 if self.model != AvrModel::Atmega168 => Some(AVR_ADC_TEMP_SENSOR),
                 0x0E => None,
                 _ => Some(0xFF),
             }
@@ -2391,18 +2806,50 @@ impl Avr {
         let input_mv: u32 = match channel {
             Some(0xFF) => 0,
             Some(AVR_ADC_TEMP_SENSOR) => AVR_TEMP_SENSOR_25C_MV,
+            Some(AVR_ADC_VCC_QUARTER) => AVR_AVCC_MV / 4,
             Some(ch) => {
                 let base = self.model.adc_input_base() + u64::from(ch) * 2;
                 let lo = bus.read_u8(base)?;
                 let hi = bus.read_u8(base + 1)?;
                 u32::from(u16::from_le_bytes([lo, hi]))
             }
-            None => AVR_BANDGAP_MV,
+            None => match self.model {
+                AvrModel::Atmega8 => 1300,
+                AvrModel::Atmega16 | AvrModel::Atmega32 => 1220,
+                AvrModel::Atmega128 => 1230,
+                AvrModel::Atmega128rfa1 | AvrModel::Atmega128rfr2 => 1200,
+                _ => AVR_BANDGAP_MV,
+            },
         };
-        let reference_mv = if self.admux >> 6 == 0b11 {
-            AVR_BANDGAP_MV
-        } else {
-            AVR_AVCC_MV
+        let reference_mv = match self.admux >> 6 {
+            _ if self.model.is_tiny_x5() => match ((self.admux >> 2) & 0b100) | (self.admux >> 6) {
+                0b010 => AVR_BANDGAP_MV,
+                0b110 | 0b111 => mega_adc::AVR_REF_2V56_MV,
+                _ => AVR_AVCC_MV,
+            },
+            0b01 | 0b11 if self.model == AvrModel::Attiny13 => AVR_BANDGAP_MV,
+            // Atmel-8266F Table 27-10: 01 is AVDD (1.8 V from the internal
+            // regulator), 10 the internal 1.5 V and 11 the internal 1.6 V.
+            // AREF (00) is not a modelled pin and is taken as AVDD.
+            0b10 if self.is_mega_rf() => 1500,
+            0b11 if self.is_mega_rf() => 1600,
+            _ if self.is_mega_rf() => AVR_RF_AVDD_MV,
+            // DS8006 Table 16-3 and DS8303 Table 19-3: 11 is reserved and
+            // taken as Vcc.
+            0b10 if self.model.is_tiny_x4() || self.is_tiny1634() => AVR_BANDGAP_MV,
+            _ if self.model.is_tiny_x4() || self.is_tiny1634() => AVR_AVCC_MV,
+            // Atmel-8209F Table 22-4: the 16M1/64M1 REFS = 11 is 2.56 V and
+            // 10 is reserved (taken as Vcc).
+            0b11 if self.is_mega_x4()
+                || self.is_32u4()
+                || self.is_mega_m1()
+                || self.model.has_classic_adc() =>
+            {
+                mega_adc::AVR_REF_2V56_MV
+            }
+            0b10 if self.is_mega_x4() => AVR_BANDGAP_MV,
+            0b11 => AVR_BANDGAP_MV,
+            _ => AVR_AVCC_MV,
         };
         Ok((input_mv * 1024 / reference_mv).min(1023) as u16)
     }
@@ -2419,12 +2866,9 @@ impl Avr {
         }
     }
 
-    /// Advance Timer0 by CPU clocks. The counter runs BOTTOM..0xFF (normal
-    /// and fast PWM with TOP = 0xFF; the TOP = OCR0A and phase-correct modes
-    /// are not modelled and count the same way). TOV0 is set as the count
-    /// wraps to BOTTOM; OCF0x on the timer clock after TCNT0 equalled OCR0x,
-    /// i.e. as the count leaves the compare value (DS40002061 §15.6, Figures
-    /// 15-9/15-10), unless a TCNT0 write blocked that clock.
+    /// Advance Timer0 using the shared 8-bit counter. On earlier models
+    /// Timer0 always counts up through MAX. Compare flags follow equality
+    /// by one timer clock unless a TCNT0 write blocked that clock.
     pub fn tick_timer0(&mut self, cpu_cycles: u32) {
         let div = self.t0_prescaler();
         if div == 0 || cpu_cycles == 0 {
@@ -2432,34 +2876,10 @@ impl Avr {
         }
         // Closed form of "one TCNT0 increment per `div` clocks": an idle
         // fast-forward hands this millions of cycles at once.
-        let acc = u64::from(self.t0_prescale_acc) + u64::from(cpu_cycles);
-        let mut ticks = acc / u64::from(div);
-        self.t0_prescale_acc = (acc % u64::from(div)) as u32;
-        if ticks == 0 {
-            return;
+        let ticks = prescaled_ticks(&mut self.t0_prescale_acc, div, cpu_cycles);
+        if ticks != 0 {
+            self.timer0_advance(ticks);
         }
-        if std::mem::take(&mut self.t0_match_blocked) {
-            // The first clock after a TCNT0 write: no compare match.
-            let wrapped = self.tcnt0 == 0xFF;
-            self.tcnt0 = self.tcnt0.wrapping_add(1);
-            if wrapped {
-                self.tifr0 |= TIFR_TOV0;
-            }
-            ticks -= 1;
-        }
-        let phase = u64::from(self.tcnt0);
-        let leaves = |ocr: u8| t2_hits(phase, ticks, 256, (u64::from(ocr) + 1) & 0xFF);
-        if leaves(self.ocr0a) {
-            self.tifr0 |= TIFR_OCF0A;
-        }
-        if leaves(self.ocr0b) {
-            self.tifr0 |= TIFR_OCF0B;
-        }
-        if t2_hits(phase, ticks, 256, 0) {
-            self.tifr0 |= TIFR_TOV0;
-        }
-        self.tcnt0 = ((phase + ticks) & 0xFF) as u8;
-        self.sync_timer0_irq();
     }
 
     /// Timer0 requests stay pending while a flag and its enable are both set,
@@ -2583,10 +3003,14 @@ impl Avr {
         if div == 0 || cpu_cycles == 0 {
             return;
         }
-        let acc = u64::from(self.t2_prescale_acc) + u64::from(cpu_cycles);
-        let ticks = acc / u64::from(div);
-        self.t2_prescale_acc = (acc % u64::from(div)) as u32;
-        self.t2_apply_ticks(ticks);
+        let ticks = prescaled_ticks(&mut self.t2_prescale_acc, div, cpu_cycles);
+        if self.model.is_x4_x8() {
+            if ticks != 0 {
+                self.timer2_advance(ticks);
+            }
+        } else {
+            self.t2_apply_ticks(ticks);
+        }
     }
 
     fn tick_io_timers(&mut self, cpu_cycles: u32) {
@@ -2621,6 +3045,11 @@ impl Avr {
         if mask == 0 {
             return None;
         }
+        if self.model.is_x4_x8() {
+            return self
+                .timer2_cycle()
+                .wake_cycles(mask, div, self.t2_prescale_acc);
+        }
         if self.t2_is_phase_correct() {
             let phase = dual_phase(u64::from(self.tcnt2), self.t2_down, 0xFF);
             let n = [
@@ -2632,7 +3061,7 @@ impl Avr {
             .filter(|(bit, _)| mask & bit != 0)
             .filter_map(|(_, target)| dual_dist(phase, 0xFF, target))
             .min()?;
-            let cycles = n * div - u64::from(self.t2_prescale_acc).min(div - 1);
+            let cycles = n * div - u64::from(self.t2_prescale_acc) % div;
             return Some(cycles.max(1));
         }
         let ctc = self.t2_is_ctc();
@@ -2644,7 +3073,7 @@ impl Avr {
                 || (mask & TIMSK2_OCIE2B != 0 && step.ocfb)
                 || (mask & TIMSK2_TOIE2 != 0 && step.tov);
             if hit {
-                let cycles = n * div - u64::from(self.t2_prescale_acc).min(div - 1);
+                let cycles = n * div - u64::from(self.t2_prescale_acc) % div;
                 return Some(cycles.max(1));
             }
         }
@@ -2657,32 +3086,29 @@ impl Avr {
         if !self.io_clock_running() || div == 0 || !self.flag_i() {
             return None;
         }
-        let tcnt = u64::from(self.tcnt0);
-        // Timer clocks until the count lands on `target` (a full period if
-        // it is there now). A blocked first clock can only make it later.
-        let dist = |target: u64| match (target + 256 - tcnt) % 256 {
-            0 => 256,
-            d => d,
-        };
-        let ticks = [
-            (TIMSK_TOIE0, 0),
-            (TIMSK_OCIE0A, (u64::from(self.ocr0a) + 1) & 0xFF),
-            (TIMSK_OCIE0B, (u64::from(self.ocr0b) + 1) & 0xFF),
-        ]
-        .into_iter()
-        .filter(|(bit, _)| self.timsk0 & bit != 0)
-        .map(|(_, target)| dist(target))
-        .min()?;
-        let cycles = ticks * div - u64::from(self.t0_prescale_acc).min(div - 1);
-        Some(cycles.max(1))
+        self.timer0_cycle()
+            .wake_cycles(self.timsk0, div, self.t0_prescale_acc)
     }
 
-    /// An interrupt the core would take now: global enable set and a vector
-    /// pending. This is also what wakes a sleeping core.
+    /// Select only implemented slots, both for wake and for interrupt entry.
+    /// INT2 and USART1 use high pending bits even on the Timer3-less 644P.
+    fn next_irq(&self) -> u32 {
+        match self.model {
+            AvrModel::Atmega644p => highest_priority(self.pending_irq, atmega644p_vector),
+            AvrModel::Atmega1284p => highest_priority(self.pending_irq, atmega1284p_vector),
+            // DS40002074A Table 12-4 matches the internal numbering exactly.
+            AvrModel::Atmega168 => (self.pending_irq & 0x07ff_fffe).trailing_zeros(),
+            _ if self.is_mega() => highest_priority(self.pending_irq, mega2560_vector),
+            _ => {
+                let mask = if self.has_timer3() { !1 } else { 0xffff_fffe };
+                (self.pending_irq & mask).trailing_zeros()
+            }
+        }
+    }
+
     #[inline]
     fn wake_pending(&self) -> bool {
-        let vectors = if self.is_mega() { !1 } else { 0xFFFF_FFFE };
-        self.flag_i() && self.pending_irq & vectors != 0
+        self.flag_i() && self.pending_irq != 0 && (1..64).contains(&self.next_irq())
     }
 
     pub fn portb(&self) -> u8 {
@@ -2705,124 +3131,24 @@ impl Avr {
         self.i2c_slaves.push(device);
     }
 
-    fn find_i2c_slave(&self, addr7: u8) -> Option<usize> {
-        self.i2c_slaves.iter().position(|s| s.address() == addr7)
+    /// Move the I²C slaves parked on the bus controllers onto the CPU TWI
+    /// units: `i2c`/`i2c0`/`twi` feed TWI0, and on the ATmega328PB
+    /// `i2c1`/`twi1` feed TWI1. SPI kits stay on the bus parking controller.
+    pub fn take_bus_i2c_slaves(&mut self, bus: &mut crate::bus::SystemBus) {
+        for name in ["i2c", "i2c0", "twi"] {
+            self.i2c_slaves.extend(bus.take_i2c_slaves(name));
+        }
+        if self.model == AvrModel::Atmega328pb {
+            for name in ["i2c1", "twi1"] {
+                self.i2c1_slaves.extend(bus.take_i2c_slaves(name));
+            }
+        }
     }
 
-    /// Write TWCR: writing 1 to TWINT clears it and starts the next TWI step
-    /// (START / SLA / DATA / STOP). Completes immediately and re-asserts TWINT
-    /// (except pure STOP) so Arduino's interrupt-driven `twi.c` advances.
-    fn twi_write_cr(&mut self, value: u8) {
-        let en = value & TWEN != 0;
-        let ie = value & TWIE != 0;
-        let start = value & TWSTA != 0;
-        let stop = value & TWSTO != 0;
-        let clear_int = value & TWINT != 0;
-        let ack = value & TWEA != 0;
-
-        // Preserve enable/ie/ea; drop TWINT/TWSTA/TWSTO/TWWC until op completes.
-        self.twcr = value & (TWEN | TWIE | TWEA);
-
-        if !en {
-            self.twi_phase = TwiPhase::Idle;
-            self.twi_slave = None;
-            return;
-        }
-
-        if !clear_int {
-            // Init path: TWCR = TWEN|TWIE|TWEA without starting a transfer.
-            return;
-        }
-
-        if stop {
-            if let Some(idx) = self.twi_slave {
-                self.i2c_slaves[idx].stop();
-            }
-            self.twi_phase = TwiPhase::Idle;
-            self.twi_slave = None;
-            // STOP auto-clears TWSTO; TWINT is not set after STOP.
-            self.twcr = TWEN | (if ie { TWIE } else { 0 }) | (if ack { TWEA } else { 0 });
-            return;
-        }
-
-        if start {
-            let status = if matches!(self.twi_phase, TwiPhase::Idle) {
-                TW_START
-            } else {
-                TW_REP_START
-            };
-            self.twsr = (self.twsr & 0x03) | status;
-            self.twi_phase = TwiPhase::Started;
-            self.twcr = TWEN | TWINT | (if ie { TWIE } else { 0 }) | (if ack { TWEA } else { 0 });
-            if ie {
-                self.pending_irq |= 1u64 << VEC_TWI;
-            }
-            return;
-        }
-
-        // Continue: address or data depending on phase.
-        match self.twi_phase {
-            TwiPhase::Idle => {
-                // Spurious TWINT clear with no START — no-info.
-                self.twsr = (self.twsr & 0x03) | 0xF8;
-            }
-            TwiPhase::Started => {
-                let addr7 = self.twdr >> 1;
-                let is_read = self.twdr & 1 != 0;
-                match self.find_i2c_slave(addr7) {
-                    Some(idx) => {
-                        self.twi_slave = Some(idx);
-                        // Every other master calls `I2cDevice::start` when the
-                        // address ACKs. Skipping it left the device's read
-                        // latch pointing at the previous register, so the next
-                        // word came back `0xFF`.
-                        self.i2c_slaves[idx].start();
-                        if is_read {
-                            self.twi_phase = TwiPhase::Mr;
-                            self.twsr = (self.twsr & 0x03) | TW_MR_SLA_ACK;
-                        } else {
-                            self.twi_phase = TwiPhase::Mt;
-                            self.twsr = (self.twsr & 0x03) | TW_MT_SLA_ACK;
-                        }
-                    }
-                    None => {
-                        self.twi_slave = None;
-                        self.twsr = (self.twsr & 0x03)
-                            | if is_read {
-                                TW_MR_SLA_NACK
-                            } else {
-                                TW_MT_SLA_NACK
-                            };
-                        self.twi_phase = TwiPhase::Idle;
-                    }
-                }
-            }
-            TwiPhase::Mt => {
-                if let Some(idx) = self.twi_slave {
-                    self.i2c_slaves[idx].write(self.twdr);
-                    self.twsr = (self.twsr & 0x03) | TW_MT_DATA_ACK;
-                } else {
-                    self.twsr = (self.twsr & 0x03) | TW_MT_DATA_NACK;
-                }
-            }
-            TwiPhase::Mr => {
-                if let Some(idx) = self.twi_slave {
-                    self.twdr = self.i2c_slaves[idx].read();
-                    self.twsr =
-                        (self.twsr & 0x03) | if ack { TW_MR_DATA_ACK } else { TW_MR_DATA_NACK };
-                } else {
-                    self.twdr = 0xFF;
-                    self.twsr = (self.twsr & 0x03) | TW_MR_DATA_NACK;
-                }
-            }
-        }
-
-        self.twcr = TWEN | TWINT | (if ie { TWIE } else { 0 }) | (if ack { TWEA } else { 0 });
-        // Drop TWWC (write collision) — not modelled.
-        let _ = TWWC;
-        if ie {
-            self.pending_irq |= 1u64 << VEC_TWI;
-        }
+    /// The ATmega328PB TWI1 block (`TWBR1`..`TWAMR1`).
+    #[inline]
+    fn has_twi1(&self, addr: u16) -> bool {
+        self.model == AvrModel::Atmega328pb && (twi::TWI1_BASE..=twi::TWI1_BASE + 5).contains(&addr)
     }
 
     /// Load a ProgramImage: low addresses → flash; data-space addresses → SRAM.
@@ -2972,17 +3298,16 @@ impl Avr {
                 return Ok(true);
             }
         }
-        let vec = if self.is_mega() {
-            // Timer3/4/5 and COMPC sit outside the 328P numbering, and the
-            // internal bit order is not the 2560's priority order.
-            timer345::mega_highest_priority(self.pending_irq)
-        } else {
-            self.pending_irq.trailing_zeros()
-        };
-        if vec == 0 || vec > 63 || (vec > 31 && !self.is_mega()) {
+        let vec = self.next_irq();
+        if !(1..64).contains(&vec) {
             return Ok(false);
         }
         self.pending_irq &= !(1u64 << vec);
+        if (vec == twi::VEC_TWI0 && self.twi0.requesting())
+            || (vec == twi::VEC_TWI1 && self.twi1.requesting())
+        {
+            self.pending_irq |= 1u64 << vec;
+        }
         self.set_flag_i(false);
         // Hardware clears the matching timer flag on vector entry.
         if vec == VEC_TIMER0_OVF {
@@ -3005,7 +3330,7 @@ impl Avr {
             self.sync_timer2_irq();
         }
         self.timer1_vector_entered(vec);
-        if self.is_mega() {
+        if self.has_timer3() {
             self.timer345_vector_entered(vec);
         }
         if vec == wdt::VEC_WDT && self.wdt.handles(wdt::ADDR_WDTCSR) {
@@ -3014,16 +3339,17 @@ impl Avr {
         // ... and the INTn / PCIFn flag of an external or pin-change vector.
         self.ext_vector_entered(vec);
         self.mega_usart_vector_entered(vec);
-        if self.is_mega() {
-            match vec {
-                mega_adc::VEC_ADC => self.mega_adc_vector_entered(),
-                mega_spi::VEC_SPI_STC => self.mega_spi_vector_entered(),
-                _ => {}
-            }
+        if vec == mega_adc::VEC_ADC && self.has_timed_adc() {
+            self.mega_adc_vector_entered();
         }
+        self.mega_spi_vector_entered(vec);
         self.push_pc(bus)?;
         let slot = if self.is_mega() {
             mega2560_vector(vec)
+        } else if self.model == AvrModel::Atmega644p {
+            atmega644p_vector(vec)
+        } else if self.model == AvrModel::Atmega1284p {
+            atmega1284p_vector(vec)
         } else if self.is_32u4() {
             m32u4_vector(vec)
         } else {
@@ -3221,6 +3547,15 @@ impl Avr {
     }
 }
 
+/// Count only divider edges in this interval. A CS write selects another
+/// tap on the prescaler, so elapsed clocks must never become extra ticks.
+fn prescaled_ticks(phase: &mut u32, div: u32, clocks: u32) -> u64 {
+    let end = u64::from(*phase) + u64::from(clocks);
+    let ticks = end / u64::from(div) - u64::from(*phase / div);
+    *phase = (end % 1024) as u32;
+    ticks
+}
+
 impl Cpu for Avr {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
@@ -3256,6 +3591,33 @@ impl Cpu for Avr {
         for slave in &self.i2c_slaves {
             crate::inspect::visit_i2c_device(&**slave, &mut |d| f(Some("i2c"), d));
         }
+        for slave in &self.i2c1_slaves {
+            crate::inspect::visit_i2c_device(&**slave, &mut |d| f(Some("i2c1"), d));
+        }
+    }
+
+    fn for_each_attached_sim_input(
+        &mut self,
+        f: &mut dyn FnMut(&str, &mut dyn crate::sim_input::SimInput) -> bool,
+    ) -> bool {
+        for device in &mut self.spi_devices {
+            if let Some(si) = device.as_sim_input_mut() {
+                if f("spi", si) {
+                    return true;
+                }
+            }
+        }
+        for slave in &mut self.i2c_slaves {
+            if slave.for_each_sim_input(&mut |si| f("i2c", si)) {
+                return true;
+            }
+        }
+        for slave in &mut self.i2c1_slaves {
+            if slave.for_each_sim_input(&mut |si| f("i2c1", si)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// A core stopped by `SLEEP` may be skipped until the next thing that can
@@ -3271,6 +3633,11 @@ impl Cpu for Avr {
             || self.ext_pins_moved(bus)
             || self.mega_icp_moved(bus)
         {
+            return None;
+        }
+        // Idle skips advance counters without a bus. A bonded PWM output
+        // can drive PCINT, input capture or SPI LOAD even with TIMSK clear.
+        if self.io_clock_running() && self.oc != oc_pins::OcState::default() {
             return None;
         }
         // A byte arriving for RXCIE wakes the core, and its arrival time is the
@@ -3335,6 +3702,7 @@ impl Cpu for Avr {
         }
         *mcucr = 0;
         self.reset_ports(bus);
+        self.pin_sample = None;
         self.r = [0; 32];
         self.pc = 0;
         self.sp = self.ramend;
@@ -3350,7 +3718,9 @@ impl Cpu for Avr {
         self.ocr0b = 0;
         self.t0_prescale_acc = 0;
         self.t0_match_blocked = false;
+        self.t0_down = false;
         self.tcnt2 = 0;
+        self.t2_match_blocked = false;
         self.tccr2a = 0;
         self.tccr2b = 0;
         self.ocr2a = 0;
@@ -3361,7 +3731,10 @@ impl Cpu for Avr {
         self.t2_prescale_acc = 0;
         self.t2_down = false;
         self.t1 = timer1::Timer1::for_model(self.model);
-        self.t16 = timer345::MegaTimers::default();
+        self.t16 = timer345::MegaTimers::for_model(self.model);
+        if self.model == AvrModel::Atmega1284p {
+            self.io[0x65 - 0x20] = 0;
+        }
         self.oc = oc_pins::OcState::default();
         self.serial_tx.clear();
         self.ucsr0a = UCSRA_UDRE;
@@ -3371,19 +3744,18 @@ impl Cpu for Avr {
         self.spcr = 0;
         self.spsr = 0;
         self.spdr = 0;
-        self.twbr = 0;
-        self.twsr = 0xF8;
-        self.twar = 0;
-        self.twdr = 0xFF;
-        self.twcr = 0;
-        self.twi_phase = TwiPhase::Idle;
-        self.twi_slave = None;
+        self.twi0 = twi::Twi::default();
+        self.twi1 = twi::Twi::default();
         self.ext_reset();
-        self.mx = mega_ext_int::MegaExt::default();
-        if self.is_mega() {
-            self.mega_adc_reset();
-            self.mega_spi_reset();
+        if self.model.is_x4_x8() {
+            self.ext_config_changed(bus);
+            self.icp_config_changed(bus);
         }
+        self.mx = mega_ext_int::MegaExt::default();
+        if self.has_timed_adc() {
+            self.mega_adc_reset();
+        }
+        self.mega_spi_reset();
         self.wdt_after_reset();
         self.eeprom.reset();
         self.mega_usart_reset();
@@ -3460,6 +3832,7 @@ impl Cpu for Avr {
         // 0x00 from an empty UDR0, so check again at the moment of entry.
         if !self.is_avrxt()
             && self.pending_irq & (1u64 << VEC_USART_RX) != 0
+            && !self.is_mega_usart_reg(0xC0)
             && self.flag_i()
             && bus.read_u8(AVR_IO_MIRROR_BASE + 0xC0)? & UCSRA_RXC == 0
         {
@@ -3471,8 +3844,10 @@ impl Cpu for Avr {
             self.sync_eeprom_irq();
         }
 
-        // ATmega2560/1281 USARTs: frames that end by now, host input, levels.
-        self.mega_usart_service(bus)?;
+        // Timed USARTs: frames that end by now, host input, levels.
+        if self.timed_units {
+            self.mega_usart_service(bus)?;
+        }
 
         // INT0/INT1 and PCINT: sample the pads at this boundary.
         if self.ext_watch != 0 {
@@ -3482,10 +3857,9 @@ impl Cpu for Avr {
         if self.t16.icp_watch != 0 {
             self.sample_mega_icp(bus);
         }
-        // ATmega2560 family: ADC conversions, triggers and SPI transfers due
-        // at this boundary.
-        if self.is_mega() {
-            if self.madc.active(self.adcsra) {
+        // Conversions, triggers and timed SPI transfers due at this boundary.
+        if self.timed_units {
+            if self.madc.active(self.adcsra) && self.has_timed_adc() {
                 self.mega_adc_poll(bus)?;
             }
             if self.mega_spi_active() {
@@ -3507,6 +3881,7 @@ impl Cpu for Avr {
             // start-up time" (none in idle mode; oscillator start-up after a
             // deeper sleep is not modelled), then the vector is entered.
             self.sleeping = false;
+            self.mega_usart_resume();
             self.cycles += 4;
         }
 
@@ -3534,7 +3909,12 @@ impl Cpu for Avr {
             }
         }
 
+        self.pin_before_write = None;
         self.step_inner(bus, observers, config)?;
+        self.pin_sample = self
+            .pin_before_write
+            .take()
+            .map(|(pin, old)| (pin, old, self.cycles));
         self.xt.retire();
 
         let delta = self.cycles.saturating_sub(before) as u32;
@@ -3583,9 +3963,12 @@ impl Cpu for Avr {
             || self.ext_watch != 0
             || self.t16.icp_watch != 0
             || self.usb.active();
-        // So do an ATmega2560 ADC conversion or SPI transfer in flight.
+        // So do a timed ADC conversion, SPI transfer or busy USART.
         let irq_takeable = irq_takeable
-            || (self.is_mega() && (self.madc.active(self.adcsra) || self.mega_spi_active()));
+            || (self.timed_units
+                && ((self.madc.active(self.adcsra) && self.has_timed_adc())
+                    || self.mega_spi_active()
+                    || self.mega_usart_keeps_awake()));
         // The INC/RJMP spin touches no bus, so it can never push a pad edge:
         // it stays available under push capture, as long as the tap clock is
         // carried across the cycles it retires.
@@ -3714,12 +4097,19 @@ mod mega_adc;
 mod mega_ext_int;
 #[path = "avr/mega_spi.rs"]
 mod mega_spi;
+#[cfg(test)]
+#[path = "avr/mega_x4_x8_tests.rs"]
+mod mega_x4_x8_tests;
 #[path = "avr/oc_pins.rs"]
 mod oc_pins;
 #[path = "avr/timer1.rs"]
 mod timer1;
 #[path = "avr/timer345.rs"]
 mod timer345;
+#[path = "avr/timer8.rs"]
+mod timer8;
+#[path = "avr/twi.rs"]
+mod twi;
 #[path = "avr/usart.rs"]
 mod usart;
 /// ATmega32U4 USB device controller.
@@ -3727,6 +4117,10 @@ mod usb;
 #[path = "avr/wdt.rs"]
 mod wdt;
 pub use ext_int::{VEC_INT0, VEC_INT1, VEC_PCINT0, VEC_PCINT1, VEC_PCINT2};
+
+#[cfg(test)]
+#[path = "avr/atmega1284p_tests.rs"]
+mod atmega1284p_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4094,6 +4488,216 @@ mod tests {
         }
     }
 
+    /// One conversion with the given ADMUX on `chip`, with 1000 mV on ADC0 and
+    /// 2000 mV on every other input.
+    fn adc_code(chip: &str, admux: u8) -> u16 {
+        adc_code_with_inputs(
+            chip,
+            admux,
+            &[1000, 2000, 2000, 2000, 2000, 2000, 2000, 2000],
+        )
+    }
+
+    /// `adc_code` with `inputs_mv[n]` millivolts on input slot n.
+    fn adc_code_with_inputs(chip: &str, admux: u8, inputs_mv: &[u16]) -> u16 {
+        let mut cpu = Avr::for_chip_name(chip);
+        let mut bus = MockBus::new();
+        let cfg = SimulationConfig::default();
+        let base = cpu.model.adc_input_base();
+        for (channel, &mv) in (0u64..).zip(inputs_mv) {
+            bus.write_u8(base + channel * 2, (mv & 0xFF) as u8).unwrap();
+            bus.write_u8(base + channel * 2 + 1, (mv >> 8) as u8)
+                .unwrap();
+        }
+        let ldi_r16 = 0xE000 | (u16::from(admux & 0xF0) << 4) | u16::from(admux & 0x0F);
+        // LDI R16,admux; STS ADMUX,R16; LDI R17,0xC0 (ADEN|ADSC); STS ADCSRA,R17
+        cpu.load_words(
+            0,
+            &[ldi_r16, 0x9300, 0x007C, 0xEC10, 0x9310, 0x007A, 0xCFFF],
+        );
+        cpu.set_pc(0);
+        for _ in 0..4 {
+            cpu.step(&mut bus, &[], &cfg).unwrap();
+        }
+        if cpu.has_timed_adc() {
+            assert_ne!(cpu.adcsra & 0x40, 0);
+            for _ in 0..26 {
+                cpu.step(&mut bus, &[], &cfg).unwrap();
+            }
+            assert_eq!(cpu.adcsra & 0x50, 0x10);
+        }
+        u16::from(cpu.adch) << 8 | u16::from(cpu.adcl)
+    }
+
+    /// DS40002070 Tables 23-3 and 23-4: the ATmega164/324/644/1284 decode
+    /// five mux bits and select 1.1 V with REFS = 10, 2.56 V with REFS = 11.
+    /// With the 328P decode, MUX = 0x10 aliased ADC0, 0x08 read a temperature
+    /// sensor the part does not have, and REFS = 11 scaled against 1.1 V.
+    #[test]
+    fn mega_x4_adc_decodes_five_mux_bits_and_its_own_references() {
+        for chip in ["atmega164", "atmega324", "atmega644", "atmega1284p"] {
+            // AVcc: 1000 mV on ADC0 -> 204, 2000 mV on ADC5 -> 409.
+            assert_eq!(adc_code(chip, 0x40), 204, "{chip} ADC0 at AVcc");
+            assert_eq!(adc_code(chip, 0x45), 409, "{chip} ADC5 at AVcc");
+            // Differential codes are not modelled: 0, never the aliased input.
+            assert_eq!(adc_code(chip, 0x48), 0, "{chip} MUX 0x08 (ADC0-ADC0 x10)");
+            assert_eq!(adc_code(chip, 0x50), 0, "{chip} MUX 0x10 (ADC0-ADC1)");
+            // 0x1E is the bandgap (1100 * 1024 / 5000 = 225), 0x1F is GND.
+            assert_eq!(adc_code(chip, 0x5E), 225, "{chip} bandgap at AVcc");
+            assert_eq!(adc_code(chip, 0x5F), 0, "{chip} GND");
+            // REFS = 10: 1.1 V. 1000 * 1024 / 1100 = 930.
+            assert_eq!(adc_code(chip, 0x80), 930, "{chip} ADC0 at 1.1 V");
+            // REFS = 11: 2.56 V. 1000 * 1024 / 2560 = 400.
+            assert_eq!(adc_code(chip, 0xC0), 400, "{chip} ADC0 at 2.56 V");
+        }
+    }
+
+    /// The other families keep their tables: the 328P reads 1.1 V with
+    /// REFS = 11 and AVcc with the reserved 10; the 32U4's REFS = 11 is its
+    /// internal 2.56 V (DS7766 Table 24-3).
+    #[test]
+    fn adc_reference_table_is_per_family() {
+        assert_eq!(adc_code("atmega328p", 0xC0), 930, "328P REFS=11 is 1.1 V");
+        assert_eq!(
+            adc_code("atmega328p", 0x80),
+            204,
+            "328P REFS=10 is reserved"
+        );
+        assert_eq!(adc_code("atmega32u4", 0xC0), 400, "32U4 REFS=11 is 2.56 V");
+        assert_eq!(adc_code("atmega32u4", 0x40), 204, "32U4 REFS=01 is AVcc");
+    }
+
+    /// ATmega169P (DS8018 Tables 23-3/23-4): MUX4:0 = 0x00..0x07 are
+    /// ADC0..7, 0x1E the 1.1 V bandgap, 0x1F GND; there is no temperature
+    /// sensor, so MUX 0x08 is not the 328P's. REFS = 11 is the internal 1.1 V
+    /// and 10 is reserved.
+    /// One ATmega128RFA1/RFR2 conversion: ADCSRB (MUX5) is written before
+    /// ADMUX as firmware does. ADC0 holds 900 mV, ADC7 450 mV and ADC1..6
+    /// 1500 mV.
+    fn rf_adc_code(chip: &str, adcsrb: u8, admux: u8) -> u16 {
+        let mut cpu = Avr::for_chip_name(chip);
+        let mut bus = MockBus::new();
+        let cfg = SimulationConfig::default();
+        let base = cpu.model.adc_input_base();
+        for channel in 0..8u64 {
+            let mv: u16 = match channel {
+                0 => 900,
+                7 => 450,
+                _ => 1500,
+            };
+            bus.write_u8(base + channel * 2, (mv & 0xFF) as u8).unwrap();
+            bus.write_u8(base + channel * 2 + 1, (mv >> 8) as u8)
+                .unwrap();
+        }
+        let ldi = |reg: u16, k: u8| {
+            0xE000 | (u16::from(k & 0xF0) << 4) | (reg << 4) | u16::from(k & 0x0F)
+        };
+        // LDI R16,adcsrb; STS ADCSRB,R16; LDI R16,admux; STS ADMUX,R16;
+        // LDI R17,0xC0 (ADEN|ADSC); STS ADCSRA,R17
+        cpu.load_words(
+            0,
+            &[
+                ldi(0, adcsrb),
+                0x9300,
+                0x007B,
+                ldi(0, admux),
+                0x9300,
+                0x007C,
+                0xEC10,
+                0x9310,
+                0x007A,
+                0xCFFF,
+            ],
+        );
+        cpu.set_pc(0);
+        for _ in 0..6 {
+            cpu.step(&mut bus, &[], &cfg).unwrap();
+        }
+        u16::from(cpu.adch) << 8 | u16::from(cpu.adcl)
+    }
+
+    #[test]
+    fn atmega128rf_adc_decodes_mux5_and_its_1v8_1v5_1v6_references() {
+        for chip in ["atmega128rfa1", "atmega128rfr2"] {
+            // AVDD = 1.8 V: 900 mV -> 512, 450 mV -> 256.
+            assert_eq!(rf_adc_code(chip, 0, 0x40), 512, "{chip}: ADC0 at AVDD");
+            assert_eq!(rf_adc_code(chip, 0, 0x47), 256, "{chip}: ADC7 at AVDD");
+            assert_eq!(rf_adc_code(chip, 0, 0x00), 512, "{chip}: AREF as AVDD");
+            assert_eq!(rf_adc_code(chip, 0, 0x80), 614, "{chip}: ADC0 at 1.5 V");
+            assert_eq!(rf_adc_code(chip, 0, 0xC0), 576, "{chip}: ADC0 at 1.6 V");
+            assert_eq!(rf_adc_code(chip, 0, 0x5E), 682, "{chip}: 1.2 V bandgap");
+            assert_eq!(rf_adc_code(chip, 0, 0x5F), 0, "{chip}: AVSS");
+            assert_eq!(
+                rf_adc_code(chip, 0, 0x48),
+                0,
+                "{chip}: MUX 0x08 is differential"
+            );
+            // MUX5 (ADCSRB bit 3) selects 0x20..0x3F: never ADC0..7.
+            assert_eq!(
+                rf_adc_code(chip, 0x08, 0x40),
+                0,
+                "{chip}: MUX 0x20 is reserved"
+            );
+            assert_eq!(
+                rf_adc_code(chip, 0x08, 0x41),
+                0,
+                "{chip}: MUX 0x21 is reserved"
+            );
+            assert_eq!(
+                rf_adc_code(chip, 0x08, 0x49),
+                0,
+                "{chip}: temperature sensor"
+            );
+            assert_eq!(
+                rf_adc_code(chip, 0x08, 0x5E),
+                0,
+                "{chip}: MUX 0x3E is reserved"
+            );
+        }
+    }
+
+    #[test]
+    fn atmega169_adc_decodes_five_mux_bits_without_a_temperature_sensor() {
+        // AVcc: 1000 mV on ADC0 -> 204, 2000 mV on ADC7 -> 409.
+        assert_eq!(adc_code("atmega169", 0x40), 204, "ADC0 at AVcc");
+        assert_eq!(adc_code("atmega169", 0x47), 409, "ADC7 at AVcc");
+        assert_eq!(adc_code("atmega169", 0x48), 0, "MUX 0x08 is not a sensor");
+        assert_eq!(adc_code("atmega169", 0x50), 0, "MUX 0x10 is not ADC0");
+        assert_eq!(adc_code("atmega169", 0x5E), 225, "bandgap at AVcc");
+        assert_eq!(adc_code("atmega169", 0x5F), 0, "GND");
+        assert_eq!(adc_code("atmega169", 0xC0), 930, "ADC0 at 1.1 V");
+        assert_eq!(adc_code("atmega169", 0x80), 204, "REFS=10 is reserved");
+    }
+
+    /// ATmega16M1/64M1 (Atmel-8209F Tables 22-4/22-5): MUX4:0 = 0x00..0x0A
+    /// are ADC0..10, 0x0C Vcc/4, 0x11 the 1.1 V bandgap, 0x12 GND. With the
+    /// 328P decode, MUX 0x08 read a temperature sensor instead of ADC8 and
+    /// REFS = 11 scaled against 1.1 V instead of 2.56 V.
+    #[test]
+    fn atmega_m1_adc_decodes_eleven_inputs_vcc_quarter_and_2v56() {
+        for chip in ["atmega16m1", "atmega64m1"] {
+            // adc_code drives 1000 mV on ADC0 and 2000 mV on ADC1..7 only.
+            assert_eq!(adc_code(chip, 0x40), 204, "{chip}: ADC0 at AVcc");
+            assert_eq!(adc_code(chip, 0x47), 409, "{chip}: ADC7 at AVcc");
+            assert_eq!(adc_code(chip, 0x4B), 0, "{chip}: temperature sensor");
+            assert_eq!(adc_code(chip, 0x4C), 256, "{chip}: Vcc/4 at AVcc");
+            assert_eq!(adc_code(chip, 0x51), 225, "{chip}: bandgap at AVcc");
+            assert_eq!(adc_code(chip, 0x52), 0, "{chip}: GND");
+            assert_eq!(adc_code(chip, 0x50), 0, "{chip}: MUX 0x10 is not ADC0");
+            assert_eq!(adc_code(chip, 0xC0), 400, "{chip}: ADC0 at 2.56 V");
+            assert_eq!(adc_code(chip, 0x80), 204, "{chip}: REFS=10 is reserved");
+            // ADC8..10 read their own input slots: 500, 1500 and 2500 mV.
+            let inputs = [0, 0, 0, 0, 0, 0, 0, 0, 500, 1500, 2500];
+            for (admux, code) in [(0x48, 102), (0x49, 307), (0x4A, 512)] {
+                assert_eq!(
+                    adc_code_with_inputs(chip, admux, &inputs),
+                    code,
+                    "{chip}: MUX {admux:#04x} at AVcc"
+                );
+            }
+        }
+    }
+
     /// A conversion reads the selected channel's millivolts from the bus-side
     /// `avr_adc` window, honours ADLAR, and answers the bandgap mux code
     /// without touching the bus.
@@ -4141,6 +4745,292 @@ mod tests {
             cpu.step(&mut bus, &[], &cfg).unwrap();
         }
         assert_eq!(u16::from(cpu.adch) << 8 | u16::from(cpu.adcl), 292);
+    }
+
+    /// ATmega8/16/32/128 keep the converter in the I/O file (ADCL 0x04, ADCH
+    /// 0x05, ADCSRA 0x06, ADMUX 0x07; data 0x24..0x27), reached here with
+    /// OUT/IN as avr-libc does. Each part has its own bandgap code and value
+    /// (ATmega8 DS2486 Table 75: MUX 0xE = 1.30 V; ATmega16/32 DS2466 Table
+    /// 84: MUX 0x1E = 1.22 V; ATmega128 DS2467 ADMUX table: 1.23 V), and REFS =
+    /// 11 is the internal 2.56 V.
+    #[test]
+    fn classic_megas_convert_through_the_io_file_adc_registers() {
+        let cfg = SimulationConfig::default();
+        let ldi_r16 = |k: u8| 0xE000 | (u16::from(k & 0xF0) << 4) | u16::from(k & 0x0F);
+        // LDI R16,<ADMUX> ; OUT ADMUX,R16 ; LDI R17,0xC0 ; OUT ADCSRA,R17 ;
+        // IN R18,ADCL ; IN R19,ADCH ; RJMP .
+        let convert = |cpu: &mut Avr, bus: &mut MockBus, admux: u8| {
+            cpu.load_words(
+                0,
+                &[
+                    ldi_r16(admux),
+                    0xB907,
+                    0xEC10,
+                    0xB916,
+                    0xB124,
+                    0xB135,
+                    0xCFFF,
+                ],
+            );
+            cpu.set_pc(0);
+            for _ in 0..6 {
+                cpu.step(bus, &[], &cfg).unwrap();
+            }
+            (u16::from(cpu.r[19]) << 8 | u16::from(cpu.r[18]), cpu.adcsra)
+        };
+        // 2000 mV on ADC2 of the moved input window.
+        let mut bus = MockBus::new();
+        bus.write_u8(AVR_MEGA_ADC_INPUT_BASE + 4, (2000u16 & 0xFF) as u8)
+            .unwrap();
+        bus.write_u8(AVR_MEGA_ADC_INPUT_BASE + 5, (2000u16 >> 8) as u8)
+            .unwrap();
+
+        for (name, bandgap_mux, bandgap_mv) in [
+            ("atmega8", 0x0E, 1300),
+            ("atmega16", 0x1E, 1220),
+            ("atmega32", 0x1E, 1220),
+            ("atmega128", 0x1E, 1230),
+        ] {
+            let mut cpu = Avr::for_chip_name(name);
+            // AVcc, ADC2: 2000 * 1024 / 5000 = 409; ADSC clears, ADIF sets.
+            let (code, adcsra) = convert(&mut cpu, &mut bus, 0x42);
+            assert_eq!(code, 409, "{name}: ADC2 against AVcc");
+            assert_eq!(adcsra & 0x50, 0x10, "{name}: ADSC clears, ADIF sets");
+            // Internal 2.56 V: 2000 * 1024 / 2560 = 800.
+            assert_eq!(convert(&mut cpu, &mut bus, 0xC2).0, 800, "{name}: 2.56 V");
+            // The bandgap against AVcc.
+            assert_eq!(
+                convert(&mut cpu, &mut bus, 0x40 | bandgap_mux).0,
+                (bandgap_mv * 1024 / 5000) as u16,
+                "{name}: bandgap"
+            );
+            // GND is the code after the bandgap.
+            assert_eq!(
+                convert(&mut cpu, &mut bus, 0x40 | (bandgap_mux + 1)).0,
+                0,
+                "{name}: GND"
+            );
+        }
+    }
+
+    /// ATtiny13/25/45/85 share the I/O-file converter registers but not the
+    /// ADMUX layout. ATtiny25/45/85 (DS2586 Tables 17-3/17-4): REFS2:0 =
+    /// 000 Vcc, 010 1.1 V, 110 2.56 V; MUX 0xC the 1.1 V bandgap, 0xD GND.
+    /// ATtiny13 (DS2535 Tables 14-3/14-4): REFS0 = 1 is 1.1 V; MUX1:0 only.
+    #[test]
+    fn classic_tinies_decode_their_own_admux_layout() {
+        let cfg = SimulationConfig::default();
+        let ldi_r16 = |k: u8| 0xE000 | (u16::from(k & 0xF0) << 4) | u16::from(k & 0x0F);
+        // LDI R16,<ADMUX> ; OUT ADMUX,R16 ; LDI R17,0xC0 ; OUT ADCSRA,R17 ;
+        // IN R18,ADCL ; IN R19,ADCH ; RJMP .
+        let convert = |cpu: &mut Avr, bus: &mut MockBus, admux: u8| {
+            cpu.load_words(
+                0,
+                &[
+                    ldi_r16(admux),
+                    0xB907,
+                    0xEC10,
+                    0xB916,
+                    0xB124,
+                    0xB135,
+                    0xCFFF,
+                ],
+            );
+            cpu.set_pc(0);
+            for _ in 0..6 {
+                cpu.step(bus, &[], &cfg).unwrap();
+            }
+            u16::from(cpu.r[19]) << 8 | u16::from(cpu.r[18])
+        };
+        // 2000 mV on ADC2 and 500 mV on ADC3 of the moved input window.
+        let mut bus = MockBus::new();
+        for (channel, mv) in [(2u64, 2000u16), (3, 500)] {
+            let [lo, hi] = mv.to_le_bytes();
+            bus.write_u8(AVR_MEGA_ADC_INPUT_BASE + channel * 2, lo)
+                .unwrap();
+            bus.write_u8(AVR_MEGA_ADC_INPUT_BASE + channel * 2 + 1, hi)
+                .unwrap();
+        }
+
+        for name in ["attiny25", "attiny45", "attiny85"] {
+            let mut cpu = Avr::for_chip_name(name);
+            // Vcc: 2000 * 1024 / 5000 = 409. REFS = 001 (AREF) is taken as Vcc.
+            assert_eq!(convert(&mut cpu, &mut bus, 0x02), 409, "{name}: Vcc");
+            assert_eq!(convert(&mut cpu, &mut bus, 0x42), 409, "{name}: AREF");
+            // REFS = 010: 500 * 1024 / 1100 = 465.
+            assert_eq!(convert(&mut cpu, &mut bus, 0x83), 465, "{name}: 1.1 V");
+            // REFS = 110 (bit 4 is REFS2): 2000 * 1024 / 2560 = 800.
+            assert_eq!(convert(&mut cpu, &mut bus, 0x92), 800, "{name}: 2.56 V");
+            // MUX 0xC is the bandgap against Vcc, 0xD GND.
+            assert_eq!(convert(&mut cpu, &mut bus, 0x0C), 225, "{name}: bandgap");
+            assert_eq!(convert(&mut cpu, &mut bus, 0x0D), 0, "{name}: GND");
+            // ADLAR: 409 = 0b01_1001_1001 left-adjusted.
+            assert_eq!(convert(&mut cpu, &mut bus, 0x22), 409 << 6, "{name}: ADLAR");
+        }
+
+        let mut cpu = Avr::for_chip_name("attiny13");
+        assert_eq!(convert(&mut cpu, &mut bus, 0x02), 409, "attiny13: Vcc");
+        assert_eq!(convert(&mut cpu, &mut bus, 0x43), 465, "attiny13: 1.1 V");
+        // Bits 4:2 are reserved: MUX1:0 still selects ADC2.
+        assert_eq!(convert(&mut cpu, &mut bus, 0x0E), 409, "attiny13: MUX1:0");
+    }
+
+    /// ATtiny24/44/84 (DS8006 Tables 16-3/16-4): REFS = 00 Vcc, 01 AREF,
+    /// 10 the internal 1.1 V; MUX5:0 = 0x00..0x07 ADC0..7, 0x20 GND, 0x21 the
+    /// bandgap, 0x22 the temperature sensor. ADLAR is ADCSRB (I/O 0x03) bit 4.
+    #[test]
+    fn attiny_x4_decodes_mux5_and_adcsrb_adlar() {
+        let cfg = SimulationConfig::default();
+        let ldi = |rd: u16, k: u8| {
+            0xE000 | (u16::from(k & 0xF0) << 4) | ((rd - 16) << 4) | u16::from(k & 0x0F)
+        };
+        // LDI R20,<ADCSRB> ; OUT ADCSRB,R20 ; LDI R16,<ADMUX> ; OUT ADMUX,R16 ;
+        // LDI R17,0xC0 ; OUT ADCSRA,R17 ; IN R18,ADCL ; IN R19,ADCH ; RJMP .
+        let convert = |cpu: &mut Avr, bus: &mut MockBus, adcsrb: u8, admux: u8| {
+            cpu.load_words(
+                0,
+                &[
+                    ldi(20, adcsrb),
+                    0xB943,
+                    ldi(16, admux),
+                    0xB907,
+                    ldi(17, 0xC0),
+                    0xB916,
+                    0xB124,
+                    0xB135,
+                    0xCFFF,
+                ],
+            );
+            cpu.set_pc(0);
+            for _ in 0..8 {
+                cpu.step(bus, &[], &cfg).unwrap();
+            }
+            u16::from(cpu.r[19]) << 8 | u16::from(cpu.r[18])
+        };
+        let mut bus = MockBus::new();
+        for (channel, mv) in [(2u64, 2000u16), (3, 500), (7, 3000)] {
+            let [lo, hi] = mv.to_le_bytes();
+            bus.write_u8(AVR_MEGA_ADC_INPUT_BASE + channel * 2, lo)
+                .unwrap();
+            bus.write_u8(AVR_MEGA_ADC_INPUT_BASE + channel * 2 + 1, hi)
+                .unwrap();
+        }
+
+        for name in ["attiny24", "attiny44", "attiny84"] {
+            let mut cpu = Avr::for_chip_name(name);
+            let mut code = |admux: u8| convert(&mut cpu, &mut bus, 0x00, admux);
+            // Vcc: 2000 * 1024 / 5000 = 409; AREF and reserved 11 are Vcc.
+            assert_eq!(code(0x02), 409, "{name}: Vcc");
+            assert_eq!(code(0x42), 409, "{name}: AREF");
+            assert_eq!(code(0xC2), 409, "{name}: reserved REFS");
+            // REFS = 10: 500 * 1024 / 1100 = 465.
+            assert_eq!(code(0x83), 465, "{name}: 1.1 V");
+            // ADC7: 3000 * 1024 / 5000 = 614.
+            assert_eq!(code(0x07), 614, "{name}: ADC7");
+            // MUX5 is bit 5: 0x21 the bandgap against Vcc, 0x20 GND, and the
+            // temperature sensor 0x22 is not ADC2.
+            assert_eq!(code(0x21), 225, "{name}: bandgap");
+            assert_eq!(code(0x20), 0, "{name}: GND");
+            assert_eq!(code(0x22), 0, "{name}: temperature sensor");
+            // ADLAR comes from ADCSRB bit 4, not ADMUX bit 5.
+            assert_eq!(
+                convert(&mut cpu, &mut bus, 0x10, 0x02),
+                409 << 6,
+                "{name}: ADLAR"
+            );
+        }
+    }
+
+    /// ATtiny1634 (DS8303 Tables 19-3/19-4, "Register Summary"): ADCL, ADCH,
+    /// ADCSRB, ADCSRA and ADMUX at data 0x20..0x24. MUX3:0 = 0x0..0xB are
+    /// ADC0..11, 0xC GND, 0xD the 1.1 V bandgap, 0xE the temperature sensor.
+    /// REFS = 10 is the internal 1.1 V; ADLAR is ADCSRB bit 3. Its data
+    /// 0x78..0x7C are USART1/TWI registers, not the 328P ADC.
+    #[test]
+    fn attiny1634_adc_registers_twelve_inputs_and_adcsrb_adlar() {
+        let cfg = SimulationConfig::default();
+        let ldi = |rd: u16, k: u8| {
+            0xE000 | (u16::from(k & 0xF0) << 4) | ((rd - 16) << 4) | u16::from(k & 0x0F)
+        };
+        // LDI R20,<ADCSRB> ; STS 0x22,R20 ; LDI R16,<ADMUX> ; STS 0x24,R16 ;
+        // LDI R17,0xC0 ; STS 0x23,R17 ; LDS R18,0x20 ; LDS R19,0x21 ; RJMP .
+        let convert = |cpu: &mut Avr, bus: &mut MockBus, adcsrb: u8, admux: u8| {
+            cpu.load_words(
+                0,
+                &[
+                    ldi(20, adcsrb),
+                    0x9340,
+                    0x0022,
+                    ldi(16, admux),
+                    0x9300,
+                    0x0024,
+                    ldi(17, 0xC0),
+                    0x9310,
+                    0x0023,
+                    0x9120,
+                    0x0020,
+                    0x9130,
+                    0x0021,
+                    0xCFFF,
+                ],
+            );
+            cpu.set_pc(0);
+            for _ in 0..8 {
+                cpu.step(bus, &[], &cfg).unwrap();
+            }
+            u16::from(cpu.r[19]) << 8 | u16::from(cpu.r[18])
+        };
+        let mut bus = MockBus::new();
+        for channel in 0..12u64 {
+            let mv: u16 = match channel {
+                0 => 1000,
+                11 => 3000,
+                _ => 2000,
+            };
+            let [lo, hi] = mv.to_le_bytes();
+            bus.write_u8(AVR_MEGA_ADC_INPUT_BASE + channel * 2, lo)
+                .unwrap();
+            bus.write_u8(AVR_MEGA_ADC_INPUT_BASE + channel * 2 + 1, hi)
+                .unwrap();
+        }
+
+        let mut cpu = Avr::for_chip_name("attiny1634");
+        let mut code = |admux: u8| convert(&mut cpu, &mut bus, 0x00, admux);
+        // Vcc: 1000 * 1024 / 5000 = 204; AREF and the reserved 11 are Vcc.
+        assert_eq!(code(0x00), 204, "ADC0 at Vcc");
+        assert_eq!(code(0x40), 204, "AREF");
+        assert_eq!(code(0xC0), 204, "reserved REFS");
+        // REFS = 10: 1000 * 1024 / 1100 = 930.
+        assert_eq!(code(0x80), 930, "ADC0 at 1.1 V");
+        // ADC8..11 exist: 3000 * 1024 / 5000 = 614 on ADC11.
+        assert_eq!(code(0x08), 409, "MUX 0x8 is ADC8, not a sensor");
+        assert_eq!(code(0x0B), 614, "ADC11");
+        assert_eq!(code(0x0C), 0, "GND");
+        assert_eq!(code(0x0D), 225, "bandgap at Vcc");
+        assert_eq!(code(0x0E), 0, "temperature sensor");
+        assert_eq!(code(0x0F), 0, "reserved");
+        // ADLAR comes from ADCSRB bit 3.
+        assert_eq!(convert(&mut cpu, &mut bus, 0x08, 0x00), 204 << 6, "ADLAR");
+
+        // LDI R16,0xFF ; STS 0x7C,R16 ; STS 0x78,R16 ; LDI R17,0xC0 ;
+        // STS 0x7A,R17 ; RJMP . -- UCSR1B/TWSA/TWSD stay stored bytes.
+        let (admux, adcl) = (cpu.admux, cpu.adcl);
+        cpu.load_words(
+            0,
+            &[
+                0xEF0F, 0x9300, 0x007C, 0x9300, 0x0078, 0xEC10, 0x9310, 0x007A, 0xCFFF,
+            ],
+        );
+        cpu.set_pc(0);
+        for _ in 0..5 {
+            cpu.step(&mut bus, &[], &cfg).unwrap();
+        }
+        assert_eq!(
+            (cpu.admux, cpu.adcl),
+            (admux, adcl),
+            "0x78..0x7C are not the ADC"
+        );
+        assert_eq!(cpu.io[0x7C - 0x20], 0xFF, "TWSA is a stored byte");
     }
 
     #[test]
@@ -4910,6 +5800,71 @@ mod tests {
         let mut p = Avr::for_chip_name("atmega328p");
         p.data_write(0xCE, b'X', &mut rx_bus).unwrap();
         assert!(p.serial_tx.is_empty());
+    }
+
+    /// ATmega328PB PORTE (DS40001906C §17.4.11-13): PINE/DDRE/PORTE at
+    /// 0x2C..0x2E reach the `porte` window of the shipped chip config, PINE
+    /// is write-one-to-toggle, SBI/CBI reach it, and inputs read the pad.
+    /// The 328P has no port E.
+    #[test]
+    fn atmega328pb_porte_drives_and_reads_the_porte_window() {
+        use crate::bus::SystemBus;
+        use labwired_config::{ChipDescriptor, SystemManifest};
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let chip_path = root.join("configs/chips/atmega328pb.yaml");
+        let chip = ChipDescriptor::from_file(&chip_path).expect("atmega328pb config");
+        let manifest = SystemManifest {
+            max_peripheral_tick_interval: None,
+            cosim_models: Vec::new(),
+            motor_models: Vec::new(),
+            walk_deleted: Some(false),
+            schema_version: "1.0".to_string(),
+            name: "atmega328pb-porte".to_string(),
+            chip: chip_path.to_string_lossy().to_string(),
+            cpu_hz: Some(16_000_000),
+            external_devices: Vec::new(),
+            board_io: Vec::new(),
+            debug_uart: None,
+            wifi_ap: None,
+            peripherals: Vec::new(),
+            parts: Default::default(),
+            memory_overrides: Default::default(),
+        };
+        let mut bus = SystemBus::from_config(&chip, &manifest).expect("PB bus");
+        let porte = AVR_IO_MIRROR_BASE + 0x2C;
+        assert!(bus.has_mmio_window(porte), "PORTE window must be mapped");
+
+        let mut cpu = Avr::for_chip_name("ATmega328PB-AU");
+        // SBI DDRE,2; SBI PORTE,2; SBI PINE,2 (toggle PE2 low); SBI PINE,2.
+        cpu.load_words(0, &[0x9A6A, 0x9A72, 0x9A62, 0x9A62, 0xCFFF]);
+        let cfg = SimulationConfig::default();
+        cpu.step(&mut bus, &[], &cfg).unwrap();
+        assert_eq!(bus.read_u8(porte + 1).unwrap(), 0x04, "DDRE mirror");
+        cpu.step(&mut bus, &[], &cfg).unwrap();
+        assert_eq!(bus.read_u8(porte + 2).unwrap(), 0x04, "PORTE mirror");
+        assert_eq!(cpu.data_read(0x2C, &bus).unwrap() & 0x04, 0x04);
+        cpu.step(&mut bus, &[], &cfg).unwrap();
+        assert_eq!(bus.read_u8(porte + 2).unwrap(), 0x00, "PINE toggle");
+        assert_eq!(cpu.data_read(0x2C, &bus).unwrap() & 0x04, 0x00);
+        cpu.step(&mut bus, &[], &cfg).unwrap();
+        assert_eq!(bus.read_u8(porte + 2).unwrap(), 0x04, "PINE toggle back");
+
+        // PE3 is an input: PINE reads the externally driven pad level.
+        let pe = bus.find_peripheral_index_by_name("porte").expect("porte");
+        for level in [true, false] {
+            assert!(bus.peripherals[pe].dev.set_gpio_input(3, level));
+            let bit = cpu.data_read(0x2C, &bus).unwrap() & 0x08;
+            assert_eq!(bit != 0, level, "PINE3 reads PE3 = {level}");
+        }
+        // Only PE0..PE3 exist on the port.
+        assert!(!bus.peripherals[pe].dev.set_gpio_input(4, true));
+
+        // The 328P has no port E: PORTE is not mirrored there.
+        let mut p = Avr::for_chip_name("atmega328p");
+        let mut mock = MockBus::new();
+        p.data_write(0x2E, 0x04, &mut mock).unwrap();
+        assert_eq!(mock.read_u8(AVR_IO_MIRROR_BASE + 0x2E).unwrap(), 0x00);
     }
 
     #[test]

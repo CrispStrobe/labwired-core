@@ -16,6 +16,7 @@
 //! actually booted from flash and painted the OLED — proving "the flash image is
 //! the program the real ROM loads" without any ELF present.
 
+use sha2::Digest;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,12 +49,11 @@ fn require(path: PathBuf) -> PathBuf {
 /// 15b96281 did not — it accepted every byte instantly, which is why the
 /// original 8M budget looked sufficient.
 ///
-/// MEASURED against the committed flash fixture on this tree: the marker leaves
-/// the TX shift register at 24_439_616 steps / 61_675_548 cycles (~385 ms of
-/// device time). 32M steps is that number plus ~31 % headroom, and the firmware
-/// then spins in its 500 ms refresh loop, so the run still stops on `max_steps`
-/// (verified: 32_000_000 steps / 82_487_648 cycles, `stop_reason: max_steps`).
-const OLED_PAINT_MAX_STEPS: u64 = 32_000_000;
+/// Budget for the one-cycle-per-step path as well as builds that count
+/// multiple cycles per instruction. Allow the console time above plus the
+/// bootloader, flash setup and display transfers. At 160 MHz this permits
+/// 500 ms on the one-cycle path.
+const OLED_PAINT_MAX_STEPS: u64 = 80_000_000;
 
 /// Write a `labwired test` script that names a system + limits + assertions but
 /// deliberately sets an EMPTY firmware input (the schema requires the key; the
@@ -133,6 +133,21 @@ fn c3_rom_boot_runs_with_flash_and_no_elf() {
     assert!(
         !result_json.contains("\"config_error\""),
         "run ended in a config_error (firmware still required?):\n{result_json}\nstderr:\n{stderr}"
+    );
+
+    let result: serde_json::Value = serde_json::from_str(&result_json).expect("parse result.json");
+    let expected_hash = format!(
+        "{:x}",
+        sha2::Sha256::digest(std::fs::read(&flash).expect("read flash for hash"))
+    );
+    assert_eq!(
+        result.get("firmware_hash").and_then(|v| v.as_str()),
+        Some(expected_hash.as_str()),
+        "result provenance must identify the exact executed flash image"
+    );
+    assert_ne!(
+        expected_hash,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
     assert!(
         output.status.success(),

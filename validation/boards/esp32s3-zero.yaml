@@ -27,3 +27,4 @@ models:
 - crates/core/src/cpu/xtensa_jit
 - configs/chips/esp32s3-zero.yaml
 - configs/peripherals/esp32s3
+- crates/core/src/peripherals/esp_twai.rs

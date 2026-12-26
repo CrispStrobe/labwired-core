@@ -51,7 +51,7 @@ use labwired_core::system::cortex_m::configure_cortex_m;
 use labwired_core::system::xtensa::configure_xtensa_esp32;
 use labwired_core::Arch as CoreArch;
 use labwired_core::Bus;
-use labwired_core::{AdvanceRequest, Cpu, Machine};
+use labwired_core::{AdvanceRequest, AdvanceStop, Cpu, Machine};
 use labwired_loader::load_elf_bytes;
 use wasm_bindgen::prelude::*;
 
@@ -61,6 +61,14 @@ use wasm_bindgen::prelude::*;
 // Restore once a dyn-aware Target wrapper exists.
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+
+/// A bounded host call may yield useful progress without reaching its virtual
+/// budget. Keep that normal yield distinct from a breakpoint or partial error.
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct WorkLimitedStep {
+    executed_cycles: u32,
+    work_limit_reached: bool,
+}
 
 /// Per-instance state for the ESP32-classic cross-core IPI bridge that lets
 /// dual-core ESP-IDF firmware run on our single-CPU sim. Real silicon routes
@@ -109,6 +117,7 @@ pub struct WasmSimulator {
     /// When `Some`, `step_with_esp32_aids` runs the IPI bridge + dual-core
     /// handshake keep-alives each cycle.
     esp32_ipi: Option<Esp32IpiBridge>,
+    firmware_exit_code: Option<u32>,
     /// #124 Phase 4: browser-side JIT cache. Off by default — flip via
     /// `set_jit_enabled(true)` from JS. We deliberately don't auto-enable
     /// until benchmarks confirm a net win, so production playground
@@ -439,6 +448,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::CortexM,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -590,6 +600,31 @@ impl WasmSimulator {
                     Self::new_from_config_riscv(&chip, &manifest, firmware, blob_map)
                 }
             }
+            MachineFamily::Xtensa if chip.is_esp8266() => {
+                let (mut bus, cpu) = labwired_core::boot::esp8266_arduino::boot_elf(&chip, &manifest, firmware)
+                    .map_err(|e| JsValue::from_str(&format!("ESP8266 ELF boot: {e:#}")))?;
+                let console = ConsoleCapture::for_manifest(&manifest);
+                let uart_sink = console.heard_sink();
+                bus.attach_host_console(console.tapped(), uart_sink.clone())
+                    .map_err(|e| JsValue::from_str(&e))?;
+                let uart_rx_bufs = bus.attach_uart_rx_source();
+                Self::attach_symbol_only_rtt(&mut bus, firmware);
+                let cpu: Box<dyn Cpu> = Box::new(cpu);
+                Ok(WasmSimulator {
+                    machine: Some(Machine::new(cpu, bus)),
+                    board_io: manifest.board_io.clone(),
+                    uart_sink,
+                    console,
+                    uart_rx_bufs,
+                    arch: MachineFamily::Xtensa,
+                    esp32_ipi: None,
+                    jit_browser_enabled: false,
+                    jit_browser_cache: None,
+                    cosim: None,
+                    firmware_exit_code: None,
+                    tools: Default::default(),
+                })
+            }
             MachineFamily::Xtensa if chip.is_esp32s3() => {
                 // Same trigger as the C3: the merged flash image
                 // (`bootloader@0x0 + partition-table@0x8000 + app@0x10000`)
@@ -691,6 +726,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::CortexM,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -727,11 +763,7 @@ impl WasmSimulator {
         // SPI kits stay on the bus parking controller (SPDR clocks via
         // SystemBus::clock_parking_spi) so inspect can see the panel.
         // I²C slaves still move onto the CPU TWI model.
-        for name in ["i2c", "i2c0", "twi"] {
-            for dev in bus.take_i2c_slaves(name) {
-                cpu.push_i2c_slave(dev);
-            }
-        }
+        cpu.take_bus_i2c_slaves(&mut bus);
         let boxed: Box<dyn Cpu> = Box::new(cpu);
         let machine = Machine::new(boxed, bus);
 
@@ -745,6 +777,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::Avr,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -806,6 +839,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::Pic24,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -1008,6 +1042,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::RiscV,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -1196,6 +1231,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::RiscV,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -1286,6 +1322,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::RiscV,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -1369,6 +1406,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::Xtensa,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -1453,12 +1491,13 @@ impl WasmSimulator {
                 chip.flash.size,
                 flash.len(),
             ),
-            // Core clock from the same descriptor, for the same reason: the
-            // chip YAML is the one home for `cpu_hz` and the SYSTIMER divides
-            // the CPU cycle stream by it.
-            ..Esp32s3Opts::for_chip(chip)
+            // Core clock from the manifest override or chip descriptor: both the
+            // SYSTIMER divider and `bus.cpu_hz` derive from this.
+            ..Esp32s3Opts::try_for_system(chip, manifest)
+                .map_err(|e| JsValue::from_str(&format!("{e:#}")))?
         };
         let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+        bus.attach_chip_io_levels(chip);
         if wiring.boot_mode != Esp32s3BootMode::Faithful {
             return Err(JsValue::from_str(
                 "ESP32-S3 flash boot needs the real boot ROM, but the injected images did not resolve",
@@ -1561,6 +1600,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::Xtensa,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -1593,12 +1633,14 @@ impl WasmSimulator {
         // native-CLI only) + the injected faithful ROM.
         let opts = Esp32s3Opts {
             rom_images,
-            // Core clock from the chip descriptor, same as the flash-boot
-            // sibling above: `cpu_hz:` in the chip YAML is the one home, and it
-            // is what the SYSTIMER divides the CPU cycle stream by.
-            ..Esp32s3Opts::for_chip(chip)
+            // Core clock from the manifest override or chip descriptor, same as
+            // the flash-boot sibling above: both SYSTIMER and `bus.cpu_hz`
+            // derive from this.
+            ..Esp32s3Opts::try_for_system(chip, manifest)
+                .map_err(|e| JsValue::from_str(&format!("{e:#}")))?
         };
         let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+        bus.attach_chip_io_levels(chip);
         bus.attach_chip_analog_pins(chip);
         let mut cpu = wiring.cpu;
 
@@ -1673,6 +1715,7 @@ impl WasmSimulator {
             uart_rx_bufs,
             arch: MachineFamily::Xtensa,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -1740,6 +1783,9 @@ impl WasmSimulator {
     pub fn step(&mut self, cycles: u32) -> Result<(), JsValue> {
         self.record(lab_tools::Op::Step(cycles));
         for _ in 0..cycles {
+            if self.firmware_exit_code.is_some() {
+                break;
+            }
             self.advance_machine(AdvanceRequest::single())
                 .map_err(AdvanceFailure::into_js)?;
         }
@@ -1902,11 +1948,68 @@ impl WasmSimulator {
         debug_writes::decode_at(self, pc)
     }
 
+    /// Guest exit status after a firmware stop. Stepping stays stopped until the
+    /// simulator is rebuilt or restored to an earlier state. `undefined` while the
+    /// firmware has not exited; throws if the simulator has no machine.
+    #[wasm_bindgen]
+    pub fn firmware_exit_code(&self) -> Result<Option<u32>, JsValue> {
+        if self.machine.is_none() {
+            return Err(JsValue::from_str("the simulator has no machine"));
+        }
+        Ok(self.firmware_exit_code)
+    }
+
     /// Execute up to max_cycles steps, returning the number actually executed.
     #[wasm_bindgen]
     pub fn step_batch(&mut self, max_cycles: u32) -> Result<u32, JsValue> {
         self.record(lab_tools::Op::StepBatch(max_cycles));
         self.step_batch_unrecorded(max_cycles)
+    }
+
+    /// Advance under separate virtual-time and host-work limits. CPU quanta
+    /// consume work; an idle skip consumes one work unit, not one per skipped
+    /// cycle. Returns `{ executed_cycles, work_limit_reached }` so a caller
+    /// can continue a budget yield without continuing past a debugger stop.
+    #[wasm_bindgen]
+    pub fn step_batch_with_work_limit(
+        &mut self,
+        max_cycles: u32,
+        max_work: u32,
+    ) -> Result<JsValue, JsValue> {
+        let result = self
+            .step_batch_with_work_limit_recorded(max_cycles, max_work)
+            .map_err(AdvanceFailure::into_js)?;
+        serde_wasm_bindgen::to_value(&result)
+            .map_err(|error| JsValue::from_str(&format!("Step report: {error}")))
+    }
+
+    fn step_batch_with_work_limit_recorded(
+        &mut self,
+        max_cycles: u32,
+        max_work: u32,
+    ) -> Result<WorkLimitedStep, AdvanceFailure> {
+        self.record(lab_tools::Op::StepBatchWithWorkLimit(max_cycles, max_work));
+        self.ensure_uncoupled_stepping()?;
+        let before = self.machine().total_cycles;
+        // Use the authoritative interpreter also when browser JIT is enabled;
+        // that optional runner has not yet adopted this bounded-call API.
+        // Co-simulation conservatively bounds total fuel in advance_budget.
+        let result = self.advance_machine(
+            AdvanceRequest::run(Some(u64::from(max_cycles))).with_work_limit(u64::from(max_work)),
+        );
+        let elapsed = self.machine().total_cycles.saturating_sub(before);
+        let executed_cycles = elapsed.min(u64::from(u32::MAX)) as u32;
+        match result {
+            Ok(report) => Ok(WorkLimitedStep {
+                executed_cycles,
+                work_limit_reached: report.stop == AdvanceStop::WorkLimit,
+            }),
+            Err(AdvanceFailure::Machine(_)) if executed_cycles > 0 => Ok(WorkLimitedStep {
+                executed_cycles,
+                work_limit_reached: false,
+            }),
+            Err(error) => Err(error),
+        }
     }
 
     /// [`Self::step_batch`] without a journal entry, for callers that already
@@ -1963,8 +2066,10 @@ impl WasmSimulator {
     /// attached: model boundaries are part of the contract and only the
     /// interpreter path carries them.
     fn step_batch_cortex_m_jit(&mut self, max_cycles: u32) -> Result<u32, AdvanceFailure> {
-        let before = self.machine().total_cycles;
-        {
+        if self.firmware_exit_code.is_some() {
+            return Ok(0);
+        }
+        let report = {
             let Self {
                 machine,
                 jit_browser_cache,
@@ -1993,9 +2098,12 @@ impl WasmSimulator {
                         }
                     },
                 )
-                .map_err(AdvanceFailure::Machine)?;
+                .map_err(AdvanceFailure::Machine)?
+        };
+        if let labwired_core::AdvanceStop::FirmwareExit { code } = report.stop {
+            self.firmware_exit_code = Some(code);
         }
-        Ok((self.machine().total_cycles.saturating_sub(before)).min(u64::from(u32::MAX)) as u32)
+        Ok(report.elapsed_cycles.min(u64::from(u32::MAX)) as u32)
     }
 
     /// Execute one measured batch and return both wall-clock timing and core
@@ -2705,6 +2813,7 @@ mod machine_advance_tests {
             uart_rx_bufs,
             arch,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,

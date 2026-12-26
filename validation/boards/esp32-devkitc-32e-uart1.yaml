@@ -34,3 +34,4 @@ models:
 - crates/core/src/peripherals/timer.rs
 - crates/core/src/peripherals/timer_output.rs
 - crates/core/src/peripherals/uart.rs
+- crates/core/src/peripherals/esp_twai.rs

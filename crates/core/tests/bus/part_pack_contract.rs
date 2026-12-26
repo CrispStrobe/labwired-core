@@ -17,6 +17,7 @@
 
 use labwired_config::{ChipDescriptor, SystemManifest};
 use labwired_core::bus::SystemBus;
+use labwired_core::peripherals::components::declarative_pwm_servo::Servo;
 use labwired_core::peripherals::esp32c3::i2c::Esp32c3I2c;
 use labwired_core::peripherals::i2c::I2cDevice;
 use labwired_core::system::xtensa::{attach_esp32_external_devices, configure_xtensa_esp32};
@@ -128,6 +129,154 @@ fn a_part_the_engine_has_never_seen_attaches_and_answers() {
         bytes,
         vec![0x12, 0x34],
         "a 16-bit big-endian register with reset 0x1234 reads MSB first"
+    );
+}
+
+#[test]
+fn private_pwm_servo_uses_its_signal_role_defaults_and_partial_preset() {
+    let bus = build_bus(
+        r#"
+name: part-pack-servo
+chip: esp32c3
+parts:
+  - schema: labwired.part/v1
+    type: "acme:servo"
+    behavior:
+      primitive: pwm_servo
+      pins: { signal: command_pin }
+      pwm_servo:
+        defaults: { min_us: 750.0, max_us: 1750.0, min_angle: 30.0, max_angle: 90.0, frame_hz: 100.0 }
+        presets:
+          wide_travel: { max_us: 1250.0 }
+external_devices:
+  - id: defaulted
+    type: "acme:servo"
+    connection: gpio
+    config: { command_pin: GPIO4, model: unknown }
+  - id: preset
+    type: "acme:servo"
+    connection: gpio
+    config: { command_pin: GPIO5, model: wide_travel }
+"#,
+    )
+    .unwrap();
+    for (id, pin, angle) in [("defaulted", 4, 45.0), ("preset", 5, 60.0)] {
+        let servo = bus.observed_of::<Servo>().find(|s| s.id() == id).unwrap();
+        assert_eq!(servo.pin(), pin);
+        servo.apply_duty_fraction(0.1);
+        assert_eq!(servo.pulse_us(), 1000.0);
+        assert_eq!(servo.angle_degrees(), angle);
+    }
+}
+
+/// The calibration block is data the pack author must state, not a default to
+/// fall back on: an empty `pwm_servo:` block would otherwise drive the servo
+/// with the engine's built-in 1000–2000 µs range without anyone saying so.
+///
+/// The `PartPack` enum is untagged, so the manifest layer reports "did not
+/// match any variant" rather than the field that was wrong; the named-key
+/// errors are asserted at the typed layer in
+/// `crates/config/tests/pwm_servo_calibration.rs`.
+#[test]
+fn a_pwm_servo_pack_without_calibration_defaults_fails_to_load() {
+    let msg = build_error(
+        r#"
+name: part-pack-servo-missing-defaults
+chip: esp32c3
+parts:
+  - schema: labwired.part/v1
+    type: "acme:servo"
+    behavior:
+      primitive: pwm_servo
+      pins: { signal: command_pin }
+      pwm_servo: {}
+external_devices:
+  - id: bare
+    type: "acme:servo"
+    connection: gpio
+    config: { command_pin: GPIO4 }
+"#,
+        "a pwm_servo pack that declares no calibration must fail the build",
+    );
+    assert!(
+        msg.contains("parts"),
+        "the failure must point at the offending `parts:` entry, got: {msg}"
+    );
+}
+
+/// A misspelled calibration key must not be discarded while the rest of the
+/// block is accepted — that would silently drive the wrong pulse range.
+#[test]
+fn a_pwm_servo_pack_rejects_unknown_calibration_keys() {
+    let msg = build_error(
+        r#"
+name: part-pack-servo-typo
+chip: esp32c3
+parts:
+  - schema: labwired.part/v1
+    type: "acme:servo"
+    behavior:
+      primitive: pwm_servo
+      pins: { signal: command_pin }
+      pwm_servo:
+        defaults: { min_us: 1000.0, max_us: 2000.0, min_angle: 0.0, max_angle: 180.0, frame_hz: 50.0 }
+        presets:
+          narrow: { max_uss: 1200.0 }
+external_devices:
+  - id: typo
+    type: "acme:servo"
+    connection: gpio
+    config: { command_pin: GPIO4, model: narrow }
+"#,
+        "a misspelled calibration key must fail the build, not be ignored",
+    );
+    assert!(
+        msg.contains("parts"),
+        "the failure must point at the offending `parts:` entry, got: {msg}"
+    );
+}
+
+/// A manifest-carried I²C pack exposes its declared SimInput through the same
+/// attachment path as a built-in device.  The register read is the observable
+/// contract: changing the host input must change what firmware reads.
+#[test]
+fn a_private_i2c_pack_stimulus_changes_its_register_value() {
+    const INPUT_PACK: &str = r#"
+schema: labwired.part/v1
+type: "acme:temperature-proxy"
+source: acme-private
+behavior:
+  primitive: i2c_device
+  i2c:
+    default_address: 0x48
+    registers:
+      - { name: TEMP, addr: 0x00, width: 2, endian: be, access: r, source: temperature, encode: { scale: 1024 } }
+metadata:
+  inputs:
+    - { key: temperature, label: Temperature, unit: "°C", min: -55, max: 125, default: 25 }
+"#;
+    let src = manifest_yaml(&[INPUT_PACK], "acme:temperature-proxy");
+    let mut bus = build_bus(&src).expect("a private I²C pack with an input must attach");
+
+    assert!(
+        bus.list_inputs()
+            .iter()
+            .any(|(owner, channel)| owner == "t1" && channel.key == "temperature"),
+        "the attached pack must expose its input under the external-device id"
+    );
+    let default = slave_bytes_at(&mut bus, 0x48, 0x00, 2)
+        .expect("the pack's default register must be readable");
+    assert_eq!(default, vec![0x64, 0x00], "25 °C × 1024 in big-endian form");
+
+    bus.set_input(Some("t1"), "temperature", 40.0)
+        .expect("the declared temperature input must be drivable");
+
+    let bytes = slave_bytes_at(&mut bus, 0x48, 0x00, 2)
+        .expect("the stimulated pack remains attached at its declared address");
+    assert_eq!(bytes, vec![0xA0, 0x00], "40 °C × 1024 in big-endian form");
+    assert_ne!(
+        bytes, default,
+        "the stimulus must change the register value"
     );
 }
 

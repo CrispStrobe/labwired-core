@@ -40,6 +40,18 @@ pub struct GpioPortOffsets {
     pub input: u64,
 }
 
+/// One input/output register bank of a GPIO peripheral. Register bit `n`
+/// represents absolute pad `first_pad + n`, for `n < pad_count`.
+/// Kept on the peripheral capability so routers do not identify silicon by
+/// concrete-type downcasts or by coincident register offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpioRegisterBank {
+    pub first_pad: u8,
+    pub pad_count: u8,
+    pub input: u64,
+    pub output: u64,
+}
+
 /// Routing metadata for one GPIO pad: its [`GpioMode`] plus, when the model can
 /// resolve it, the peripheral signal `func` name (`"I2CEXT0_SDA"`, `"AF4"`, …).
 /// `func` is `None` when the model cannot name the signal — null over a guess.
@@ -4338,6 +4350,13 @@ impl crate::Peripheral for GpioPort {
         self.pad_mode(pin).map(|mode| mode == GpioMode::Output)
     }
 
+    fn gpio_pin_is_released(&self, pin: u8) -> bool {
+        // MODER input disconnects the output driver without clearing ODR.
+        matches!(self.family, GpioFamily::Stm32V2(_))
+            && pin < 16
+            && self.pad_mode(pin) == Some(GpioMode::Input)
+    }
+
     fn gpio_port_offsets(&self) -> Option<GpioPortOffsets> {
         Some(GpioPortOffsets {
             output: self.odr_offset(),
@@ -4357,6 +4376,21 @@ impl crate::Peripheral for GpioPort {
         }
         let reg = self.read_reg(self.odr_offset());
         Some((reg & (1u32 << pin)) != 0)
+    }
+
+    fn read_gpio_latch(&self, pin: u8) -> Option<bool> {
+        if pin >= self.pin_count() {
+            return None;
+        }
+        // Read stored state directly: some families expose pad values at
+        // the output register address, and windows can translate offsets.
+        let latch = match &self.family {
+            GpioFamily::Stm32F1(g) => g.odr,
+            GpioFamily::Stm32V2(g) => g.odr,
+            GpioFamily::Da14(g) => g.out,
+            _ => return None,
+        };
+        Some(latch & (1u32 << pin) != 0)
     }
 
     fn bind_timer_capture_pad(
@@ -5164,6 +5198,24 @@ mod routing_tests {
 mod tests {
     use super::{GpioPort, GpioRegisterLayout};
     use crate::Peripheral;
+
+    #[test]
+    fn gpio_latch_evidence_reads_stored_state_not_the_pad() {
+        let mut stm = GpioPort::new();
+        stm.write_u32(0x0c, 1 << 1).unwrap();
+        assert_eq!(stm.read_gpio_is_output(1), Some(false));
+        assert_eq!(stm.read_gpio_latch(1), Some(true));
+        assert_eq!(stm.read_gpio_latch(16), None);
+
+        let mut da14 = GpioPort::new_with_layout(GpioRegisterLayout::Da14);
+        da14.write_u32(0x04, 1 << 1).unwrap();
+        assert_eq!(da14.read_gpio_output(17), Some(false));
+        assert_eq!(da14.read_gpio_latch(17), Some(true));
+        assert_eq!(
+            GpioPort::new_with_layout(GpioRegisterLayout::Nrf52).read_gpio_latch(1),
+            None
+        );
+    }
 
     /// Read a full 32-bit register via the byte interface.
     fn rd32(g: &GpioPort, off: u64) -> u32 {

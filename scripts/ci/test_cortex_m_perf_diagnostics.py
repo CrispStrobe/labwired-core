@@ -46,6 +46,37 @@ PERF_EVIDENCE_RETENTION = ('          name: cortex-m-perf-evidence\n          re
 RELOCK_E3FA50BB = 'scripts/ci/fixtures/cortex_m_perf_relock_e3fa50bb.json'
 
 
+SYNC_7A608457 = 'scripts/ci/fixtures/cortex_m_perf_successor_7a608457.json'
+
+
+def reverse_7a608457_successor(root):
+    """Check the longer batch sample and new profiles before replaying older controls."""
+    data = (root / SYNC_7A608457).read_bytes()
+    if hashlib.sha256(data).hexdigest() != 'd19b76a3ef55a40518064c6fb5b8ea591e9801dbe7616ffbb88c3ba6bdb3383b':
+        raise AssertionError('7a608457 sync provenance')
+    record = json.loads(data)
+    restored = {}
+    for entry in record['source_transitions']:
+        path = entry['path']
+        current = (root / path).read_text()
+        if hashlib.sha256(current.encode()).hexdigest() != entry['successor_sha256']:
+            raise AssertionError(path)
+        source = current
+        for change in entry['replacements']:
+            if source.count(change['after']) != 1:
+                raise AssertionError(path)
+            source = source.replace(change['after'], change['before'], 1)
+        if hashlib.sha256(source.encode()).hexdigest() != entry['predecessor_sha256']:
+            raise AssertionError(path)
+        if path.endswith('baselines.json'):
+            old = json.loads(source)
+            added = record['added_references']
+            if old.keys() & added.keys() or json.loads(current) != {**old, **added}:
+                raise AssertionError(path)
+        restored[path] = source
+    return restored
+
+
 def reverse_relock_e3fa50bb(root):
     """Reverse the reviewed e3fa50bb stale-baseline re-lock; return predecessor texts.
 
@@ -61,9 +92,9 @@ def reverse_relock_e3fa50bb(root):
         raise AssertionError('reviewed e3fa50bb re-lock fixture')
     if [entry['path'] for entry in record['source_transitions']] != ['scripts/perf/baselines.json']:
         raise AssertionError('reviewed e3fa50bb re-lock fixture')
-    out = {}
+    out = reverse_7a608457_successor(root)
     for entry in record['source_transitions']:
-        current = (root / entry['path']).read_text()
+        current = out[entry['path']]
         if hashlib.sha256(current.encode()).hexdigest() != entry['successor_sha256']:
             raise AssertionError(entry['path'])
         source = current
@@ -103,7 +134,7 @@ def reverse_b2c3e197_successor(root, sources=None):
     if hashlib.sha256(path.read_bytes()).hexdigest() != '3df6f9a136bda1e3639800f36d1ada05fa058b0312c211bdf8e1d7e897642555':
         raise AssertionError('reviewed b2c3e197 successor fixture')
     record = json.loads(path.read_text())
-    out = {}
+    out = dict(sources)
     for entry in record['source_transitions']:
         source = sources.get(entry['path'], (root / entry['path']).read_text())
         if hashlib.sha256(source.encode()).hexdigest() != entry['successor_sha256']:
@@ -697,7 +728,7 @@ class DiagnosticsControls(unittest.TestCase):
                  'scripts/ci/fixtures/cortex_m_perf_successor_7afe07eb.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_f9ad21ad.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_b2c3e197.json',
-                 RELOCK_E3FA50BB)
+                 RELOCK_E3FA50BB, SYNC_7A608457)
         for path in paths:
             target = cold / path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -900,7 +931,7 @@ class DiagnosticsControls(unittest.TestCase):
         self.assertEqual(len(rows), 115)
         self.assertEqual(record['relocked']['rp2040']['step'], {'baseline': 905.9, 'measured': 679.6})
         previous = json.loads(reverse_relock_e3fa50bb(ROOT)['scripts/perf/baselines.json'])
-        current = json.loads((ROOT / 'scripts/perf/baselines.json').read_text())
+        current = json.loads(reverse_7a608457_successor(ROOT)['scripts/perf/baselines.json'])
         for board, modes in current.items():
             for mode, value in modes.items():
                 if (board, mode) in rows:

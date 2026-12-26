@@ -1840,6 +1840,10 @@ impl crate::Bus for SystemBus {
         Self::clock_parking_spi(self, mosi)
     }
 
+    fn clock_parking_spi_on(&mut self, controller: &str, mosi: u8) -> u8 {
+        Self::clock_parking_spi_on(self, controller, mosi)
+    }
+
     fn sync_parking_spi_cs(&mut self) -> bool {
         Self::sync_parking_spi_cs(self)
     }
@@ -1868,9 +1872,9 @@ impl crate::Bus for SystemBus {
 
     fn read_gpio_output_by_label(&self, pin: &str) -> Option<bool> {
         let (addr, bit) = Self::resolve_pin_odr(self, pin)?;
-        let peripheral = self.peripherals.iter().find(|peripheral| {
-            addr >= peripheral.base && addr < peripheral.base + peripheral.size
-        })?;
+        // Canonical routing, not the first window holding `addr`: the
+        // ESP32-S3 `low_mmio` catch-all also spans the GPIO block.
+        let peripheral = &self.peripherals[self.find_peripheral_index(addr)?];
         if peripheral.dev.gpio_routing(bit)?.mode != crate::peripherals::gpio::GpioMode::Output {
             return None;
         }
