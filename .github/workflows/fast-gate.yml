@@ -30,16 +30,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          # Changed validation tests require complete model history.
+          fetch-depth: 0
       - name: Fetch the PR base
         run: |
           set -euo pipefail
           if [ -z "$BASE" ]; then
-            git fetch --no-tags --depth=1 origin main
-            BASE="$(git rev-parse FETCH_HEAD)"
+            BASE="$(git rev-parse origin/main)"
             echo "BASE=$BASE" >> "$GITHUB_ENV"
-          else
-            git fetch --no-tags --depth=1 origin "$BASE"
           fi
           git diff --name-only --no-renames "$BASE" HEAD > "$RUNNER_TEMP/changed.txt"
           echo "$(wc -l < "$RUNNER_TEMP/changed.txt") changed file(s) against $BASE"

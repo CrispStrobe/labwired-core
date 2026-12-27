@@ -54,7 +54,8 @@ build_parts() {
   if ! command -v pio >/dev/null 2>&1; then
     python3 -m venv "$dest/venv"
     "$dest/venv/bin/python" -m pip install --quiet platformio==6.2.0
-    export PATH="$(cd "$dest/venv/bin" && pwd):$PATH"
+    PATH="$(cd "$dest/venv/bin" && pwd):$PATH"
+    export PATH
   fi
   export PLATFORMIO_CORE_DIR="${PLATFORMIO_CORE_DIR:-$(cd "$dest" && pwd)/platformio}"
   export SOURCE_DATE_EPOCH=1700000000

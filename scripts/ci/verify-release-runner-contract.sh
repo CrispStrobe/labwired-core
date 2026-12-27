@@ -264,7 +264,7 @@ python_publish_block=$(awk '
   inside && $0 ~ /^  [[:alnum:]_-]+:$/ { exit }
   inside { print }
 ' "$python_release_workflow")
-require_block_literal "$python_publish_block" "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" 'Python SDK publication rejects manual dispatch, including a tag ref'
+require_block_literal "$python_publish_block" "if: github.repository == 'w1ne/labwired-core' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" 'Python SDK publication rejects manual dispatch, including a tag ref'
 require_block_literal "$python_publish_block" 'needs: [wheels, sdist, linux-arm64-smoke]' 'Python publication waits for the native ARM64 wheel smoke'
 python_arm64_smoke_block=$(awk '
   $0 == "  linux-arm64-smoke:" { inside = 1; next }

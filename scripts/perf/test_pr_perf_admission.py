@@ -67,7 +67,7 @@ class WorkflowControls(unittest.TestCase):
         self.assertIn("pr-workspace-tests-aggregate", fork["jobs"])
         self.assertIn("perf-verdict", workflow("core-perf.yml")["jobs"])
         triggers = ci.get("on", ci.get(True))
-        self.assertIn("schedule", triggers)
+        self.assertEqual(set(triggers), {"workflow_dispatch"})
         self.assertNotIn("pull_request", triggers)
         step = aggregate["steps"][0]
         self.assertEqual(step["env"]["PERF_RESULT"], "${{ needs.pr-performance.result }}")
