@@ -182,6 +182,26 @@ def _configure_cli(monkeypatch, board, flags):
     return path, output
 
 
+def test_report_reuses_one_content_read_per_board_without_date_walks(tmp_path, monkeypatch):
+    board, model = _board_with_capture(tmp_path, monkeypatch)
+    assert gvs.evaluate(board)["newest_model"] == datetime.date(2026, 1, 1)
+    _configure_cli(monkeypatch, board, ["--drift"])
+    monkeypatch.setattr(gvs, "newest_commit_date", lambda _: pytest.fail("unused history walk"))
+    digest = gvs.model_digest
+    calls = []
+
+    def counted(paths):
+        calls.append(paths)
+        return digest(paths)
+
+    monkeypatch.setattr(gvs, "model_digest", counted)
+    assert gvs.main() == 0
+    assert calls == [board["models"]]
+    model.write_bytes(b"changed")
+    assert "source changed since capture" in gvs.render({"boards": [board]})
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("redated", [False, True], ids=["same-date", "squash-redated"])
 @pytest.mark.parametrize("mutated", [False, True], ids=["same-content", "changed-content"])
 def test_capture_digest_tracks_content_not_dates(tmp_path, monkeypatch, redated, mutated):
