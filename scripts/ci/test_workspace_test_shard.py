@@ -163,8 +163,37 @@ def test_ci_scripts_also_run_on_python_313_with_the_same_files():
                 if step.get("name") == "Perf gate — every chip covered or waived")
     mine = next(step["run"] for step in leg["steps"] if step.get("name") == "CI-script tests on Python 3.13")
     # Same test files and commands as the 3.12 gate, so the legs cannot drift.
+    assert "test_prepare_rv1103_modules.py" in files(gate)
     assert files(gate) and files(gate) == files(mine)
     assert "|| true" not in mine and "continue-on-error" not in leg
+
+
+@pytest.mark.parametrize("changed, expected", [
+    ("scripts/prepare-rv1103-modules.py", "run=true"),
+    ("validation/test_registry_dir.py", "run=true"),
+    ("examples/nrf52840-secure-boot-lab/test_make_packages.py", "run=true"),
+    ("docs/README.md", "run=false"),
+])
+def test_py313_scope_handles_large_diffs_and_git_failure(tmp_path, changed, expected):
+    steps = core_workflow_jobs()["pr-ci-scripts-py313"]["steps"]
+    scope = next(step["run"] for step in steps if step.get("id") == "scope")
+    output = tmp_path / "output"
+    # Match the first line with more than a pipe buffer still to write.
+    fake_git = """
+    git() {
+        if [ "$BASE" = missing ]; then return 42; fi
+        printf '%s\\n' "$CHANGED"
+        printf 'docs/page-%06d.md\\n' {1..20000}
+    }
+    """
+    cmd = ["bash", "-eo", "pipefail", "-c", fake_git + scope]
+    env = dict(os.environ, GITHUB_OUTPUT=str(output), CHANGED=changed, BASE="base")
+    subprocess.run(cmd, env=env, check=True, capture_output=True)
+    assert output.read_text().splitlines() == [expected]
+    output.unlink()
+    result = subprocess.run(cmd, env=dict(env, BASE="missing"), capture_output=True)
+    assert result.returncode == 42
+    assert not output.exists()
 
 
 def test_workspace_cross_compiler_does_not_pull_unused_cxx_archives():

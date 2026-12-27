@@ -672,6 +672,7 @@ jobs:
             validation/test_bus_proof_matrix.py \
             validation/test_registry_dir.py
           python3 -m unittest discover -s scripts/tests -p test_cli_release_tag.py
+          python3 -m unittest discover -s scripts/tests -p test_prepare_rv1103_modules.py
           python3 -m unittest discover -s examples/nrf52840-secure-boot-lab -p test_make_packages.py
 
       - name: Rerun-on-runner-loss classifier unit tests
@@ -1314,8 +1315,12 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          set -euo pipefail
           if [ -z "$BASE" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if git diff --name-only "$BASE"...HEAD | grep -qE '^(scripts/|validation/matrix_lib/|\.github/workflows/core-ci\.yml$)'; then
+          # Let Git finish before matching. An early grep exit can give Git
+          # SIGPIPE on large diffs, and a bad base must fail the step.
+          changed="$(git diff --name-only "$BASE"...HEAD)"
+          if grep -Eq '^(scripts/|validation/|examples/nrf52840-secure-boot-lab/|\.github/workflows/core-ci\.yml$)' <<< "$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1359,6 +1364,7 @@ jobs:
             validation/test_bus_proof_matrix.py \
             validation/test_registry_dir.py
           python3 -m unittest discover -s scripts/tests -p test_cli_release_tag.py
+          python3 -m unittest discover -s scripts/tests -p test_prepare_rv1103_modules.py
           python3 -m unittest discover -s examples/nrf52840-secure-boot-lab -p test_make_packages.py
 
   pr-gate-warm:
