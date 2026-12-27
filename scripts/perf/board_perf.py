@@ -696,15 +696,13 @@ class ModeNotTakenError(RuntimeError):
 
 def discover_chips() -> dict[str, dict]:
     """Every modelled chip descriptor, by board id (the file stem)."""
-    # Resolve once per scan. Keep safe tag handling on hosts without LibYAML.
-    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     chips: dict[str, dict] = {}
     for path in sorted(CHIP_DIR.glob("*.yaml")):
         if path.name.endswith("-system.yaml"):
             continue
         if path.stem.startswith(CHIP_EXCLUDE_PREFIX):
             continue
-        chips[path.stem] = yaml.load(path.read_text(), Loader=loader) or {}
+        chips[path.stem] = yaml.safe_load(path.read_text()) or {}
     return chips
 
 
