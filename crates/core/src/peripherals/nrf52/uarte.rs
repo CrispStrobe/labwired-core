@@ -555,10 +555,6 @@ impl Peripheral for Nrf52Uarte {
     /// already raised, STOPTX, a legacy TXD write) and drop it again when
     /// firmware clears the event; the EasyDMA completion paths pend it
     /// through `on_event` / the bus-tick reconcile.
-    fn reads_can_deassert_irq(&self) -> bool {
-        self.enable == ENABLE_UART_LEGACY
-    }
-
     fn irq_line_level(&self) -> Option<bool> {
         Some(self.irq_asserted())
     }

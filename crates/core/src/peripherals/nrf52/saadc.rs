@@ -202,42 +202,6 @@ impl Default for Nrf52Saadc {
     }
 }
 
-impl Default for Nrf52Saadc {
-    fn default() -> Self {
-        let mut ch = [0; 32];
-        for slot in ch.chunks_exact_mut(4) {
-            slot[3] = 0x7fff_8000; // CH[n].LIMIT: full signed 16-bit range.
-        }
-        Self {
-            events_started: 0,
-            events_end: 0,
-            events_done: 0,
-            events_resultdone: 0,
-            events_calibratedone: 0,
-            events_stopped: 0,
-            inten: 0,
-            status: 0,
-            enable: 0,
-            // nRF52833 PS, RESOLUTION reset = 1 (10 bits).
-            resolution: 1,
-            oversample: 0,
-            samplerate: 0,
-            result_ptr: 0,
-            result_maxcnt: 0,
-            result_amount: 0,
-            active_ptr: 0,
-            active_maxcnt: 0,
-            generation: 0,
-            events_ch: [0; 16],
-            ch,
-            armed: false,
-            scheduled: false,
-            pending: PENDING_NONE,
-            inputs_mv: [None; 8],
-        }
-    }
-}
-
 impl Nrf52Saadc {
     pub fn new() -> Self {
         Self::default()
