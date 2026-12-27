@@ -11,6 +11,9 @@ on:
       - 'scripts/ci/build_samd_native_game.py'
       - 'validation/samd-native-profile/**'
       - '.github/workflows/samd-native-game-cli.yml'
+concurrency:
+  group: samd-native-game-cli-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

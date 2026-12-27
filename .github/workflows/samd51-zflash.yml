@@ -10,6 +10,9 @@ on:
       - 'crates/core/tests/samd/samd51_zflash_guest.rs'
       - 'scripts/samd51-zflash/**'
       - '.github/workflows/samd51-zflash.yml'
+concurrency:
+  group: samd51-zflash-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
