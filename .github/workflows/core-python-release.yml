@@ -29,7 +29,8 @@ permissions:
 
 concurrency:
   group: core-python-release-${{ github.ref }}
-  cancel-in-progress: false
+  # Supersede PR revisions only. Preserve manual runs and release tags.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # A release tag must name the workspace version. Check that before the

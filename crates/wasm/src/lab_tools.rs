@@ -721,7 +721,7 @@ impl WasmSimulator {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     //! The browser entry points, driven natively on the committed nRF54L15
     //! smart-ring probe (a Cortex-M33 image with DWARF that prints four I²C
     //! WHO_AM_I answers and "probe done" inside 20 000 cycles).
@@ -733,7 +733,7 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
-    fn ring() -> WasmSimulator {
+    pub(crate) fn ring() -> WasmSimulator {
         let sys = root().join("examples/nrf54l15-smart-ring/system.yaml");
         let system_yaml = std::fs::read_to_string(&sys).unwrap();
         let manifest: labwired_config::SystemManifest = serde_yaml::from_str(&system_yaml).unwrap();

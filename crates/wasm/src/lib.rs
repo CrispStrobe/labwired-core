@@ -2860,6 +2860,18 @@ mod machine_advance_tests {
         wrap_test_machine(cpu, bus, MachineFamily::RiscV)
     }
 
+    #[test]
+    fn binary_snapshot_rewinds_a_stopped_riscv_machine() {
+        let mut sim = riscv_simulator();
+        let before = sim.take_runtime_snapshot().unwrap();
+        sim.step_single().unwrap();
+        assert_eq!(sim.get_pc().unwrap(), 4);
+        sim.firmware_exit_code = Some(42);
+        sim.apply_runtime_snapshot(&before).unwrap();
+        assert_eq!(sim.firmware_exit_code().unwrap(), None);
+        assert_eq!(sim.get_pc().unwrap(), 0);
+    }
+
     fn xtensa_simulator() -> WasmSimulator {
         let mut bus = SystemBus::new();
         let mut cpu = labwired_core::cpu::XtensaLx7::new();

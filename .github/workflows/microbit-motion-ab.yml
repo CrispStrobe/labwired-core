@@ -20,7 +20,8 @@ permissions:
   contents: read
 concurrency:
   group: microbit-motion-ab-${{ github.ref }}
-  cancel-in-progress: false
+  # Supersede PR revisions only. Preserve manual runs and release tags.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   compare:
     runs-on: ubuntu-24.04

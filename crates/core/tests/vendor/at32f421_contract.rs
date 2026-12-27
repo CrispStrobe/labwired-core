@@ -513,8 +513,9 @@ fn adc_sequence_mode_moves_every_conversion_through_dma_channel1() {
         0,
         "ch1 FDTF"
     );
+    let occe = 1 << 1;
     assert_eq!(
-        m.bus.read_u32(0x40012400).unwrap() & (1 << 1),
+        m.bus.read_u32(0x40012400).unwrap() & occe,
         0,
         "the final DMA ODT read acknowledges group-end OCCE"
     );

@@ -144,6 +144,16 @@ impl Peripheral for Nrf51Adc {
         true
     }
 
+    // Only an MMIO START can arm a conversion. Refresh the walk after
+    // writes and again when tick consumes that single pending sample.
+    fn legacy_tick_active(&self) -> bool {
+        self.pending_config.is_some()
+    }
+
+    fn legacy_tick_dynamic(&self) -> bool {
+        true
+    }
+
     fn tick(&mut self) -> PeripheralTickResult {
         let Some(config) = self.pending_config.take() else {
             return PeripheralTickResult::default();
@@ -163,6 +173,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mmio_start_rearms_an_idle_adc_on_the_bus() {
+        use crate::bus::{Bus, SystemBus};
+        const BASE: u64 = 0x4000_7000;
+        let mut bus = SystemBus::empty();
+        bus.add_peripheral("adc", BASE, 0x1000, None, Box::new(Nrf51Adc::default()));
+        bus.recompute_walk_deletable();
+        bus.write_u32(BASE + ENABLE, 1).unwrap();
+        for _ in 0..2 {
+            assert!(bus.derive_walk_deletable());
+            bus.write_u32(BASE + START, 1).unwrap();
+            assert!(!bus.derive_walk_deletable());
+            assert_eq!(bus.read_u32(BASE + BUSY).unwrap(), 1);
+            bus.tick_peripherals();
+            assert_eq!(bus.read_u32(BASE + END).unwrap(), 1);
+            assert_eq!(bus.read_u32(BASE + BUSY).unwrap(), 0);
+            bus.write_u32(BASE + END, 0).unwrap();
+        }
+    }
+
+    #[test]
     fn nrf51_adc_starts_stops_and_reports_the_configured_resolution() {
         let mut adc = Nrf51Adc::default();
         assert_eq!(adc.read_u32(CONFIG).unwrap(), CONFIG_RESET);
@@ -178,14 +208,20 @@ mod tests {
         adc.write_u32(CONFIG, 0x8000 | (2 << 2) | 2).unwrap();
         adc.write_u32(START, 1).unwrap();
         assert_eq!(adc.read_u32(BUSY).unwrap(), 1);
+        assert!(adc.legacy_tick_active());
         adc.write_u32(STOP, 1).unwrap();
+        assert!(!adc.legacy_tick_active());
         assert!(adc.tick().fired_events.is_empty());
         assert_eq!(adc.read_u32(BUSY).unwrap(), 0);
 
         for (fields, code) in [(0, 255), ((1 << 2) | 1, 511), ((2 << 2) | 2, 512)] {
             adc.write_u32(CONFIG, 0x8000 | fields).unwrap();
             adc.write_u32(START, 1).unwrap();
-            assert!(adc.tick().irq);
+            assert!(adc.legacy_tick_active());
+            let result = adc.tick();
+            assert!(result.irq);
+            assert_eq!(result.fired_events, vec![END as u32]);
+            assert!(!adc.legacy_tick_active());
             assert_eq!(adc.irq_line_level(), Some(true));
             assert_eq!(adc.read_u32(RESULT).unwrap(), code);
             adc.write_u32(END, 0).unwrap();

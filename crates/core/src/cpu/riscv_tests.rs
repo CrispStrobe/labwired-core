@@ -1403,6 +1403,24 @@ fn riscv_extra_mem_fetch_window_sees_self_modifying_store() {
         let off = i * 4;
         iram.data[off..off + 4].copy_from_slice(&w.to_le_bytes());
     }
+    // The store and its target can be decoded together. Invalidation
+    // must discard the unretired suffix even within a single batch.
+    let mut cached_bus = SystemBus::new();
+    let mut cached_iram = LinearMemory::new(0x100, IRAM as u64);
+    cached_iram.data.copy_from_slice(&iram.data);
+    cached_iram.data[24..28].copy_from_slice(&0x0010_0073u32.to_le_bytes()); // EBREAK ends decode
+    cached_bus.extra_mem.push(cached_iram);
+    let mut cached = RiscV::new();
+    cached.pc = IRAM;
+    assert_eq!(
+        cached
+            .try_step_cached_blocks(&mut cached_bus, 6, false, 0, 0, false)
+            .unwrap(),
+        6
+    );
+    assert_eq!(cached.pc, IRAM + 24);
+    assert_eq!(cached.read_reg(7), 1);
+
     bus.extra_mem.push(iram);
 
     let mut cpu = RiscV::new();

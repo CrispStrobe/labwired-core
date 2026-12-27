@@ -142,6 +142,14 @@ impl Rv32BlockCache {
         }
     }
 
+    /// During execution a store may clear the arena. Only the outer
+    /// dispatch loop compiles blocks, so no slot can be reused mid-block.
+    #[inline]
+    pub(super) fn step_at(&self, meta: CachedBlockMeta, index: usize) -> Option<DecodedStep> {
+        debug_assert!(index < meta.len);
+        self.arena.get(meta.start + index).copied()
+    }
+
     /// Borrow the pre-decoded instruction slice for a validated [`CachedBlockMeta`].
     #[inline]
     pub fn steps(&self, meta: CachedBlockMeta) -> &[DecodedStep] {

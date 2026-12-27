@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn extended_exit_stops_wasm_stepping_across_calls() {
-        let mut sim = arm_with(&[
+        let code: &[u16] = &[
             0x2020, // movs r0, #SYS_EXIT_EXTENDED
             0xA102, // adr r1, exit_block
             0xBEAB, // bkpt #0xab
@@ -202,16 +202,25 @@ mod tests {
             B_SELF, 0xBF00, // align exit_block to four bytes
             0x0026, 0x0002, // ADP_Stopped_ApplicationExit
             42, 0,
-        ]);
-        let before = sim.take_runtime_snapshot().unwrap();
+        ];
+        // Cortex-M rewinds through the browser journal. Use a reconstructible
+        // machine and journal the debugger writes that install this program.
+        let mut sim = crate::lab_tools::tests::ring();
+        let base = 0x2000_0000;
+        let bytes: Vec<_> = code.iter().flat_map(|hw| hw.to_le_bytes()).collect();
+        sim.write_memory(base, &bytes).unwrap();
+        sim.set_register(15, base).unwrap();
+        sim.set_register(2, 0).unwrap();
+        let before: serde_json::Value =
+            serde_json::from_str(&sim.snapshot_save_s(None).unwrap()).unwrap();
         assert_eq!(sim.firmware_exit_code().unwrap(), None);
         assert!(sim.step_batch(1000).unwrap() > 0);
         assert_eq!(sim.firmware_exit_code().unwrap(), Some(42));
-        assert_eq!(sim.get_pc().unwrap(), 6);
+        assert_eq!(sim.get_pc().unwrap(), base + 6);
         assert_eq!(sim.step_batch(1000).unwrap(), 0);
         sim.step_single().unwrap();
         sim.step(1000).unwrap();
-        assert_eq!(sim.get_pc().unwrap(), 6);
+        assert_eq!(sim.get_pc().unwrap(), base + 6);
         assert_eq!(sim.get_register(2).unwrap(), 0);
         // A stopped guest must not enter the browser compiler or charge
         // another scheduling quantum through the shared co-simulation path.
@@ -235,14 +244,15 @@ mod tests {
         assert_eq!(report.elapsed_cycles, 0);
         assert_eq!(report.cpu_batches, 0);
         assert_eq!(sim.machine().total_cycles, stopped_at);
-        assert_eq!(sim.get_pc().unwrap(), 6);
+        assert_eq!(sim.get_pc().unwrap(), base + 6);
 
-        sim.apply_runtime_snapshot(&before).unwrap();
+        sim.snapshot_restore_s(before["id"].as_u64().unwrap() as u32)
+            .unwrap();
         assert_eq!(sim.firmware_exit_code().unwrap(), None);
-        assert_eq!(sim.get_pc().unwrap(), 0);
+        assert_eq!(sim.get_pc().unwrap(), base);
         sim.step(3).unwrap();
         assert_eq!(sim.firmware_exit_code().unwrap(), Some(42));
-        assert_eq!(sim.get_pc().unwrap(), 6);
+        assert_eq!(sim.get_pc().unwrap(), base + 6);
     }
 
     #[test]

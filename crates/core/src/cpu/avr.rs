@@ -3955,13 +3955,22 @@ impl Cpu for Avr {
             && self.t2_prescaler() == 0
             && !self.t16.any_running();
         let irq_takeable = self.flag_i() && self.pending_irq != 0;
-        // A sleeping core, or pads that must be sampled at every boundary for
-        // INT/PCINT, keep the one-instruction path.
+        // An edge can vector in the middle of the loop with I set. With
+        // I clear we can still fold arithmetic if we sample every boundary.
+        let sample_pads = self.ext_watch != 0 || self.t16.icp_watch != 0;
+        // Sleeping cores keep the one-instruction path.
         // So does an attached USB device: its frames come on cycle deadlines.
         let irq_takeable = irq_takeable
             || self.sleeping
-            || self.ext_watch != 0
-            || self.t16.icp_watch != 0
+            || (sample_pads
+                && (self.flag_i()
+                    || self.pending_irq != 0
+                    || self.is_avrxt()
+                    || push_tap.is_some()
+                    || bus.batch_stop_armed()
+                    || self.eeprom.irq_watched()
+                    || self.ucsr0b & UCSRB_RXCIE != 0
+                    || self.oc != oc_pins::OcState::default()))
             || self.usb.active();
         // So do a timed ADC conversion, SPI transfer or busy USART.
         let irq_takeable = irq_takeable
@@ -3986,9 +3995,27 @@ impl Cpu for Avr {
                 if let Some(tap) = &push_tap {
                     tap.set_clock(tap.clock() + (self.cycles - cycles_before));
                 }
-                // The default batch loop publishes one simulated instruction
-                // per retired AVR instruction. This loop performs no bus read,
-                // so one equivalent accumulated update is sufficient.
+                // INC and RJMP cannot change I, I/O or the stopped counters.
+                // Neither sampler uses PC, Rd or arithmetic flags. Keep the
+                // original read order, edge latches and per-read bus clock.
+                if sample_pads {
+                    self.irq_shadow = false;
+                    self.pin_sample = None;
+                    for _ in 0..retired {
+                        if self.ext_watch != 0 {
+                            self.sample_ext_pins(bus);
+                        }
+                        if self.t16.icp_watch != 0 {
+                            self.sample_mega_icp(bus);
+                        }
+                        crate::advance_batch_cycle(
+                            bus,
+                            u64::from(config.peripheral_tick_interval > 1),
+                        );
+                    }
+                    return Ok(retired);
+                }
+                // Without pad reads a single accumulated update suffices.
                 crate::advance_batch_cycle(
                     bus,
                     u64::from(config.peripheral_tick_interval > 1) * u64::from(retired),
@@ -4230,6 +4257,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn inc_rjmp_keeps_both_capture_inputs_live_with_interrupts_masked() {
+        let cfg = SimulationConfig {
+            batch_mode_enabled: true,
+            ..Default::default()
+        };
+        let mut fast = Avr::new_model(AvrModel::Atmega1284p);
+        let mut reference = Avr::new_model(AvrModel::Atmega1284p);
+        for cpu in [&mut fast, &mut reference] {
+            cpu.load_words(2, &[0x9523, 0xCFFE]);
+            cpu.pc = 2;
+        }
+        let mut bus = MockBus::new();
+        for level in [0xff, 0, 0xff] {
+            for pin in [AVR_PINB, AVR_PIND] {
+                bus.write_u8(AVR_IO_MIRROR_BASE + u64::from(pin), level)
+                    .unwrap();
+            }
+            assert_eq!(fast.step_batch(&mut bus, &[], &cfg, 17).unwrap(), 17);
+            crate::default_step_batch(&mut reference, &mut bus, &[], &cfg, 17).unwrap();
+            assert_eq!(fast.ext_last, reference.ext_last);
+            assert_eq!(fast.pending_irq, reference.pending_irq);
+            for addr in [0x36, 0x38] {
+                assert_eq!(
+                    fast.data_read(addr, &bus).unwrap(),
+                    reference.data_read(addr, &bus).unwrap()
+                );
+            }
+            assert_eq!(
+                (fast.pc, fast.cycles, fast.sreg, fast.r),
+                (reference.pc, reference.cycles, reference.sreg, reference.r)
+            );
+        }
+        assert_ne!(fast.data_read(0x38, &bus).unwrap() & 0x20, 0);
     }
 
     #[test]

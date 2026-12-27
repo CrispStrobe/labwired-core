@@ -1974,13 +1974,16 @@ impl RiscV {
             if remaining == 0 {
                 break;
             }
-            if exact_clock {
-                if let Some(dl) = pending_schedule_deadline(bus) {
-                    let now = batch_start.wrapping_add(u64::from(already_retired + total_retired));
-                    if dl <= now {
-                        break;
-                    }
-                }
+            // Block lookup and decode only inspect code. No guest operation
+            // can enqueue an event between the entry and end-of-block checks.
+            let deadline = if exact_clock {
+                pending_schedule_deadline(bus)
+            } else {
+                None
+            };
+            let now = batch_start.wrapping_add(u64::from(already_retired + total_retired));
+            if deadline.is_some_and(|dl| dl <= now) {
+                break;
             }
 
             let pc = self.pc;
@@ -2041,13 +2044,8 @@ impl RiscV {
             if self.block_would_cross_irq(bus, block_len) {
                 break;
             }
-            if exact_clock {
-                if let Some(dl) = pending_schedule_deadline(bus) {
-                    let now = batch_start.wrapping_add(u64::from(already_retired + total_retired));
-                    if dl < now.saturating_add(u64::from(block_len)) {
-                        break;
-                    }
-                }
+            if deadline.is_some_and(|dl| dl < now.saturating_add(u64::from(block_len))) {
+                break;
             }
 
             // Idle fast-forward recognizes a SYSTIMER busy-poll at its
@@ -2064,16 +2062,6 @@ impl RiscV {
             let has_store = (meta.flags & FLAG_HAS_STORE) != 0;
             let is_self_loop = (meta.flags & FLAG_SELF_LOOP) != 0;
 
-            // Temporarily move `block_cache` out or copy the tiny block slice
-            // (<= 32 steps) onto the stack so `self` is free for `load`/`store`.
-            let mut local_steps = [super::riscv_block_cache::DecodedStep {
-                inst: Instruction::Fence,
-                pc: 0,
-                next_pc: 0,
-            }; MAX_BLOCK_LEN];
-            local_steps[..meta.len].copy_from_slice(self.block_cache.steps(meta));
-            let steps = &local_steps[..meta.len];
-
             // Self-loop tight execution (from `mikroverk/esp32sim` EX265):
             // repeat the decoded block without re-indexing the cache table
             // while it jumps back to `meta.tag_pc`, budget permits, and no
@@ -2082,7 +2070,16 @@ impl RiscV {
             loop {
                 let mut next_pc = meta.tag_pc;
                 let mut broke_early = false;
-                for (idx, step) in steps.iter().enumerate() {
+                for idx in 0..meta.len {
+                    // Copy only the instruction we are about to execute. If
+                    // a store invalidated writable code, resume at its successor
+                    // with a fresh decode and charge only the retired prefix.
+                    let Some(step) = self.block_cache.step_at(meta, idx) else {
+                        self.pc = next_pc;
+                        streak_retired += idx as u32;
+                        broke_early = true;
+                        break;
+                    };
                     self.pc = step.pc;
                     next_pc = step.next_pc;
 
