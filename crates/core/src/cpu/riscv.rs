@@ -3531,6 +3531,9 @@ impl Cpu for RiscV {
         if self.halted {
             return Ok(max_count);
         }
+        // Exact windows must return immediately after a watched store or
+        // device access. Compiled and folded blocks cannot stop mid-block.
+        let stop_armed = bus.batch_stop_armed();
         // ── Chunk H JIT fast-path ─────────────────────────────────────────
         // When the RV32IMC wasm-JIT is opted in AND nothing needs
         // per-instruction visibility, drive this batch through the JIT
@@ -3547,6 +3550,7 @@ impl Cpu for RiscV {
         {
             self.jit_enabled = config.riscv_jit_enabled;
             if self.jit_enabled
+                && !stop_armed
                 && max_count > 1
                 && !self.triggers.armed()
                 && self.jit_gate_allows(bus, observers)
@@ -3586,7 +3590,8 @@ impl Cpu for RiscV {
         #[allow(unused_mut)]
         let mut limit = max_count;
         let mut i = 0u32;
-        if config.decode_cache_enabled
+        if !stop_armed
+            && config.decode_cache_enabled
             && observers.is_empty()
             && tap.is_none()
             && !self.interpret_only()
@@ -3622,8 +3627,13 @@ impl Cpu for RiscV {
         // at most three instructions and retry as each following PC comes into
         // view. Once the loop head is reached the fast path consumes the rest
         // of the batch; non-poll code pays only three cold decode probes.
-        let mut masked_poll_probes = if self.interpret_only() { 0 } else { 3u8 };
-        let block_cache_ok = config.decode_cache_enabled
+        let mut masked_poll_probes = if stop_armed || self.interpret_only() {
+            0
+        } else {
+            3u8
+        };
+        let block_cache_ok = !stop_armed
+            && config.decode_cache_enabled
             && observers.is_empty()
             && tap.is_none()
             && !self.interpret_only();
@@ -3674,6 +3684,9 @@ impl Cpu for RiscV {
             }
             self.step(bus, observers, config)?;
             i += 1;
+            if stop_armed && bus.batch_stop_hit() {
+                return Ok(i);
+            }
             if config.idle_fast_forward_enabled
                 && (self.idle_fast_forward_budget(bus).is_some() || self.poll_loop_anchor_ready())
             {

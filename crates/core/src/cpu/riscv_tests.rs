@@ -749,6 +749,29 @@ fn c3_update_poll_fixture() -> (RiscV, SystemBus) {
     (cpu, bus)
 }
 
+#[test]
+fn exact_rv32_window_stops_at_the_timer_write_with_and_without_metrics() {
+    for observed in [false, true] {
+        let (mut cpu, mut bus) = c3_update_poll_fixture();
+        let metrics = std::sync::Arc::new(crate::metrics::PerformanceMetrics::new());
+        let mut observers: Vec<std::sync::Arc<dyn crate::SimulationObserver>> = Vec::new();
+        if observed {
+            observers.push(metrics.clone());
+        }
+        let cfg = crate::SimulationConfig {
+            peripheral_tick_interval: 64,
+            decode_cache_enabled: true,
+            ..Default::default()
+        };
+        bus.batch_stop.arm(&[]);
+        let retired = cpu.step_batch(&mut bus, &observers, &cfg, 64).unwrap();
+        assert!(bus.batch_stop.disarm());
+        assert_eq!(retired, 1);
+        assert_eq!(cpu.pc, 4);
+        assert_eq!(metrics.get_instructions(), u64::from(observed));
+    }
+}
+
 fn c3_update_poll_lockstep(cpu: &mut RiscV, bus: &mut SystemBus, cycles: u64) {
     let start = bus.current_cycle;
     for i in 0..cycles {

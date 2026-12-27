@@ -2117,6 +2117,8 @@ jobs:
           scripts/ci/cargo-test-nonvacuous.sh --release
           -p labwired-cli --test tier1_s3_batched_parity -- --nocapture
 
+  # Include the shards on ready, same-repository upstream syncs so adding
+  # a label need not start a second Core CI and throughput measurement.
   # Pull requests retain the workspace ratchet. On manual dispatch, select
   # `run_workspace_shards` to run these shards instead of `core-full`.
   pr-workspace-tests:
@@ -2124,7 +2126,11 @@ jobs:
     name: pr-workspace-tests (shard ${{ matrix.shard }})
     if: >
       (github.event_name == 'pull_request' &&
-       (contains(github.event.pull_request.labels.*.name, 'ci:full') ||
+       ((github.repository == 'CrispStrobe/labwired-core' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         !github.event.pull_request.draft &&
+         (startsWith(github.head_ref, 'merge/upstream-') || startsWith(github.head_ref, 'up/'))) ||
+        contains(github.event.pull_request.labels.*.name, 'ci:full') ||
         contains(github.event.pull_request.labels.*.name, 'ci:workspace')) &&
        (github.event.action != 'labeled' || github.event.label.name == 'ci:full' || github.event.label.name == 'ci:workspace')) ||
       (github.event_name == 'workflow_dispatch' && inputs.run_workspace_shards == true)
@@ -2312,7 +2318,11 @@ jobs:
     if: >
       always() &&
       ((github.event_name == 'pull_request' &&
-       (contains(github.event.pull_request.labels.*.name, 'ci:full') ||
+       ((github.repository == 'CrispStrobe/labwired-core' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         !github.event.pull_request.draft &&
+         (startsWith(github.head_ref, 'merge/upstream-') || startsWith(github.head_ref, 'up/'))) ||
+        contains(github.event.pull_request.labels.*.name, 'ci:full') ||
         contains(github.event.pull_request.labels.*.name, 'ci:workspace')) &&
        (github.event.action != 'labeled' || github.event.label.name == 'ci:full' || github.event.label.name == 'ci:workspace')) ||
        (github.event_name == 'workflow_dispatch' && inputs.run_workspace_shards == true))

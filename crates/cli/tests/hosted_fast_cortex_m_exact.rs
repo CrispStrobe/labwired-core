@@ -43,8 +43,8 @@ fn run(
         &script,
         format!(
             "schema_version: \"1.0\"\ninputs:\n  firmware: \"{}\"\n  system: \"{}\"\nlimits:\n  max_steps: 50000000\n  max_cycles: {cycles}\n",
-            root.join("tests/fixtures/tier1").join(fixture).display(),
-            root.join("configs/systems").join(system).display(),
+            root.join(fixture).display(),
+            root.join(system).display(),
         ),
     )
     .unwrap();
@@ -86,6 +86,8 @@ fn the_cortex_m_fast_path_reports_the_same_run() {
         ("rp2040.elf", "rp2040-pico.yaml"),
     ] {
         let name = fixture.trim_end_matches(".elf");
+        let fixture = &format!("tests/fixtures/tier1/{fixture}");
+        let system = &format!("configs/systems/{system}");
         let (fast, fast_err, fast_uart) = run(name, fixture, system, 4_000_000, true);
         let (slow, slow_err, slow_uart) =
             run(&format!("{name}-ref"), fixture, system, 4_000_000, false);
@@ -109,4 +111,36 @@ fn the_cortex_m_fast_path_reports_the_same_run() {
             "{name}: result.json differs"
         );
     }
+}
+
+/// Keep the same observer on both arms so even the retirement counters
+/// must match. The JIT build has its own two-arm differential.
+#[cfg(not(feature = "jit-core"))]
+#[test]
+fn observed_rv32_windows_match_instruction_ticks() {
+    let run_c3 = |name, fast| {
+        run(
+            name,
+            "tests/fixtures/rtf/c3_i2c_uart/firmware.elf",
+            "tests/fixtures/rtf/c3_i2c_uart/system.yaml",
+            5_000_000,
+            fast,
+        )
+    };
+    let (fast, stderr, uart) = run_c3("rv32", true);
+    let (reference, slow_stderr, slow_uart) = run_c3("rv32-ref", false);
+    assert_eq!(
+        stderr.contains("hosted fast path"),
+        labwired_core::cycle_clock::event_scheduler_enabled(),
+        "{stderr}"
+    );
+    assert!(!slow_stderr.contains("hosted fast path"));
+    assert_eq!(reference["stop_reason"], "max_cycles");
+    assert_eq!(reference["cycles"], 5_000_000);
+    assert!(reference["instructions"].as_u64().unwrap() > 0);
+    for field in ["instructions", "cycles", "steps_executed"] {
+        assert_eq!(fast[field], reference[field], "{field}");
+    }
+    assert_eq!(uart, slow_uart);
+    assert_eq!(observable(fast), observable(reference));
 }

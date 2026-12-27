@@ -650,6 +650,23 @@ def test_expensive_pr_workers_wait_for_source_gate():
         assert "always()" in jobs[aggregate]["if"]
 
 
+def test_owned_sync_runs_workspace_and_aggregate_together():
+    jobs = core_workflow_jobs()
+    shards = " ".join(jobs["pr-workspace-tests"]["if"].split())
+    verdict = " ".join(jobs["pr-workspace-tests-aggregate"]["if"].split())
+    assert verdict == f"always() && ({shards})"
+    assert "github.repository == 'CrispStrobe/labwired-core'" in shards
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in shards
+    assert "!github.event.pull_request.draft" in shards
+    for prefix in ("merge/upstream-", "up/"):
+        assert f"startsWith(github.head_ref, '{prefix}')" in shards
+    for label in ("ci:full", "ci:workspace"):
+        assert f"contains(github.event.pull_request.labels.*.name, '{label}')" in shards
+        assert f"github.event.label.name == '{label}'" in shards
+    assert "github.event.action != 'labeled'" in shards
+    assert "github.event_name == 'workflow_dispatch' && inputs.run_workspace_shards == true" in shards
+
+
 def test_fork_events_preserve_checks_without_inherited_timers():
     directory = Path(__file__).resolve().parents[2] / ".github/workflows"
     for path in directory.iterdir():

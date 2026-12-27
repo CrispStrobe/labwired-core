@@ -435,6 +435,12 @@ impl Peripheral for Nrf52Gpiote {
         true
     }
 
+    fn hosted_gpio_edges_scheduled(&self) -> bool {
+        // Only a wired GPIOTE has a GPIO register map. The write and
+        // external-drive hooks latch IN events and schedule delay-zero work.
+        self.port_latches[0].is_some() && self.uses_scheduler()
+    }
+
     fn observe_gpio_change(&mut self, changes: &[(u8, u8, u8)]) -> bool {
         let latched_before = self.pending_in_events.len();
         for &(port, pin, new_level) in changes {

@@ -247,14 +247,21 @@ impl SystemBus {
 
     /// Whether the hosted CLI may widen its instruction window.
     ///
-    /// Event-driven GPIO hooks permit the bus's walk-free tick, but that does
-    /// not qualify a complete hosted execution loop for wider windows. Keep
-    /// GPIO edge consumers and Nordic ports on the established instruction-sized
-    /// hosted windows independently of the bus-level batching permission.
+    /// Keep bare Nordic ports and unqualified edge consumers on single
+    /// instructions. With observers, every consumer must provide exact
+    /// delivery, including on buses with more than one edge consumer.
     pub fn hosted_tick_window_is_trivial(&self) -> bool {
-        self.per_cycle_tick_is_trivial()
-            && !self.gpio_edge_observers
-            && self.find_peripheral_index_by_name("gpio0").is_none()
+        if !self.per_cycle_tick_is_trivial() {
+            return false;
+        }
+        if self.gpio_edge_observers {
+            return !self.irq_fabric.esp32c3.routing
+                && self
+                    .peripherals
+                    .iter()
+                    .all(|p| !p.dev.observes_gpio_edges() || p.dev.hosted_gpio_edges_scheduled());
+        }
+        self.find_peripheral_index_by_name("gpio0").is_none()
             && self.find_peripheral_index_by_name("gpio1").is_none()
     }
 

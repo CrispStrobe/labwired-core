@@ -604,6 +604,13 @@ pub trait Peripheral: std::fmt::Debug + Send {
         false
     }
 
+    /// An edge observer may opt in when pad changes are captured at their
+    /// source and pending effects reach the scheduler at the same boundary.
+    /// Observers that need a periodic sample must keep the default.
+    fn hosted_gpio_edges_scheduled(&self) -> bool {
+        false
+    }
+
     /// Family-wide STM32 UART pad selector override. G0 uses AF1 where the
     /// shared GPIO register window cannot distinguish it from L0. Other
     /// families keep the per-window routing tables and return None.

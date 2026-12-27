@@ -2461,7 +2461,23 @@ pub(crate) fn run_test(
             if !jit_eligible && !hosted_fast {
                 machine.add_observer(metrics.clone());
             }
-            if hosted_fast {
+            // The interpreted RV32 interrupt-matrix path retains its live
+            // observer, including trap and WFI accounting. Only amortize
+            // peripheral ticks, and only on a scheduler-safe, exact window.
+            let observed_rv32 = !jit_eligible
+                && !rv64_chip
+                && !rom_boot_path
+                && machine.bus.irq_fabric.esp32c3.routing
+                && resolved_limits.peripheral_tick_interval.is_none()
+                && std::env::var("LABWIRED_HOSTED_FAST").as_deref() != Ok("0")
+                && riscv_jit_test_eligible(
+                    &args,
+                    &resolved_limits,
+                    &assertions,
+                    &machine,
+                    program.arch,
+                );
+            if hosted_fast || observed_rv32 {
                 // Only where the per-cycle tick has no work of its own (no CAN
                 // tester or bridge, no GPIO device needing service): those are
                 // serviced per tick and would see the wide window.
