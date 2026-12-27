@@ -286,7 +286,7 @@ jobs:
 
   publish:
     name: publish to PyPI
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'w1ne/labwired-core' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [wheels, sdist, linux-arm64-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 15

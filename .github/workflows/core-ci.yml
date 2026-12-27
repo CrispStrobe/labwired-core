@@ -6,14 +6,8 @@ name: Rust Core CI
 # explicit ubuntu-24.04 board lanes ran. This is a queue-workaround attempt,
 # not a different test environment or a gate/floor/cache-policy waiver.
 
-# Scheduled runs are gated to this repository. GitHub attributes a cron run to
-# whoever last edited the schedule, so a fork with Actions enabled mails this
-# workflow's nightly failures to a maintainer here, about a run they can
-# neither see nor stop. The schedule-reachable jobs below say
-# `github.event_name == 'schedule' && github.repository == 'w1ne/labwired-core'`
-# in place of a bare schedule arm; the PR lanes never run on a schedule and are
-# untouched, so a fork still gets full CI on its own changes.
 on:
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   push:
     branches:
       - main
@@ -23,9 +17,6 @@ on:
     # ready_for_review: a draft run is the LIGHT lane (see `draft-light` names
     # below); marking the PR ready must start the full lane.
     types: [opened, synchronize, reopened, ready_for_review, labeled]
-  schedule:
-    # Nightly full integrity + feature gates (02:30 UTC).
-    - cron: "30 2 * * *"
   workflow_dispatch:
     inputs:
       run_workspace_shards:

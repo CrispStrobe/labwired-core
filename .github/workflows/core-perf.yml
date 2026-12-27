@@ -4,7 +4,7 @@ name: Core Perf (simulator throughput)
 #
 # The gate measures host instructions retired per simulated CPU step, per
 # board, under callgrind — see scripts/perf/board_perf.py for why that metric
-# and not wall clock. Main pushes and nightly runs keep the full unchanged
+# and not wall clock. Main pushes and full manual runs keep the full unchanged
 # gate. Owned-repository PRs affecting the engine's hot paths, build settings
 # or perf inputs run the same gate before merge; docs-only PRs pay only the
 # cheap selection check. A main regression is tracked in a single issue, so a
@@ -16,13 +16,7 @@ name: Core Perf (simulator throughput)
 # changes, so a regression that sits unfixed for a week is one issue with one
 # body — not one comment per push to main. When the gate goes green the issue
 # is closed automatically, which is also the only thing that ever closed it.
-#
-# Scheduled runs are gated to this repository. GitHub attributes a cron run to
-# whoever last edited the schedule, so a fork with Actions enabled mails this
-# workflow's failures to a maintainer here, about a run they can neither see
-# nor stop. Pushes and manual dispatch are untouched — a fork still gets this
-# workflow on its own changes.
-#
+
 # PR selection uses the actual tested merge's first-parent diff, including
 # runtime deletions and renames. Source-admission or Git failures fail the
 # scope job instead of turning into a silent skip. `perf-verdict` is the
@@ -30,6 +24,7 @@ name: Core Perf (simulator throughput)
 # full run is skipped/fails. Make `perf-verdict` (not `board-throughput`) the
 # required check if this lane should block merges.
 on:
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   push:
     branches:
       - main
@@ -61,9 +56,6 @@ on:
     types: [opened, synchronize, reopened, labeled, ready_for_review]
     branches:
       - main
-  schedule:
-    # Nightly, after core-ci's 02:30 slot.
-    - cron: "45 3 * * *"
   workflow_dispatch:
     inputs:
       samd_profile_only:

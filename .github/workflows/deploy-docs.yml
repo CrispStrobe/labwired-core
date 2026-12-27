@@ -36,6 +36,7 @@ jobs:
           fetch-depth: 0
 
       - name: Configure Git User
+        if: github.repository == 'w1ne/labwired-core'
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
@@ -58,6 +59,7 @@ jobs:
       # all prior github-pages artifacts so steady-state storage stays at 1
       # artifact (~26 MiB) rather than stacking 2 (~52 MiB).
       - name: Prune superseded github-pages artifacts
+        if: github.repository == 'w1ne/labwired-core'
         uses: actions/github-script@v7
         continue-on-error: true
         with:
@@ -103,7 +105,12 @@ jobs:
             core.info(`Deleted ${deleted} superseded artifact(s); ${failed} failed.`);
             core.info(`Freed ${(freedBytes / (1024 * 1024)).toFixed(2)} MiB.`);
 
+      - name: Build docs on forks
+        if: github.repository != 'w1ne/labwired-core'
+        run: mkdocs build
+
       - name: Build and Deploy
+        if: github.repository == 'w1ne/labwired-core'
         env:
           VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
         run: mkdocs gh-deploy --force

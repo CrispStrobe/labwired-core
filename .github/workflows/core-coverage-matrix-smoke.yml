@@ -1,17 +1,7 @@
 name: Core Coverage Matrix Smoke
 
-# Scheduled runs are gated to this repository: every job below carries
-# `if: github.event_name != 'schedule' || github.repository == 'w1ne/labwired-core'`.
-# GitHub attributes a cron run to whoever last edited the schedule, so a fork
-# with Actions enabled mails this workflow's failures to a maintainer here,
-# about a run they can neither see nor stop. Pushes and manual dispatch are
-# untouched — a fork still gets this workflow on its own changes.
 on:
-  # CI cut O11: nightly + manual only. Push-to-main ran this on every merge
-  # touching crates/core or configs; nothing blocks on it, and the nightly run
-  # names the offending range. Not on PRs.
-  schedule:
-    - cron: "0 2 * * *"
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   workflow_dispatch:
 
 concurrency:

@@ -1,6 +1,7 @@
 name: Native QEMU-derived ARM core
 
 on:
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     # Lean PR gate (2026-11-13): on pull requests this lane runs only when
@@ -30,10 +31,6 @@ on:
       - "tools/cosim/**"
       - "examples/smart-basket-power/**"
       - ".github/workflows/core-qemu-arm.yml"
-  # CI cut O11: no push-to-main run (25 min each merge); nightly instead.
-  # PRs touching the lane's own paths still run it.
-  schedule:
-    - cron: "30 3 * * *"
   workflow_dispatch:
     inputs:
       linux_acceptance:

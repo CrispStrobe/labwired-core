@@ -38,7 +38,7 @@ jobs:
   publish:
     name: Publish through GitHub OIDC
     needs: validate
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.repository == 'w1ne/labwired-core' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read

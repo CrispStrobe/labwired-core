@@ -52,6 +52,7 @@ jobs:
             --output-dir "$RUNNER_TEMP/model-catalog"
 
       - name: Replace model-catalog branch contents
+        if: github.repository == 'w1ne/labwired-core'
         shell: bash
         run: |
           set -euo pipefail

@@ -650,6 +650,44 @@ def test_expensive_pr_workers_wait_for_source_gate():
         assert "always()" in jobs[aggregate]["if"]
 
 
+def test_fork_events_preserve_checks_without_inherited_timers():
+    directory = Path(__file__).resolve().parents[2] / ".github/workflows"
+    for path in directory.iterdir():
+        if path.suffix not in {".yaml", ".yml"}:
+            continue
+        workflow = yaml.safe_load(path.read_text())
+        # PyYAML resolves an unquoted on key as True.
+        events = workflow.get("on", workflow.get(True))
+        assert events and "schedule" not in events, path.name
+        if path.stem in {"core-ci", "core-perf"}:
+            assert {"push", "pull_request", "workflow_dispatch"} <= set(events)
+            assert "main" in events["push"]["branches"]
+            assert "ready_for_review" in events["pull_request"]["types"]
+        if path.stem in {"core-nightly", "core-upstream-nightly", "core-board-ci",
+                         "core-coverage-matrix-smoke", "core-arduino-matrix-smoke",
+                         "core-onboarding-smoke", "core-coverage-weekly"}:
+            assert "workflow_dispatch" in events, path.name
+
+
+def test_upstream_publication_is_separate_from_fork_validation():
+    directory = Path(__file__).resolve().parents[2] / ".github/workflows"
+    upstream = "github.repository == 'w1ne/labwired-core'"
+
+    def jobs(name):
+        return yaml.safe_load((directory / f"{name}.yml").read_text())["jobs"]
+
+    docs = {s.get("name"): s for s in jobs("deploy-docs")["deploy"]["steps"]}
+    for name in ("Prune superseded github-pages artifacts", "Build and Deploy"):
+        assert docs[name]["if"] == upstream
+    assert docs["Build docs on forks"]["if"] == upstream.replace("==", "!=")
+    assert docs["Build docs on forks"]["run"] == "mkdocs build"
+    catalog = {s.get("name"): s for s in jobs("publish-model-catalog")["publish"]["steps"]}
+    assert catalog["Replace model-catalog branch contents"]["if"] == upstream
+    assert "if" not in catalog["Build model catalog bundle"]
+    for name in ("core-python-release", "publish-mcp-registry"):
+        assert jobs(name)["publish"]["if"].startswith(upstream + " && ")
+
+
 def test_imported_nightly_inherits_upstream_schedule_guard():
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load((root / ".github/workflows/core-upstream-nightly.yml").read_text())

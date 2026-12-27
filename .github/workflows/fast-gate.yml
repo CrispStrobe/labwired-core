@@ -73,15 +73,17 @@ jobs:
             [ -f "$f" ] || continue
             case "$f" in
               scripts/*.py|validation/*.py|scripts/*.sh)
-                d="$(dirname "$f")"; s="$(basename "${f%.*}")"
+                d="${f%/*}"; s="${f##*/}"; s="${s%.*}"
                 for t in "$d/test_$s.py" "$f"; do
-                  case "$(basename "$t")" in test_*.py) [ -f "$t" ] && tests+=("$t");; esac
+                  case "${t##*/}" in test_*.py) [ -f "$t" ] && tests+=("$t");; esac
                 done;;
             esac
           done < "$RUNNER_TEMP/changed.txt"
           if [ "${#tests[@]}" -eq 0 ]; then echo "no changed CI script has a test; nothing to run"; exit 0; fi
           python3 -m pip install --quiet pytest pyyaml
-          python3 -m pytest -q $(printf '%s\n' "${tests[@]}" | sort -u)
+          printf '%s\n' "${tests[@]}" | sort -u > "$RUNNER_TEMP/ci-tests.txt"
+          mapfile -t tests < "$RUNNER_TEMP/ci-tests.txt"
+          python3 -m pytest -q "${tests[@]}"
       # Let the runner propagate Cargo's exit code. A background shell with
       # errexit could exit before writing clippy.rc and stall until timeout.
       - name: Clippy (locked default-members)

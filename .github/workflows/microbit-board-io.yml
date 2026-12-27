@@ -1,8 +1,6 @@
 name: microbit active board qualification
 on:
-  # CI cut O11: no push-to-main run (22 min each merge); nightly instead.
-  schedule:
-    - cron: "50 3 * * *"
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   workflow_dispatch:
   pull_request:
     # Lean PR gate (2026-11-13): on pull requests this lane runs only when

@@ -1,14 +1,10 @@
 name: Upstream engine qualification
 
-# Inherit the release contract's upstream-only cron guard for every worker.
 # Manual runs in forks still exercise the complete upstream suite.
 # Post-merge backstops (core-integrity, scheduler-observable lanes, runner-image
 # smoke, core-full) and the main-branch cache warm run in core-nightly.yml.
 on:
-  # Nightly on main (owner decision 2026-12-20). The one required PR check is
-  # fast-gate.yml; fmt-autofix.yml still formats PR branches.
-  schedule:
-    - cron: "30 2 * * *"
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   workflow_dispatch:
 
 concurrency:
