@@ -2429,7 +2429,7 @@ pub(crate) fn run_test(
             // (riscv_jit_c3_oled_test_differential: JIT on vs off, and
             // riscv_tick_interval_fidelity_differential: tick interval 1 vs 64),
             // not by the scheduler. In a plain build `cfg!` is false, so every
-            // run keeps the exact current observer-based, single-step behavior.
+            // run retains its observer, including the exact RV32 windows below.
             let jit_eligible = cfg!(feature = "jit-core")
                 && riscv_jit_test_eligible(
                     &args,
@@ -2486,6 +2486,13 @@ pub(crate) fn run_test(
                     machine.config.peripheral_tick_interval = wide;
                     machine.bus.config.peripheral_tick_interval = wide;
                     machine.exact_batch_boundaries = true;
+                    // ESP setup disables fixed-width batches. Only here can
+                    // the observed interpreter stop at MMIO and scheduler
+                    // deadlines. Otherwise the CLI caps every request at one
+                    // instruction even with a wide peripheral interval.
+                    if observed_rv32 {
+                        machine.config.batch_mode_enabled = true;
+                    }
                     crate::log_ts::eventln!(
                         "labwired-cli test: hosted fast path (exact windows up to {wide} cycles)"
                     );

@@ -135,6 +135,16 @@ fn observed_rv32_windows_match_instruction_ticks() {
         "{stderr}"
     );
     assert!(!slow_stderr.contains("hosted fast path"));
+    // A wide tick interval alone still ticks after every instruction if
+    // ESP setup left the CLI request cap at one.
+    if labwired_core::cycle_clock::event_scheduler_enabled() {
+        let cap = stderr
+            .lines()
+            .find_map(|line| line.split_once("exact RV32 batch cap="))
+            .and_then(|(_, value)| value.trim().parse::<u64>().ok());
+        assert!(cap.is_some_and(|n| n > 1), "{stderr}");
+    }
+    assert!(!slow_stderr.contains("exact RV32 batch cap="));
     assert_eq!(reference["stop_reason"], "max_cycles");
     assert_eq!(reference["cycles"], 5_000_000);
     assert!(reference["instructions"].as_u64().unwrap() > 0);

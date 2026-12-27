@@ -280,6 +280,10 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
         max_steps,
     );
 
+    if ctx.machine.exact_batch_boundaries && ctx.machine.bus.irq_fabric.esp32c3.routing {
+        crate::log_ts::eventln!("labwired-cli test: exact RV32 batch cap={batch_size}");
+    }
+
     // ── Fuel budget vs CPU batch width ──────────────────────────────────────
     // These are two different knobs that this loop used to collapse into one
     // number, and the collapse silently disarmed idle fast-forward.
