@@ -572,9 +572,9 @@ def evaluate() -> tuple[dict[str, set[str]], list[str], list[str]]:
 def report(proofs: dict[str, set[str]], uncovered: list[str], entries: dict[str, dict]) -> None:
     chips = shipped_chips()
     harness = harness_proofs()
-    print(f"## CLI chip coverage — {len(chips) - len(uncovered)}/{len(chips)} chips execute firmware in CI")
+    print(f"## CLI chip coverage — {len(chips) - len(uncovered)}/{len(chips)} chips have configured CLI tests")
     print()
-    print(f"{'CHIP':<20} {'STATE':<10} PROOF / REASON")
+    print(f"{'CHIP':<20} {'STATE':<10} CI SOURCE / REASON")
     print(f"{'----':<20} {'-----':<10} --------------")
     for chip in chips:
         if chip in proofs:
@@ -615,7 +615,7 @@ def main() -> int:
         return 1
 
     print(
-        f"chip coverage: {len(shipped_chips()) - len(uncovered)} chips proven by a CLI gate, "
+        f"chip coverage: configured CLI gates for {len(shipped_chips()) - len(uncovered)}/{len(shipped_chips())} chips, "
         f"{len(uncovered)} declared uncovered (ceiling {len(uncovered)})"
     )
     return 0
