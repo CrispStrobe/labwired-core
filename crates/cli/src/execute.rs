@@ -97,6 +97,9 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
 
     let max_steps = ctx.resolved_limits.max_steps;
     let max_cycles = ctx.resolved_limits.max_cycles;
+    // A cycle limit bounds even perpetual native WFI. Without one, retain
+    // the step watchdog so a guest with recurring deadlines cannot run forever.
+    let charge_sleep = max_cycles.is_none() || ctx.machine.cpu.sleep_consumes_step();
     let max_uart_bytes = ctx.resolved_limits.max_uart_bytes;
     let detect_stuck = ctx.resolved_limits.no_progress_steps;
     let script_wall_time_ms = ctx.resolved_limits.wall_time_ms;
@@ -1026,13 +1029,14 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
         // skip, and so do the checks between calls (assertions, settling,
         // `max_steps`). The wide-fuel arm above is off there for that reason.
         //
-        // One sleeping step consumes one slot in the reference run. Charge
-        // those slots even when a single skip spans several CLI iterations.
+        // Match the CPU's reference step contract for a sleeping primary.
         // Poll loops already report their retired iterations in primary_steps.
         step += if ctx.counter_metrics {
             report.fuel_consumed
-        } else {
+        } else if charge_sleep {
             report.primary_steps + (ctx.machine.primary_sleep_cycles_skipped - sleep_before)
+        } else {
+            report.primary_steps
         };
         steps_executed = step;
         // Statistical PC sampling: one histogram hit every

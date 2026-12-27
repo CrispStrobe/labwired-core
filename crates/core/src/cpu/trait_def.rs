@@ -386,6 +386,13 @@ pub trait Cpu: Send {
         None
     }
 
+    /// Does an unaccelerated sleeping cycle consume a step? The default
+    /// matches the one-step contract of `step_retired`. A CPU that returns
+    /// zero while waiting must not turn a time skip into retired work.
+    fn sleep_consumes_step(&self) -> bool {
+        true
+    }
+
     /// Advance CPU-local time/counters for cycles skipped while idle. The
     /// default is a no-op for CPUs that do not opt into idle fast-forwarding.
     fn fast_forward_idle_cycles(&mut self, _cycles: u64) {}
@@ -712,6 +719,9 @@ impl Cpu for Box<dyn Cpu> {
     }
     fn idle_fast_forward_budget(&self, bus: &dyn Bus) -> Option<u64> {
         (**self).idle_fast_forward_budget(bus)
+    }
+    fn sleep_consumes_step(&self) -> bool {
+        (**self).sleep_consumes_step()
     }
     fn fast_forward_idle_cycles(&mut self, cycles: u64) {
         (**self).fast_forward_idle_cycles(cycles)
