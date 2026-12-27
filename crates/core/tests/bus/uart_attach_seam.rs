@@ -35,8 +35,8 @@ fn enable_l476_uarts(bus: &mut SystemBus) {
     const RCC: u64 = 0x4002_1000;
     bus.write_u32(RCC + 0x60, 1 << 14).unwrap(); // APB2ENR: USART1EN
     bus.write_u32(RCC + 0x58, 1 << 17).unwrap(); // APB1ENR1: USART2EN
-                                                 // The upstream STM32v2 model also requires CR1.UE and CR1.TE, as real
-                                                 // firmware does. Clocks alone must not authorize a disabled transmitter.
+
+    // The STM32v2 transmitter also requires CR1.UE and CR1.TE.
     for base in [0x4001_3800, 0x4000_4400] {
         bus.write_u32(base, (1 << 0) | (1 << 3)).unwrap(); // CR1: UE | TE
     }
@@ -137,8 +137,7 @@ fn a_named_console_never_captures_a_uart_that_hosts_a_link() {
     use labwired_core::console::HostConsole;
 
     let mut bus = l476_bus();
-    enable_l476_uart_clocks(&mut bus);
-    enable_l476_uart_transmitters(&mut bus);
+    enable_l476_uarts(&mut bus);
     let link = Arc::new(Mutex::new(Vec::new()));
     bus.attach_uart_stream_by_id("uart2", Box::new(Wire(link.clone())))
         .unwrap();
@@ -154,8 +153,7 @@ fn a_named_console_never_captures_a_uart_that_hosts_a_link() {
 
     // Control: the same named-console call on a UART with no link captures.
     let mut bus = l476_bus();
-    enable_l476_uart_clocks(&mut bus);
-    enable_l476_uart_transmitters(&mut bus);
+    enable_l476_uarts(&mut bus);
     let console = Arc::new(Mutex::new(Vec::new()));
     bus.attach_host_console(&HostConsole::Uart("uart2".into()), console.clone())
         .unwrap();
