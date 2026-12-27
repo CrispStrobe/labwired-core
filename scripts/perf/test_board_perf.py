@@ -305,6 +305,18 @@ def test_unknown_riscv_map_is_an_error_not_a_silent_skip():
         bp.plan_coverage({"someriscv": _chip(0x80000000, 0x80020000, arch="riscv")})
 
 
+def test_chip_discovery_matches_safe_loader_and_rejects_python_tags(tmp_path, monkeypatch):
+    monkeypatch.setattr(bp, "CHIP_DIR", tmp_path)
+    path = tmp_path / "example.yaml"
+    text = "arch: arm\nflash: {base: 0x08000000}\nram: {base: 0x20000000}\n"
+    for fallback in (False, True):
+        if fallback:
+            monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+        path.write_text(text)
+        assert bp.discover_chips() == {"example": yaml.safe_load(text)}
+        path.write_text("invalid: !!python/tuple [1, 2]\n")
+        with pytest.raises(yaml.constructor.ConstructorError):
+            bp.discover_chips()
 
 
 def test_rv1103_cpu_subset_is_waived_without_claiming_platform_performance():
