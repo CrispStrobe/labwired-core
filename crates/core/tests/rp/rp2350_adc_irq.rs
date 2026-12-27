@@ -25,11 +25,8 @@ const INTF: u64 = 0x1C;
 const NVIC_ISER0: u64 = 0xE000_E100;
 const NVIC_ISPR0: u64 = 0xE000_E200;
 
-fn pending(bus: &Machine<CortexM>, line: u32) -> bool {
-    let word = bus
-        .bus
-        .read_u32(NVIC_ISPR0 + u64::from(line / 32) * 4)
-        .unwrap();
+fn pending(bus: &SystemBus, line: u32) -> bool {
+    let word = bus.read_u32(NVIC_ISPR0 + u64::from(line / 32) * 4).unwrap();
     word & (1 << (line % 32)) != 0
 }
 
@@ -54,8 +51,7 @@ fn machine_for(chip_rel: &str, system_rel: &str) -> Machine<CortexM> {
 fn fire_adc_fifo_irq(machine: &mut Machine<CortexM>, adc: u64, line: u32) {
     let bus = &mut machine.bus;
     // Enable the NVIC line, then force the FIFO interrupt (INTE.FIFO + INTF.FIFO).
-    bus.bus
-        .write_u32(NVIC_ISER0 + u64::from(line / 32) * 4, 1 << (line % 32))
+    bus.write_u32(NVIC_ISER0 + u64::from(line / 32) * 4, 1 << (line % 32))
         .unwrap();
     bus.write_u32(adc + INTE, 1).unwrap();
     bus.write_u32(adc + INTF, 1).unwrap();
