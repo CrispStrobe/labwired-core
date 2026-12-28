@@ -340,6 +340,11 @@ jobs:
       - name: Delete workflow run wheel/sdist artifacts
         uses: actions/github-script@v7
         continue-on-error: true
+        # A missing runner anywhere in the matrix skips the ARM64 smoke.
+        # A failed-job retry reuses successful builds, so keep its input
+        # until the smoke passes or the one-day upload expires.
+        env:
+          KEEP_ARM64_INPUT: ${{ github.event_name == 'pull_request' && needs.linux-arm64-smoke.result != 'success' }}
         with:
           script: |
             const artifacts = await github.paginate(
@@ -355,6 +360,10 @@ jobs:
             let freedBytes = 0;
             for (const artifact of artifacts) {
               if (artifact.expired) continue;
+              if (process.env.KEEP_ARM64_INPUT === 'true' && artifact.name === 'wheel-linux-aarch64') {
+                core.info('Keeping the Linux ARM64 wheel for a smoke test retry.');
+                continue;
+              }
               try {
                 await github.rest.actions.deleteArtifact({
                   owner: context.repo.owner,

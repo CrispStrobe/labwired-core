@@ -4,6 +4,9 @@ Without an explicit retention-days, GitHub keeps artifacts for 90 days and
 they count against the account-wide artifact storage quota.
 """
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -111,6 +114,58 @@ def test_release_workflows_clean_up_transient_artifacts(workflow_name, required_
         and "deleteArtifact" in (step.get("with") or {}).get("script", "")
         for step in steps
     ), f"{workflow_name}:cleanup-artifacts must delete run artifacts via github-script"
+
+
+def test_python_wheel_cleanup_preserves_only_the_pending_pr_smoke_input():
+    path = REPO_ROOT / ".github" / "workflows" / "core-python-release.yml"
+    jobs = yaml.safe_load(path.read_text())["jobs"]
+    smoke = jobs["linux-arm64-smoke"]
+    download = next(
+        step for step in smoke["steps"]
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    )
+    wheel = download["with"]["name"]
+    assert wheel == "wheel-linux-aarch64"
+    cleanup = next(
+        step for step in jobs["cleanup-artifacts"]["steps"]
+        if step.get("uses", "").startswith("actions/github-script@")
+    )
+    assert cleanup["env"]["KEEP_ARM64_INPUT"] == (
+        "${{ github.event_name == 'pull_request' && needs.linux-arm64-smoke.result != 'success' }}"
+    )
+
+    # Run the actual cleanup body against an in-memory artifact list. A retry
+    # after another platform loses its runner needs the already-built wheel.
+    harness = """
+        const deletedIds = [];
+        const context = {repo: {owner: 'test', repo: 'test'}, runId: 1};
+        const core = {info() {}, warning(message) { throw Error(message); }};
+        const github = {
+          paginate: async () => [
+            {id: 1, name: process.argv[2]},
+            {id: 2, name: 'sdist'},
+            {id: 3, name: 'wheel-macos-arm64'},
+            {id: 4, name: 'expired', expired: true},
+          ],
+          rest: {actions: {
+            listWorkflowRunArtifacts() {},
+            deleteArtifact: async ({artifact_id}) => deletedIds.push(artifact_id),
+          }},
+        };
+    """
+    node = shutil.which("node")
+    assert node, "Node.js is required to exercise the GitHub cleanup script"
+    for keep, expected in [("true", [2, 3]), ("false", [1, 2, 3])]:
+        result = subprocess.run(
+            [node, "--input-type=module", "-", wheel],
+            input=harness + cleanup["with"]["script"] + "\nconsole.log(JSON.stringify(deletedIds));",
+            env={"KEEP_ARM64_INPUT": keep},
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == expected
 
 
 @pytest.mark.parametrize("step,max_days", UPLOAD_STEPS)
