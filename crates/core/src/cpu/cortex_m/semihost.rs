@@ -9,7 +9,7 @@
 //! `Machine::advance` observes it through `Cpu::take_firmware_exit`.
 
 use super::{CortexM, PcAdvance};
-use crate::{Bus, SimResult};
+use crate::{Bus, SimResult, SimulationError};
 
 const SYS_WRITEC: u32 = 0x03;
 const SYS_WRITE0: u32 = 0x04;
@@ -55,10 +55,10 @@ pub(in crate::cpu::cortex_m) fn handle<B: Bus + ?Sized>(
             cpu.firmware_exit = Some(code);
         }
         SYS_EXIT_EXTENDED => {
-            if let Some(code) = sys_exit_extended(bus, arg) {
-                cpu.firmware_exit = Some(code);
-            } else {
-                cpu.r0 = ERR;
+            match sys_exit_extended(bus, arg) {
+                Ok(code) => cpu.firmware_exit = Some(code),
+                // The trap ABI reports an invalid parameter block in r0.
+                Err(_) => cpu.r0 = ERR,
             }
         }
         _ => cpu.r0 = ERR,
@@ -67,21 +67,16 @@ pub(in crate::cpu::cortex_m) fn handle<B: Bus + ?Sized>(
 }
 
 /// Two aligned guest words: the stop reason and the application's full exit status.
-fn sys_exit_extended<B: Bus + ?Sized>(bus: &B, block: u32) -> Option<u32> {
+fn sys_exit_extended<B: Bus + ?Sized>(bus: &B, block: u32) -> SimResult<u32> {
     if block & 3 != 0 {
-        return None;
+        return Err(SimulationError::MemoryViolation(u64::from(block)));
     }
-    let status_address = block.checked_add(4)?;
-    // A bad guest pointer returns the semihost error without latching an exit.
-    let reason = match bus.read_u32(u64::from(block)) {
-        Ok(word) => word,
-        Err(_) => return None,
-    };
-    let status = match bus.read_u32(u64::from(status_address)) {
-        Ok(word) => word,
-        Err(_) => return None,
-    };
-    Some(if reason == ADP_STOPPED_APPLICATION_EXIT {
+    let status_address = block
+        .checked_add(4)
+        .ok_or(SimulationError::MemoryViolation(u64::from(block) + 4))?;
+    let reason = bus.read_u32(u64::from(block))?;
+    let status = bus.read_u32(u64::from(status_address))?;
+    Ok(if reason == ADP_STOPPED_APPLICATION_EXIT {
         status
     } else {
         1

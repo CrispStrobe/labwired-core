@@ -43,6 +43,7 @@ pub(crate) struct CountingCpu {
     wake_deadline: Option<u64>,
     fail_batch_after: Option<u32>,
     idle_budget: Option<u64>,
+    clear_idle_budget_on_skip: bool,
     idle_skipped: u64,
     gpio_write_at_step: Option<(u32, u64, u32)>,
     step_cycles: u32,
@@ -366,6 +367,9 @@ impl Cpu for CountingCpu {
 
     fn fast_forward_idle_cycles(&mut self, cycles: u64) {
         self.idle_skipped += cycles;
+        if self.clear_idle_budget_on_skip {
+            self.idle_budget = None;
+        }
     }
 }
 
@@ -1880,15 +1884,6 @@ fn timer_poll_machine() -> Machine<CountingCpu> {
     machine
 }
 
-/// Model the MMIO evidence left by a completed CPU window that only sampled
-/// the free-running counter. Use actual peripheral accesses so the shared
-/// access classification, rather than a board-specific hint, permits the skip.
-fn sample_timer_poll(machine: &mut Machine<CountingCpu>) {
-    machine.bus.reset_mmio_activity_counters();
-    machine.bus.write_u32(0x6002_3004, 1 << 30).unwrap();
-    machine.bus.read_u32(0x6002_3044).unwrap();
-}
-
 #[test]
 fn active_cpu_keeps_idle_preflight_for_timer_poll_activity() {
     let expected_scheduler_calls = if crate::cycle_clock::event_scheduler_enabled() {
@@ -1978,18 +1973,19 @@ fn timer_reads_with_register_and_store_work_must_not_skip_cpu() {
 /// A responsive call must leave room to skip virtual time while bounding
 /// actual execution, instead of exhausting fuel on one CPU window.
 #[test]
-fn timer_poll_work_limit_preserves_fast_forward_and_consumes_evidence() {
+fn work_limit_preserves_proven_idle_fast_forward() {
     for work in [250, 1000] {
         let mut machine = timer_poll_machine();
+        machine.cpu.clear_idle_budget_on_skip = true;
         for _ in 0..4 {
-            sample_timer_poll(&mut machine);
+            machine.cpu.idle_budget = Some(8192);
             let report = machine
                 .advance(AdvanceRequest::run(Some(50_000)).with_work_limit(work))
                 .unwrap();
 
             assert_eq!(report.stop, AdvanceStop::WorkLimit);
             if crate::cycle_clock::event_scheduler_enabled() {
-                assert!(report.idle_cycles > work);
+                assert_eq!(report.idle_cycles, 8192);
                 assert_eq!(report.primary_steps, work - 1);
             } else {
                 assert_eq!(report.idle_cycles, 0);
@@ -1998,8 +1994,12 @@ fn timer_poll_work_limit_preserves_fast_forward_and_consumes_evidence() {
             assert_eq!(report.elapsed_cycles, report.fuel_consumed);
         }
 
-        // A skip consumes the evidence. A later call with no fresh timer
-        // accesses must resume the CPU instead of starving it.
+        // Two timer accesses by themselves do not establish that the CPU
+        // is parked or prove that a polling loop can be collapsed.
+        machine.cpu.idle_budget = None;
+        machine.bus.reset_mmio_activity_counters();
+        machine.bus.write_u32(0x6002_3004, 1 << 30).unwrap();
+        machine.bus.read_u32(0x6002_3044).unwrap();
         let report = machine
             .advance(AdvanceRequest::run(Some(50_000)).with_work_limit(work))
             .unwrap();
@@ -2013,7 +2013,7 @@ fn timer_poll_work_limit_preserves_fast_forward_and_consumes_evidence() {
 /// A one-unit work budget permits one idle boundary, even when it advances
 /// 1500 virtual cycles. The scheduled IRQ still lands at its exact deadline.
 #[test]
-fn timer_poll_work_limit_preserves_scheduled_irq_deadline() {
+fn idle_work_limit_preserves_scheduled_irq_deadline() {
     let mut machine = timer_poll_machine();
     // SYSTIMER runs at 16 MHz, so 150 ticks are 1500 cycles at 160 MHz.
     machine.bus.write_u32(0x6002_3064, 1).unwrap();
@@ -2026,7 +2026,8 @@ fn timer_poll_work_limit_preserves_scheduled_irq_deadline() {
         .write_u32(0x6002_3000, conf | (1 << 24))
         .unwrap();
 
-    sample_timer_poll(&mut machine);
+    machine.cpu.idle_budget = Some(8192);
+    machine.cpu.clear_idle_budget_on_skip = true;
     let first = machine
         .advance(AdvanceRequest::run(Some(50_000)).with_work_limit(1))
         .unwrap();

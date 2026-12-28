@@ -32,7 +32,7 @@ pub type WindowRunner<'a, C> = dyn FnMut(
 struct AdvanceState {
     fuel_consumed: u64,
     primary_work: InstructionWork,
-    work_consumed: u64,
+    idle_dispatches: u64,
     secondary_steps: u64,
     idle_cycles: u64,
     cpu_batches: u64,
@@ -116,10 +116,6 @@ impl AdvanceState {
         } else {
             self.cpu_batches
         };
-        self.work_consumed = self
-            .work_consumed
-            .checked_add(primary)
-            .expect("work overflow");
         self.primary_work = work;
         self.secondary_steps = secondary;
         self.fuel_consumed = fuel;
@@ -149,11 +145,15 @@ impl AdvanceState {
         self.primary_work = work;
         self.secondary_steps = secondary;
         self.fuel_consumed = fuel;
-        self.work_consumed = self
-            .work_consumed
-            .checked_add(u64::from(cycles > 0))
-            .expect("work overflow");
+        self.idle_dispatches += u64::from(cycles > 0);
         self.idle_cycles = idle;
+    }
+
+    #[inline]
+    fn work_consumed(&self) -> u64 {
+        // Fuel includes the full idle interval. Charge only one host work unit
+        // per idle dispatch. Each such dispatch consumed at least one cycle.
+        self.fuel_consumed - self.idle_cycles + self.idle_dispatches
     }
 
     fn report<O: AdvanceOutput>(&self, stop: AdvanceStop, elapsed_cycles: u64) -> O {
@@ -533,7 +533,7 @@ impl<C: Cpu> Machine<C> {
             if request
                 .limits()
                 .work
-                .is_some_and(|limit| state.work_consumed >= limit)
+                .is_some_and(|limit| state.work_consumed() >= limit)
             {
                 return Ok(state.report(AdvanceStop::WorkLimit, elapsed));
             }
@@ -589,7 +589,7 @@ impl<C: Cpu> Machine<C> {
                     request.limits().fuel.unwrap_or(u64::MAX).min(
                         state
                             .fuel_consumed
-                            .saturating_add(limit - state.work_consumed),
+                            .saturating_add(limit - state.work_consumed()),
                     ),
                 )),
                 None => request,

@@ -124,8 +124,6 @@ const PARSE_FALLBACK_CHIPS: &[&str] = &[
     "stm32g071",
     "stm32g474re",
     "stm32l031k6",
-    // The LaunchPad exposes the MSPM0 GPIOA and GPIOB banks as PA<n>/PB<n>.
-    "mspm0g3507",
     "stm32h563",
     "stm32h735",
     "stm32l073",

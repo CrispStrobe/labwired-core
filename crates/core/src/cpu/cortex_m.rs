@@ -4524,10 +4524,10 @@ impl CortexM {
             self.waiting_for_event = false;
             self.consume_event();
         }
-        // A short window (or disabled acceleration) must not retire the
-        // resume instruction until the same wake condition as a skip.
+        // A short window must keep an opted-in WFI parked until it can wake.
+        // Preserve the fork's default spin behavior when idle acceleration is off.
         if self.sleeping {
-            if !self.wfi_wake_pending() {
+            if config.idle_fast_forward_enabled && !self.wfi_wake_pending() {
                 return Ok(());
             }
             self.set_core_sleeping(false);

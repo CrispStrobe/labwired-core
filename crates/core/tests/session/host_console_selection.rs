@@ -271,26 +271,19 @@ fn s3_declared_uart_names_deliver_rx_to_the_matching_hardware_instance() {
 #[test]
 fn s3_descriptor_bus_accepts_native_uart_names_for_rx() {
     let mut bus = bus_for("esp32s3.yaml", "name: t\nchip: ../chips/esp32s3.yaml\n");
-    // The descriptor currently declares only uart0, through the generic UART
-    // model. This test checks name routing; the ROM-bus test above checks the
-    // actual S3 FIFO and interrupt behavior.
+    use labwired_core::Bus;
+
+    // The descriptor uses the native ESP UART under the declared name.
     assert!(bus.find_peripheral_index_by_name("uart0_s3").is_none());
     assert!(bus.find_peripheral_index_by_name("uart0").is_some());
     let declared_rx = bus.attach_uart_rx_source_named("uart0").unwrap();
     let native_rx = bus.attach_uart_rx_source_named("uart0_s3").unwrap();
     assert!(Arc::ptr_eq(&declared_rx, &native_rx));
     assert_eq!(bus.deliver_uart_rx_named("uart0_s3", b"RX"), Ok(2));
-    assert!(declared_rx.lock().unwrap().is_empty(), "receiver disabled");
-    service_generic_uart_receiver(&mut bus, "uart0");
-    assert_eq!(
-        declared_rx
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        b"RX"
-    );
+    let index = bus.find_peripheral_index_by_name("uart0").unwrap();
+    let base = bus.peripherals[index].base;
+    assert_eq!(bus.read_u32(base).unwrap(), u32::from(b'R'));
+    assert_eq!(bus.read_u32(base).unwrap(), u32::from(b'X'));
     assert!(bus.deliver_uart_rx_named("uart1_s3", b"X").is_err());
 }
 
@@ -309,13 +302,12 @@ fn service_generic_uart_receiver(bus: &mut SystemBus, name: &str) {
 /// must never send a declared input to the other entry.
 #[test]
 fn an_exact_uart_name_wins_over_the_alias() {
-    use labwired_core::peripherals::uart::{Uart, UartRegisterLayout};
+    use labwired_core::peripherals::uart::Uart;
 
     let mut bus = SystemBus::new();
     for (name, base) in [("uart0_s3", 0x4000_0000), ("uart0", 0x4000_1000)] {
-        // Test the name lookup with a direct RX queue. The default STM32F1
-        // layout keeps bytes on the wire until firmware enables UE and RE.
-        let uart = Uart::new_with_layout(UartRegisterLayout::Ns16550);
+        // The helper below enables the STM32F1 receiver before ticking it.
+        let uart = Uart::new();
         bus.add_peripheral(name, base, 0x100, None, Box::new(uart));
     }
     let declared = bus.attach_uart_rx_source_named("uart0").unwrap();

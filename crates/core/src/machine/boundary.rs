@@ -492,7 +492,9 @@ impl<C: Cpu> Machine<C> {
         }
         self.cpu
             .step(&mut self.bus, &self.observers, &self.config)?;
-        self.release_secondary_cpu_if_requested();
+        if self.cpu_secondary.is_some() {
+            self.release_secondary_cpu_if_requested();
+        }
         // On purpose after release: stamp boot PC, not reset PC.
         if let Some(sec) = self.cpu_secondary.as_mut() {
             if self.bus.memory_policy.active() {
