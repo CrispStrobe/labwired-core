@@ -893,7 +893,9 @@ impl<C: Cpu> Machine<C> {
         // the CPU boots from the new bank-1 vector table. Also drained on the
         // batch/CLI run path (`Machine::run`), which executes cycle-accurately
         // when an H5 op-modeling FLASH is present so this fires per instruction.
-        self.apply_pending_flash_op()?;
+        if self.flash_index.is_some() {
+            self.apply_pending_flash_op()?;
+        }
         // Opt-in SAMD51 manual storage commits on the same retired-window
         // boundary. Absent controllers pay one predictable None check.
         self.bus.service_samd51_storage_boundary()?;
@@ -910,13 +912,12 @@ impl<C: Cpu> Machine<C> {
     }
 
     fn tick_peripherals_at_boundary(&mut self) {
-        // Reuse retained scratch buffers instead of allocating per tick.
-        let mut interrupts = std::mem::take(&mut self.tick_irq_scratch);
-        let mut costs = std::mem::take(&mut self.tick_cost_scratch);
+        // The bus clears both buffers before filling them. Borrow them
+        // in place, including on the common empty tick.
         self.bus
-            .tick_peripherals_fully_into(&mut interrupts, &mut costs);
-        self.record_peripheral_tick_profile(costs.len());
-        for c in costs.iter() {
+            .tick_peripherals_fully_into(&mut self.tick_irq_scratch, &mut self.tick_cost_scratch);
+        self.record_peripheral_tick_profile(self.tick_cost_scratch.len());
+        for c in &self.tick_cost_scratch {
             self.total_cycles += c.cycles as u64;
             if let Some(p) = self.bus.peripherals.get(c.index) {
                 for observer in &self.observers {
@@ -924,11 +925,9 @@ impl<C: Cpu> Machine<C> {
                 }
             }
         }
-        for &irq in interrupts.iter() {
+        for &irq in &self.tick_irq_scratch {
             self.cpu.set_exception_pending(irq);
             tracing::debug!("Exception {} Pend", irq);
         }
-        self.tick_irq_scratch = interrupts;
-        self.tick_cost_scratch = costs;
     }
 }

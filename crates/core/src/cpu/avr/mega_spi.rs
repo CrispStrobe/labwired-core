@@ -330,10 +330,14 @@ impl Avr {
     /// Something the boundary poll must look at.
     #[inline]
     pub(super) fn mega_spi_active(&self) -> bool {
-        match self.spi_units() {
-            [] => false,
-            [unit] => self.spi_unit(*unit).active(&self.io),
-            units => units.iter().any(|&u| self.spi_unit(u).active(&self.io)),
+        // Each timed part currently has exactly one clocked controller.
+        // Resolve its register bank directly on the instruction path.
+        match self.model {
+            AvrModel::Atmega328pb => self.spi1.active(&self.io),
+            _ => self
+                .spi_units()
+                .iter()
+                .any(|&u| self.spi_unit(u).active(&self.io)),
         }
     }
 

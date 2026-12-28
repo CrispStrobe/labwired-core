@@ -443,7 +443,7 @@ impl Peripheral for Nrf52Gpiote {
     }
 
     fn gpio_edge_observation_active(&self) -> bool {
-        !cfg!(feature = "event-scheduler")
+        !crate::cycle_clock::event_scheduler_enabled()
             || !self.hosted_gpio_edges_scheduled()
             || self.event_channels != 0
     }

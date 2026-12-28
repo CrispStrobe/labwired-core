@@ -635,17 +635,25 @@ impl Avr {
         }
     }
 
+    #[inline]
+    pub(super) fn has_timed_usart(&self) -> bool {
+        usart_count(self.model) != 0
+    }
+
     /// A USART is busy or may receive: a sleeping core is not skipped ahead.
     #[inline]
     pub(super) fn mega_usart_keeps_awake(&self) -> bool {
         // Checked before every batch: models without timed USARTs must not
         // pay for the lock on the spin fast path.
-        usart_count(self.model) != 0
-            && self
-                .musart
-                .lock()
-                .map(|u| u.stopped_at.is_none() && u.any_live())
-                .unwrap_or(false)
+        self.has_timed_usart() && self.usart_activity()
+    }
+
+    #[inline(never)]
+    fn usart_activity(&self) -> bool {
+        self.musart
+            .lock()
+            .map(|u| u.stopped_at.is_none() && u.any_live())
+            .unwrap_or(false)
     }
 
     pub(super) fn mega_usart_reset(&mut self) {

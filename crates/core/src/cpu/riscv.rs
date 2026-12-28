@@ -49,6 +49,34 @@ struct SpinWindowDecode {
     addend: i32,
 }
 
+/// Decode only. Registers, permissions and the destination are live on each
+/// use. Offsets are relative to the permission-vetted fetch window.
+#[derive(Debug, Clone, Copy)]
+struct StoreSpinDecode {
+    head_off: usize,
+    add_off: usize,
+    branch_off: usize,
+    base_reg: u8,
+    store_reg: u8,
+    store_imm: u32,
+    add_reg: u8,
+    addend: i32,
+}
+
+impl StoreSpinDecode {
+    fn prefix(&self, offset: usize) -> Option<u32> {
+        if offset == self.head_off {
+            Some(0)
+        } else if offset == self.add_off {
+            Some(2)
+        } else if offset == self.branch_off {
+            Some(1)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RiscVCoreProfile {
     /// ESP32-C3's machine performance-counter block. It does not implement
@@ -447,6 +475,7 @@ pub struct RiscV {
     systimer_poll_plan: Option<systimer_poll::Plan>,
     decode_cache: Box<[Option<RiscVDecodeCacheEntry>; 4096]>,
     spin_window_decode: Option<SpinWindowDecode>,
+    store_spin_decode: Option<(StoreSpinDecode, [u8; 12])>,
     block_cache: super::riscv_block_cache::Rv32BlockCache,
 
     /// Side-effect-free instruction-fetch window over flash-XIP and linear
@@ -567,6 +596,7 @@ impl RiscV {
             systimer_poll_plan: None,
             decode_cache: Box::new([None; 4096]),
             spin_window_decode: None,
+            store_spin_decode: None,
             block_cache: super::riscv_block_cache::Rv32BlockCache::new(),
             fetch_base: 0,
             fetch_len: 0,
@@ -1240,6 +1270,11 @@ impl RiscV {
             return 0;
         };
         let word = u32::from_le_bytes(first.try_into().unwrap());
+        // A store or branch at batch entry cannot start an ADDI pair.
+        // Leave full instruction validation to the decoder below.
+        if word & 0x707f != 0x13 && word & 0xe003 != 0x0001 {
+            return 0;
+        }
         let length = if word & 3 == 3 { 4 } else { 2 };
         let Some(second) = bytes.get(length..length + 4) else {
             return 0;
@@ -1437,6 +1472,67 @@ impl RiscV {
         if offset >= bytes.len() {
             return 0;
         }
+        let cached = self.store_spin_decode.as_ref().and_then(|(plan, raw)| {
+            let prefix = plan.prefix(offset)?;
+            let live = bytes.get(plan.head_off..plan.head_off + raw.len())?;
+            (live == raw).then_some((*plan, prefix))
+        });
+        let (plan, prefix) = match cached {
+            Some(hit) => hit,
+            None => {
+                let Some((plan, prefix)) = Self::decode_store_spin(bytes, offset) else {
+                    return 0;
+                };
+                // A short window may execute but must not cache a partial key.
+                self.store_spin_decode = bytes
+                    .get(plan.head_off..plan.head_off + 12)
+                    .and_then(|live| live.try_into().ok())
+                    .map(|raw| (plan, raw));
+                (plan, prefix)
+            }
+        };
+        let StoreSpinDecode {
+            head_off,
+            base_reg,
+            store_reg,
+            store_imm,
+            add_reg,
+            addend,
+            ..
+        } = plan;
+        if budget < prefix + 3 {
+            return 0;
+        }
+
+        let addr = self.read_reg(base_reg).wrapping_add(store_imm);
+        let iterations = (budget - prefix) / 3;
+        let retired = prefix + iterations * 3;
+        let prefix_adds = u32::from(prefix == 2);
+        let initial_add = self.read_reg(add_reg);
+        let final_store = if store_reg == add_reg {
+            initial_add
+                .wrapping_add(addend.wrapping_mul((prefix_adds + iterations - 1) as i32) as u32)
+        } else {
+            self.read_reg(store_reg)
+        };
+        // The bus decides whether the loop's stores may collapse into one
+        // (PMS, observers, flat-RAM window) and, only if so, commits the final
+        // value and the full RAM write count. A capability, not a downcast to
+        // `SystemBus`; a refusal has changed nothing on either side.
+        if !bus.commit_ram_store_spin(addr, final_store, u64::from(iterations)) {
+            return 0;
+        }
+        self.write_reg(
+            add_reg,
+            initial_add.wrapping_add(addend.wrapping_mul((prefix_adds + iterations) as i32) as u32),
+        );
+        self.pc = self.fetch_base.wrapping_add(head_off as u32);
+        self.reservation = None;
+        self.update_mtime_after_elapsed_cycles(u64::from(retired));
+        retired
+    }
+
+    fn decode_store_spin(bytes: &[u8], offset: usize) -> Option<(StoreSpinDecode, u32)> {
         let decode_at = |off: usize| -> Option<(Instruction, usize)> {
             let low = u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?);
             let len = if low & 3 == 3 { 4 } else { 2 };
@@ -1451,7 +1547,6 @@ impl RiscV {
         // store/add/back-edge block containing it. `prefix` is the number of
         // instructions from this phase to the store-headed phase: add needs
         // add+branch (2), branch needs branch (1), store needs none.
-        let mut recognized = None;
         for back in [0usize, 2, 4, 6, 8] {
             let Some(head_off) = offset.checked_sub(back) else {
                 continue;
@@ -1488,54 +1583,21 @@ impl RiscV {
             if (branch_off as u32).wrapping_add(displacement as u32) != head_off as u32 {
                 continue;
             }
-            let prefix = if offset == head_off {
-                0
-            } else if offset == add_off {
-                2
-            } else if offset == branch_off {
-                1
-            } else {
-                continue;
+            let plan = StoreSpinDecode {
+                head_off,
+                add_off,
+                branch_off,
+                base_reg,
+                store_reg,
+                store_imm,
+                add_reg,
+                addend,
             };
-            recognized = Some((
-                head_off, base_reg, store_reg, store_imm, add_reg, addend, prefix,
-            ));
-            break;
+            if let Some(prefix) = plan.prefix(offset) {
+                return Some((plan, prefix));
+            }
         }
-        let Some((head_off, base_reg, store_reg, store_imm, add_reg, addend, prefix)) = recognized
-        else {
-            return 0;
-        };
-        if budget < prefix + 3 {
-            return 0;
-        }
-
-        let addr = self.read_reg(base_reg).wrapping_add(store_imm);
-        let iterations = (budget - prefix) / 3;
-        let retired = prefix + iterations * 3;
-        let prefix_adds = u32::from(prefix == 2);
-        let initial_add = self.read_reg(add_reg);
-        let final_store = if store_reg == add_reg {
-            initial_add
-                .wrapping_add(addend.wrapping_mul((prefix_adds + iterations - 1) as i32) as u32)
-        } else {
-            self.read_reg(store_reg)
-        };
-        // The bus decides whether the loop's stores may collapse into one
-        // (PMS, observers, flat-RAM window) and, only if so, commits the final
-        // value and the full RAM write count. A capability, not a downcast to
-        // `SystemBus`; a refusal has changed nothing on either side.
-        if !bus.commit_ram_store_spin(addr, final_store, u64::from(iterations)) {
-            return 0;
-        }
-        self.write_reg(
-            add_reg,
-            initial_add.wrapping_add(addend.wrapping_mul((prefix_adds + iterations) as i32) as u32),
-        );
-        self.pc = self.fetch_base.wrapping_add(head_off as u32);
-        self.reservation = None;
-        self.update_mtime_after_elapsed_cycles(u64::from(retired));
-        retired
+        None
     }
 
     fn invalidate_fetch_window(&mut self) {
@@ -3823,6 +3885,7 @@ impl Cpu for RiscV {
         self.invalidate_fetch_window();
         self.decode_cache.fill(None);
         self.spin_window_decode = None;
+        self.store_spin_decode = None;
         #[cfg(feature = "jit")]
         if let Some(jit) = self.jit_engine.as_mut() {
             jit.invalidate_blocks();

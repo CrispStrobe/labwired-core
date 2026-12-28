@@ -3972,11 +3972,12 @@ impl Cpu for Avr {
                     || self.ucsr0b & UCSRB_RXCIE != 0
                     || self.oc != oc_pins::OcState::default()))
             || self.usb.active();
-        // So do a timed ADC conversion, SPI transfer or busy USART.
+        // A part with only timed SPI has no ADC or USART work to poll.
+        // Keep checking the transfer, clear latch and SS input every batch.
         let irq_takeable = irq_takeable
             || (self.timed_units
-                && ((self.madc.active(self.adcsra) && self.has_timed_adc())
-                    || self.mega_spi_active()
+                && (self.mega_spi_active()
+                    || (self.has_timed_adc() && self.madc.active(self.adcsra))
                     || self.mega_usart_keeps_awake()));
         // The INC/RJMP spin touches no bus, so it can never push a pad edge:
         // it stays available under push capture, as long as the tap clock is
@@ -4293,6 +4294,31 @@ mod tests {
             );
         }
         assert_ne!(fast.data_read(0x38, &bus).unwrap() & 0x20, 0);
+    }
+
+    #[test]
+    fn inc_rjmp_does_not_skip_the_second_spi_controller() {
+        let mut cpu = Avr::new_model(AvrModel::Atmega328pb);
+        let mut bus = MockBus::new();
+        cpu.load_words(2, &[0x9523, 0xCFFE]);
+        cpu.pc = 2;
+        assert!(!cpu.has_timed_adc() && !cpu.has_timed_usart());
+        assert!(!cpu.mega_spi_active());
+        // SS as an output avoids a mode fault. Start an actual SPI1 transfer.
+        cpu.data_write(0x2d, 1 << 2, &mut bus).unwrap();
+        cpu.data_write(0xac, 0x50, &mut bus).unwrap();
+        cpu.data_write(0xae, 0x5a, &mut bus).unwrap();
+        assert!(cpu.mega_spi_active());
+        let cfg = SimulationConfig {
+            batch_mode_enabled: true,
+            ..Default::default()
+        };
+        cpu.step_batch(&mut bus, &[], &cfg, 64).unwrap();
+        assert_ne!(
+            cpu.data_read(0xad, &bus).unwrap() & 0x80,
+            0,
+            "SPI1 completion"
+        );
     }
 
     #[test]

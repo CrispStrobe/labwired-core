@@ -1618,6 +1618,37 @@ fn store_spin_window_matches_interpreter_state_and_accounting() {
 }
 
 #[test]
+fn store_spin_cache_rechecks_code_address_and_accounting() {
+    let (mut cpu, mut bus) = store_spin_fixture();
+    let config = crate::SimulationConfig::default();
+    for _ in 0..3 {
+        cpu.step(&mut bus, &[], &config).unwrap();
+    }
+    assert_eq!(cpu.try_store_spin_window(&mut bus, 6), 6);
+    assert!(cpu.store_spin_decode.is_some());
+    let saved_sp = cpu.x[2];
+    let before = bus.access_counts();
+    cpu.x[2] = 0x6000_0000;
+    assert_eq!(cpu.try_store_spin_window(&mut bus, 6), 0);
+    assert_eq!(bus.access_counts(), before);
+    cpu.x[2] = saved_sp;
+    // Replace each compressed instruction in the live window with C.NOP.
+    let start = cpu.pc.wrapping_sub(cpu.fetch_base) as usize;
+    let original = cpu.fetch_bytes;
+    for offset in [0, 2, 4] {
+        cpu.fetch_bytes[start + offset..start + offset + 2].copy_from_slice(&[1, 0]);
+        assert_eq!(cpu.try_store_spin_window(&mut bus, 6), 0);
+        assert_eq!(bus.access_counts(), before);
+        cpu.fetch_bytes = original;
+    }
+    // A changed stack pointer must select the new in-range destination.
+    cpu.x[2] += 4;
+    let value = cpu.x[10].wrapping_add(1);
+    assert_eq!(cpu.try_store_spin_window(&mut bus, 6), 6);
+    assert_eq!(&bus.ram.data[0x8c..0x90], &value.to_le_bytes());
+}
+
+#[test]
 fn store_spin_window_refuses_non_ram_and_changing_base() {
     let config = crate::SimulationConfig::default();
     let (mut cpu, mut bus) = store_spin_fixture();
@@ -1731,6 +1762,8 @@ fn spin_decode_cache_rejects_replaced_back_branch() {
     bus.extra_mem.push(patcher);
     let config = crate::SimulationConfig::default();
     cpu.step_batch(&mut bus, &[], &config, 64).unwrap();
+    // The first batch starts cold and only populates the fetch window.
+    assert_eq!(cpu.try_spin_window(&bus, 64), 64);
     assert!(cpu.spin_window_decode.is_some());
 
     cpu.x[6] = SPIN_IRAM + 4;
@@ -1739,6 +1772,7 @@ fn spin_decode_cache_rejects_replaced_back_branch() {
     cpu.step(&mut bus, &[], &config).unwrap();
     cpu.pc = SPIN_IRAM;
     cpu.step_batch(&mut bus, &[], &config, 64).unwrap();
+    assert_eq!(cpu.try_spin_window(&bus, 64), 0);
     assert_eq!(cpu.x[1], SPIN_IRAM + 8);
 }
 

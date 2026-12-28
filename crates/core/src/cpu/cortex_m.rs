@@ -4524,10 +4524,15 @@ impl CortexM {
             self.waiting_for_event = false;
             self.consume_event();
         }
-        // A short window must keep an opted-in WFI parked until it can wake.
-        // Preserve the fork's default spin behavior when idle acceleration is off.
+        // A debugger can observe S_SLEEP even when idle coalescing is off.
+        // Only a wake or explicit debug step may execute the resume instruction.
+        // Unattached, non-accelerated runs retain their default spin behavior.
         if self.sleeping {
-            if config.idle_fast_forward_enabled && !self.wfi_wake_pending() {
+            let debugging = self
+                .debug_halt
+                .as_ref()
+                .is_some_and(|halt| halt.c_debugen());
+            if (config.idle_fast_forward_enabled || debugging) && !self.wfi_wake_pending() {
                 return Ok(());
             }
             self.set_core_sleeping(false);

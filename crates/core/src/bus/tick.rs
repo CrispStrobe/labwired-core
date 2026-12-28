@@ -909,24 +909,6 @@ impl SystemBus {
         }
     }
 
-    /// The walk-free tick has no subscriber work while its sole observer
-    /// is unarmed. Explicit writes and external drives still use the hooks
-    /// above, and a write that re-arms the observer adopts the current levels.
-    #[cfg(feature = "event-scheduler")]
-    #[inline]
-    fn sample_gpio_edges_at_walk_free_tick(&mut self) {
-        if !self.gpio_edge_observers || self.irq_fabric.esp32c3.routing {
-            return;
-        }
-        if let Some(idx) = self.sole_gpio_edge_observer {
-            if !self.peripherals[idx].dev.gpio_edge_observation_active() {
-                self.last_gpio_in = None;
-                return;
-            }
-        }
-        self.observe_gpio_edges_unconditional();
-    }
-
     /// Whether bus index `idx` is one of the GPIO ports the edge pass reads.
     #[inline]
     pub(crate) fn is_edge_watched_gpio_port(&self, idx: usize) -> bool {
@@ -1731,6 +1713,28 @@ impl SystemBus {
 
 #[cfg(feature = "event-scheduler")]
 impl SystemBus {
+    /// The walk-free tick has no subscriber work while its sole observer
+    /// is unarmed. Explicit writes and external drives still use the hooks
+    /// above, and a write that re-arms the observer adopts the current levels.
+    #[inline]
+    fn sample_gpio_edges_at_walk_free_tick(&mut self) {
+        if !self.gpio_edge_observers || self.irq_fabric.esp32c3.routing {
+            return;
+        }
+        if let Some(idx) = self.sole_gpio_edge_observer {
+            if !self.peripherals[idx].dev.gpio_edge_observation_active() {
+                self.last_gpio_in = None;
+                return;
+            }
+        }
+        // Some controllers receive explicit pin events without any input
+        // words on this bus. Rebuilding the routing table clears this cache.
+        if matches!(self.gpio_port_idx, Some([None, None, None, None])) {
+            return;
+        }
+        self.observe_gpio_edges_unconditional();
+    }
+
     /// Park a level-hold event chain (`EventResult::level_hold`) of
     /// peripheral `idx` while every line in `lines` stands in the NVIC:
     /// enabled, pending and level-marked. Returns false (the caller re-arms

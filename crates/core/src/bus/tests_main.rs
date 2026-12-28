@@ -117,6 +117,23 @@ fn gpio_edge_snapshot_skips_generic_gpio_without_edge_observers() {
         (bus, gpio_reads)
     }
 
+    // A cached absence of ports must not outlive a routing change.
+    let mut late = SystemBus::empty();
+    late.add_peripheral("sink", 0x1000, 0x100, None, Box::new(EdgeObserver));
+    late.legacy_walk_disabled = true;
+    late.tick_peripherals_fully();
+    late.tick_peripherals_fully();
+    let reads = Arc::new(AtomicUsize::new(0));
+    late.add_peripheral(
+        "gpio0",
+        0x5000_0000,
+        0x1000,
+        None,
+        Box::new(CountedGpio(reads.clone())),
+    );
+    late.tick_peripherals_fully();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+
     let (mut without_observer, gpio_reads_without_observer) = bus_with_observer(false);
     without_observer.tick_peripherals_fully();
     assert_eq!(
