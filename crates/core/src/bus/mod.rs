@@ -973,6 +973,9 @@ pub struct SystemBus {
     /// per-cycle tick has any work at all (see `per_cycle_tick_is_trivial`)
     /// instead of scanning peripherals by name every cycle.
     gpio_edge_observers: bool,
+    /// Single GPIO observer, if there is exactly one. This makes its activity
+    /// check independent of the number of registered peripherals.
+    sole_gpio_edge_observer: Option<usize>,
     /// Set by `wire_stm32_timer_capture_pads` when at least one GPIO pad can
     /// feed a timer input, so the post-write hook drains timer-input edges
     /// only on buses that have any. One predictable false branch elsewhere.

@@ -526,7 +526,12 @@ impl SystemBus {
         self.route_spi_cs_on_write(idx);
         // A write into a GPIO port can move its input word (OUT/DIR/PIN_CNF):
         // raise the edge for the pad now, not at the next tick.
-        if self.gpio_edge_observers && self.is_edge_watched_gpio_port(idx) {
+        if self.gpio_edge_observers
+            && (self.is_edge_watched_gpio_port(idx)
+                || (self.sole_gpio_edge_observer == Some(idx)
+                    && self.last_gpio_in.is_none()
+                    && self.peripherals[idx].dev.gpio_edge_observation_active()))
+        {
             self.observe_gpio_edges_if_live();
         }
         // A store to a GPIO input register (a device driving a pad through

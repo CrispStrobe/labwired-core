@@ -87,6 +87,7 @@ pub struct Nrf52Gpiote {
     events_port: u32,
     inten: u32,
     config: [u32; 8],
+    event_channels: u8,
 
     /// Per-channel current output level — needed to honor POLARITY=Toggle
     /// (which has to know whether the pin is currently high or low).
@@ -355,6 +356,12 @@ impl Peripheral for Nrf52Gpiote {
                 let i = ((offset - OFF_CONFIG_0) / 4) as usize;
                 let new_cfg = value & CONFIG_WRITE_MASK;
                 self.config[i] = new_cfg;
+                let channel = 1u8 << i;
+                if new_cfg & CONFIG_MODE_MASK == 1 {
+                    self.event_channels |= channel;
+                } else {
+                    self.event_channels &= !channel;
+                }
                 self.sync_claim(i);
                 let outinit = new_cfg & CONFIG_OUTINIT_BIT != 0;
                 if new_cfg & CONFIG_MODE_MASK == CONFIG_MODE_TASK {
@@ -433,6 +440,12 @@ impl Peripheral for Nrf52Gpiote {
     /// [`crate::Peripheral::observes_gpio_edges`].
     fn observes_gpio_edges(&self) -> bool {
         true
+    }
+
+    fn gpio_edge_observation_active(&self) -> bool {
+        !cfg!(feature = "event-scheduler")
+            || !self.hosted_gpio_edges_scheduled()
+            || self.event_channels != 0
     }
 
     fn hosted_gpio_edges_scheduled(&self) -> bool {

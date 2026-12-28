@@ -1724,6 +1724,25 @@ fn spin_guest_store_invalidates_hot_loop() {
 }
 
 #[test]
+fn spin_decode_cache_rejects_replaced_back_branch() {
+    let (mut cpu, mut bus) = spin_fixture();
+    let mut patcher = crate::memory::LinearMemory::new(256, u64::from(SPIN_IRAM + 256));
+    patcher.data[..4].copy_from_slice(&0x0073_2023u32.to_le_bytes()); // sw x7,0(x6)
+    bus.extra_mem.push(patcher);
+    let config = crate::SimulationConfig::default();
+    cpu.step_batch(&mut bus, &[], &config, 64).unwrap();
+    assert!(cpu.spin_window_decode.is_some());
+
+    cpu.x[6] = SPIN_IRAM + 4;
+    cpu.x[7] = 0xffdf_f0ef; // jal x1,-4 changes the link register
+    cpu.pc = SPIN_IRAM + 256;
+    cpu.step(&mut bus, &[], &config).unwrap();
+    cpu.pc = SPIN_IRAM;
+    cpu.step_batch(&mut bus, &[], &config, 64).unwrap();
+    assert_eq!(cpu.x[1], SPIN_IRAM + 8);
+}
+
+#[test]
 fn spin_irq_enabled_and_waiting_cpu_use_interpreter() {
     let (mut cpu, mut bus) = spin_fixture();
     cpu.step_batch(&mut bus, &[], &crate::SimulationConfig::default(), 64)

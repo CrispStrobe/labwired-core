@@ -458,6 +458,7 @@ impl MegaUsarts {
 }
 
 /// USARTs this module models on `model`.
+#[inline]
 fn usart_count(model: AvrModel) -> usize {
     match model {
         AvrModel::Atmega2560 => 4,
@@ -635,6 +636,7 @@ impl Avr {
     }
 
     /// A USART is busy or may receive: a sleeping core is not skipped ahead.
+    #[inline]
     pub(super) fn mega_usart_keeps_awake(&self) -> bool {
         // Checked before every batch: models without timed USARTs must not
         // pay for the lock on the spin fast path.

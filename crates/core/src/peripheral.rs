@@ -604,6 +604,13 @@ pub trait Peripheral: std::fmt::Debug + Send {
         false
     }
 
+    /// Whether a registered edge observer currently needs periodic input
+    /// snapshots. A dormant observer may opt out only if its normal MMIO
+    /// configuration path activates observation and establishes a new baseline.
+    fn gpio_edge_observation_active(&self) -> bool {
+        true
+    }
+
     /// An edge observer may opt in when pad changes are captured at their
     /// source and pending effects reach the scheduler at the same boundary.
     /// Observers that need a periodic sample must keep the default.

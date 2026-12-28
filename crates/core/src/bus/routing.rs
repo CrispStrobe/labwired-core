@@ -693,7 +693,19 @@ impl SystemBus {
         // peripherals (`Peripheral::observes_gpio_edges`), not inferred from
         // port names: Silicon Labs letters its ports and an STM32 bus has four
         // ports and no consumer at all.
-        self.gpio_edge_observers = self.peripherals.iter().any(|p| p.dev.observes_gpio_edges());
+        let mut observers = self
+            .peripherals
+            .iter()
+            .enumerate()
+            .filter(|(_, peripheral)| peripheral.dev.observes_gpio_edges())
+            .map(|(index, _)| index);
+        let first = observers.next();
+        self.gpio_edge_observers = first.is_some();
+        self.sole_gpio_edge_observer = if observers.next().is_none() {
+            first
+        } else {
+            None
+        };
     }
 
     /// C6 merged interrupt threshold, read fresh from the stored register

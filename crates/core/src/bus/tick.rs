@@ -909,6 +909,24 @@ impl SystemBus {
         }
     }
 
+    /// The walk-free tick has no subscriber work while its sole observer
+    /// is unarmed. Explicit writes and external drives still use the hooks
+    /// above, and a write that re-arms the observer adopts the current levels.
+    #[cfg(feature = "event-scheduler")]
+    #[inline]
+    fn sample_gpio_edges_at_walk_free_tick(&mut self) {
+        if !self.gpio_edge_observers || self.irq_fabric.esp32c3.routing {
+            return;
+        }
+        if let Some(idx) = self.sole_gpio_edge_observer {
+            if !self.peripherals[idx].dev.gpio_edge_observation_active() {
+                self.last_gpio_in = None;
+                return;
+            }
+        }
+        self.observe_gpio_edges_unconditional();
+    }
+
     /// Whether bus index `idx` is one of the GPIO ports the edge pass reads.
     #[inline]
     pub(crate) fn is_edge_watched_gpio_port(&self, idx: usize) -> bool {
@@ -2060,7 +2078,7 @@ impl SystemBus {
             if self.esp32s3_irq_audit.is_some() {
                 self.audit_esp32s3_irq_boundary();
             }
-            self.observe_gpio_edges_if_live();
+            self.sample_gpio_edges_at_walk_free_tick();
             self.collect_enabled_nvic_interrupts(interrupts);
             return;
         }
@@ -2108,7 +2126,7 @@ impl SystemBus {
             if self.esp32s3_irq_audit.is_some() {
                 self.audit_esp32s3_irq_boundary();
             }
-            self.observe_gpio_edges_if_live();
+            self.sample_gpio_edges_at_walk_free_tick();
             let mut interrupts = Vec::new();
             self.collect_enabled_nvic_interrupts(&mut interrupts);
             return (interrupts, Vec::new());

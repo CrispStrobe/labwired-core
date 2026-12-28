@@ -40,6 +40,15 @@ pub struct RiscVDecodeCacheEntry {
     pub inst_len: u8,
 }
 
+/// A validated ADDI/back-branch pair. Each use compares both raw words
+/// against the current fetch window before applying the decoded operation.
+#[derive(Debug, Clone, Copy)]
+struct SpinWindowDecode {
+    words: u64,
+    reg: u8,
+    addend: i32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RiscVCoreProfile {
     /// ESP32-C3's machine performance-counter block. It does not implement
@@ -437,6 +446,7 @@ pub struct RiscV {
     systimer_poll_anchor: Option<u32>,
     systimer_poll_plan: Option<systimer_poll::Plan>,
     decode_cache: Box<[Option<RiscVDecodeCacheEntry>; 4096]>,
+    spin_window_decode: Option<SpinWindowDecode>,
     block_cache: super::riscv_block_cache::Rv32BlockCache,
 
     /// Side-effect-free instruction-fetch window over flash-XIP and linear
@@ -556,6 +566,7 @@ impl RiscV {
             systimer_poll_anchor: None,
             systimer_poll_plan: None,
             decode_cache: Box::new([None; 4096]),
+            spin_window_decode: None,
             block_cache: super::riscv_block_cache::Rv32BlockCache::new(),
             fetch_base: 0,
             fetch_len: 0,
@@ -1205,8 +1216,9 @@ impl RiscV {
     }
 
     /// Aggregate an ADDI/back-branch loop only inside an already-vetted fetch
-    /// window. Decode anew each batch: no promoted block can outlive a guest
-    /// store or restored code. Cold/non-code/cross-window PCs stay interpreted.
+    /// window. Compare both live opcode words for cached decoding, including
+    /// after a guest store or restore. Cold/non-code/cross-window PCs stay
+    /// interpreted.
     fn try_spin_window(&mut self, bus: &dyn Bus, budget: u32) -> u32 {
         if budget < 8
             // An armed trigger must see every access and fetch individually.
@@ -1229,22 +1241,31 @@ impl RiscV {
         };
         let word = u32::from_le_bytes(first.try_into().unwrap());
         let length = if word & 3 == 3 { 4 } else { 2 };
-        let (reg, addend) = match decode_rv32(word) {
-            Instruction::Addi { rd, rs1, imm } if rd != 0 && rd == rs1 => (rd, imm),
-            Instruction::CAddi { rd, imm } if rd != 0 => (rd, imm),
-            _ => return 0,
-        };
         let Some(second) = bytes.get(length..length + 4) else {
             return 0;
         };
         let branch = u32::from_le_bytes(second.try_into().unwrap());
-        let displacement = match decode_rv32(branch) {
-            Instruction::Jal { rd: 0, imm } | Instruction::CJ { imm } => imm,
-            _ => return 0,
+        let words = u64::from(word) | (u64::from(branch) << 32);
+        let SpinWindowDecode { reg, addend, .. } = match self.spin_window_decode {
+            Some(decoded) if decoded.words == words => decoded,
+            _ => {
+                let (reg, addend) = match decode_rv32(word) {
+                    Instruction::Addi { rd, rs1, imm } if rd != 0 && rd == rs1 => (rd, imm),
+                    Instruction::CAddi { rd, imm } if rd != 0 => (rd, imm),
+                    _ => return 0,
+                };
+                let displacement = match decode_rv32(branch) {
+                    Instruction::Jal { rd: 0, imm } | Instruction::CJ { imm } => imm,
+                    _ => return 0,
+                };
+                if (length as u32).wrapping_add(displacement as u32) != 0 {
+                    return 0;
+                }
+                let decoded = SpinWindowDecode { words, reg, addend };
+                self.spin_window_decode = Some(decoded);
+                decoded
+            }
         };
-        if (length as u32).wrapping_add(displacement as u32) != 0 {
-            return 0;
-        }
         let retired = budget & !1;
         let delta = addend.wrapping_mul((retired / 2) as i32) as u32;
         self.write_reg(reg, self.read_reg(reg).wrapping_add(delta));
@@ -3801,6 +3822,7 @@ impl Cpu for RiscV {
     fn invalidate_code_caches(&mut self) {
         self.invalidate_fetch_window();
         self.decode_cache.fill(None);
+        self.spin_window_decode = None;
         #[cfg(feature = "jit")]
         if let Some(jit) = self.jit_engine.as_mut() {
             jit.invalidate_blocks();

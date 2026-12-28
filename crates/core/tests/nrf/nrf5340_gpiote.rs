@@ -124,6 +124,33 @@ fn gpiote_task_set_updates_selected_gpio0_input_latch() {
 }
 
 #[test]
+fn arming_gpiote_adopts_live_levels_and_captures_the_first_edge() {
+    let (chip, mut bus) = nrf5340_bus();
+    let gpiote = peripheral_base(&chip, "gpiote0");
+    let gpio = bus.find_peripheral_index_by_name("gpio0").unwrap();
+    let events_in0 = gpiote + 0x100;
+    let event_toggle = 1 | (PIN << 8) | (3 << 16);
+
+    bus.tick_peripherals_fully();
+    assert!(bus.set_peripheral_gpio_input(gpio, PIN as u8, true));
+    bus.tick_peripherals_fully();
+    bus.write_u32(gpiote + GPIOTE_CONFIG0, event_toggle)
+        .unwrap();
+    bus.tick_peripherals_fully();
+    assert_eq!(
+        bus.read_u32(events_in0).unwrap(),
+        0,
+        "arming is not an edge"
+    );
+
+    // A drive that comes from model state instead of the bus input hook must
+    // still be detected by the active observer's periodic sample.
+    assert!(bus.peripherals[gpio].dev.set_gpio_input(PIN as u8, false));
+    bus.tick_peripherals_fully();
+    assert_eq!(bus.read_u32(events_in0).unwrap(), 1, "first falling edge");
+}
+
+#[test]
 fn legacy_fuzzy_gpio_type_does_not_latch_a_gpiote_task() {
     let (chip, mut bus) = nrf5340_bus_with_gpiote_type("nrf5340_gpiote_stub");
     let gpiote = peripheral_base(&chip, "gpiote0");

@@ -646,6 +646,7 @@ impl SystemBus {
             esp32c3_pms_armed: false,
             flash_models_ops: false,
             gpio_edge_observers: false,
+            sole_gpio_edge_observer: None,
             timer_capture_wired: false,
             wire_inputs_live: false,
             pad_watch_live: false,

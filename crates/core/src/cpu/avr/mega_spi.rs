@@ -330,9 +330,11 @@ impl Avr {
     /// Something the boundary poll must look at.
     #[inline]
     pub(super) fn mega_spi_active(&self) -> bool {
-        self.spi_units()
-            .iter()
-            .any(|&u| self.spi_unit(u).active(&self.io))
+        match self.spi_units() {
+            [] => false,
+            [unit] => self.spi_unit(*unit).active(&self.io),
+            units => units.iter().any(|&u| self.spi_unit(u).active(&self.io)),
+        }
     }
 
     /// Instruction-boundary work: transfer completion and the SS mode fault.
