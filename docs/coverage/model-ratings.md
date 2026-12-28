@@ -122,7 +122,7 @@ same fields but never their source, chip YAML, binary or build paths.
 | atmega2561 | open | L1 | 11 | — | — | ≥1× (CI) | [doc](docs/boards/atmega2561.md) |
 | atmega4809 | open | L1 | 21 | — | — | ≥1× (CI) | — |
 | atmega32u4 | open | L0 | 8 | 869.6 | 7.7 | ≥1× (CI) | — |
-| mimxrt1062-teensy41 | open | L0 | 49 | — | — | ≥1× (CI) | — |
+| mimxrt1062-teensy41 | open | L0 | 54 | — | — | ≥1× (CI) | — |
 | atmega1284p | open | L1 | 9 | 2169.1 | 1527.5 | ≥1× (CI) | — |
 | atmega644p | open | L1 | 9 | 1707.1 | 1065.5 | ≥1× (CI) | — |
 | atmega168 | open | L1 | 7 | 1662.1 | 1020.5 | ≥1× (CI) | — |
