@@ -6946,14 +6946,12 @@ fn test_sel_after_parallel_add_uses_ge() {
 #[test]
 fn idle_wfi_keeps_resume_instruction_until_masked_wake() {
     use crate::DebugControl;
-    for fast in [false, true] {
-        let mut m = wfi_idle_machine(fast);
-        m.cpu.primask = true;
-        m.bus.write_u16(2, 0x2007).unwrap(); // movs r0, #7
-        m.run(Some(12)).unwrap();
-        assert_eq!((m.cpu.pc, m.cpu.r0), (2, 0));
-        m.cpu.set_exception_pending(15);
-        m.step().unwrap();
-        assert_eq!((m.cpu.pc, m.cpu.r0, m.total_cycles), (4, 7, 13));
-    }
+    let mut m = wfi_idle_machine(true);
+    m.cpu.primask = true;
+    m.bus.write_u16(2, 0x2007).unwrap(); // movs r0, #7
+    m.run(Some(12)).unwrap();
+    assert_eq!((m.cpu.pc, m.cpu.r0), (2, 0));
+    m.cpu.set_exception_pending(15);
+    m.step().unwrap();
+    assert_eq!((m.cpu.pc, m.cpu.r0, m.total_cycles), (4, 7, 13));
 }

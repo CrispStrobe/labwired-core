@@ -30,8 +30,6 @@ same fields but never their source, chip YAML, binary or build paths.
 | mimxrt595s | open | L1 | 20 | 676.2 | 1.4 | ≥1× (CI) | [doc](docs/boards/mimxrt595s.md) |
 | sam4s16c | open | L1 | 21 | — | — | ≥1× (CI) | [doc](docs/boards/sam4s16c.md) |
 | stm32f072 | open | L1 | 39 | 695.7 | 1.6 | ≥1× (CI) | [doc](docs/boards/stm32f072.md) |
-| nrf54l05 | open | L0 | 6 | 668.0 | 1.3 | ≥1× (CI) | [doc](docs/boards/nrf54l05.md) |
-| nrf54l10 | open | L0 | 6 | 668.0 | 1.3 | ≥1× (CI) | [doc](docs/boards/nrf54l10.md) |
 | nrf54l15 | open | L1 | 35 | 869.0 | 1.9 | ≥1× (CI) | [doc](docs/boards/nrf54l15.md) |
 | atsamd21g18a | open | L1 | 21 | 680.8 | 1.4 | ≥1× (CI) | [doc](docs/boards/atsamd21g18a.md) |
 | atsamd21e15a | open | L0 | 13 | 668.0 | 1.4 | ≥1× (CI) | — |

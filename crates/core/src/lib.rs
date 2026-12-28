@@ -2916,6 +2916,12 @@ impl<C: Cpu> Machine<C> {
         // `Vec` per drain; restored at the end with its capacity intact.
         let mut due = std::mem::take(&mut self.due_events_scratch);
         self.sched.drain_due_into(&mut due);
+        if !due.is_empty() {
+            // Trace scheduler-driven transactions at the committed cycle.
+            // Between CPU windows the trace clock can still hold the start
+            // of the last window, whose size varies by execution mode.
+            self.bus.bus_trace.set_cycle(now);
+        }
         for ev in due.drain(..) {
             let idx = ev.peripheral_idx as usize;
             if idx >= self.bus.peripherals.len() {
