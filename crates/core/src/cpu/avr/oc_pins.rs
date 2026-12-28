@@ -424,10 +424,15 @@ impl Avr {
     /// Push the waveform levels onto the pads after the timers moved. One
     /// bus write per pad change; nothing while no `COMnx` bit is set.
     #[inline]
+    #[inline]
     pub(super) fn sync_oc_pins(&mut self, bus: &mut dyn Bus) {
-        if self.oc == OcState::default() && !self.any_com() {
-            return;
+        if self.oc != OcState::default() || self.any_com() {
+            self.sync_live_oc_pins(bus);
         }
+    }
+
+    #[inline(never)]
+    fn sync_live_oc_pins(&mut self, bus: &mut dyn Bus) {
         let next = self.oc_override();
         if next == self.oc {
             return;
