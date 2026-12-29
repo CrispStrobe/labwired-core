@@ -1028,3 +1028,80 @@ def test_failed_callgrind_cannot_publish_a_measurement(monkeypatch):
     monkeypatch.setattr(bp.subprocess, "run", failed)
     with pytest.raises(RuntimeError, match="exited 7"):
         bp.measure_once(Path("cli"), Path("board.yaml"), Path("fw.elf"), 200_000, bp.MODE_BATCH)
+
+
+def test_asset_retention_streams_and_rechecks_identical_size_changes(tmp_path, monkeypatch):
+    import hashlib
+
+    source = tmp_path / "cli"
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    monkeypatch.setattr(bp, "_ASSET_BLOCK", 4)
+    monkeypatch.setattr(bp, "_asset_hints", {})
+    original_open = Path.open
+    reads = []
+
+    def bounded_open(path, mode="r", *args, **kwargs):
+        stream = original_open(path, mode, *args, **kwargs)
+        if mode == "rb":
+            read = stream.read
+
+            def bounded_read(n=-1):
+                assert 0 < n <= 4
+                reads.append(path)
+                return read(n)
+
+            stream.read = bounded_read
+        return stream
+
+    monkeypatch.setattr(Path, "open", bounded_open)
+    for payload in (b"012345678", b"012345679", b"012345678", b""):
+        source.write_bytes(payload)
+        key = hashlib.sha256(payload).hexdigest()
+        expected = {"sha256": key, "bytes": len(payload)}
+        assert bp._retain_asset(assets, source) == expected
+        reads.clear()
+        assert bp._retain_asset(assets, source) == expected
+        assert reads.count(source) == (len(payload) + 3) // 4 + 1
+        assert assets / key in reads
+    assert len(list(assets.iterdir())) == 3
+
+
+@pytest.mark.parametrize("corrupt", [b"originaL", b"origina", b"original!"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_asset_retention_rejects_corruption_with_or_without_hint(tmp_path, monkeypatch, corrupt, warm):
+    monkeypatch.setattr(bp, "_asset_hints", {})
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    source = tmp_path / "cli"
+    source.write_bytes(b"original")
+    key = bp._retain_asset(assets, source)["sha256"]
+    saved = assets / key
+    saved.write_bytes(corrupt)
+    if not warm:
+        bp._asset_hints.clear()
+    with pytest.raises(RuntimeError, match="measurement asset collision"):
+        bp._retain_asset(assets, source)
+    assert saved.read_bytes() == corrupt
+
+
+def test_asset_retention_refuses_mid_copy_change(tmp_path, monkeypatch):
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    source = tmp_path / "cli"
+    source.write_bytes(b"first")
+    original_open = Path.open
+    reads = 0
+
+    def change_on_reopen(path, mode="r", *args, **kwargs):
+        nonlocal reads
+        if path == source and mode == "rb":
+            reads += 1
+            if reads == 2:
+                source.write_bytes(b"other")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", change_on_reopen)
+    with pytest.raises(RuntimeError, match="asset changed during retention"):
+        bp._retain_asset(assets, source)
+    assert not list(assets.iterdir())

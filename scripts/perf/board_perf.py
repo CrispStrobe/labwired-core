@@ -152,6 +152,7 @@ USAGE
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -1071,6 +1072,58 @@ def same_loop_baselines(baselines: dict, ratio: float = SAME_LOOP_RATIO) -> list
     return found
 
 
+# Only a lookup hint. Every invocation still hashes the input and compares
+# the saved bytes. The release CLI can exceed 500 MiB and is used by every run.
+_asset_hints: dict[Path, str] = {}
+_ASSET_BLOCK = 1024 * 1024
+
+
+def _retain_asset(assets: Path, source: Path) -> dict:
+    hint = _asset_hints.get(source)
+    candidate = assets / hint if hint else None
+    digest = hashlib.sha256()
+    size = 0
+    compare = candidate is not None and candidate.is_file()
+    with source.open("rb") as src, (candidate.open("rb") if compare else nullcontext()) as saved:
+        same = True
+        while block := src.read(_ASSET_BLOCK):
+            digest.update(block)
+            size += len(block)
+            if saved is not None and saved.read(len(block)) != block:
+                same = False
+        key = digest.hexdigest()
+        if saved is not None and key == hint:
+            if not same or saved.read(1):
+                raise RuntimeError("measurement asset collision")
+            return {"sha256": key, "bytes": size}
+
+    # First use or changed input. Check again during the copy, and remove
+    # only a partial asset created by this invocation if the source changed.
+    destination = assets / key
+    existing = destination.exists()
+    copied = hashlib.sha256()
+    with source.open("rb") as src:
+        output = destination.open("rb" if existing else "xb")
+        try:
+            with output:
+                while block := src.read(_ASSET_BLOCK):
+                    copied.update(block)
+                    if not existing:
+                        output.write(block)
+                    elif output.read(len(block)) != block:
+                        raise RuntimeError("measurement asset collision")
+                if existing and output.read(1):
+                    raise RuntimeError("measurement asset collision")
+                if copied.hexdigest() != key:
+                    raise RuntimeError("measurement asset changed during retention")
+        except BaseException:
+            if not existing:
+                destination.unlink()
+            raise
+    _asset_hints[source] = key
+    return {"sha256": key, "bytes": size}
+
+
 def retain_measurement(root: Path, command: list[str], env: dict[str, str],
                        proc: subprocess.CompletedProcess, callgrind: Path,
                        cli: Path, chip: Path, firmware: Path, steps: int, mode: str) -> None:
@@ -1080,16 +1133,7 @@ def retain_measurement(root: Path, command: list[str], env: dict[str, str],
     assets.mkdir(exist_ok=True)
     identities = {}
     for label, source in [("cli", cli), ("chip", chip), ("firmware", firmware)]:
-        raw = source.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        destination = assets / digest
-        if destination.exists():
-            if destination.read_bytes() != raw:
-                raise RuntimeError("measurement asset collision")
-        else:
-            with destination.open("xb") as output:
-                output.write(raw)
-        identities[label] = {"sha256": digest, "bytes": len(raw)}
+        identities[label] = _retain_asset(assets, source)
     packet = Path(tempfile.mkdtemp(prefix="sample-", dir=root))
     files = {"stdout.txt": proc.stdout.encode(), "stderr.txt": proc.stderr.encode()}
     if callgrind.exists():
