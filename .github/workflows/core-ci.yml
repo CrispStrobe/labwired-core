@@ -1261,15 +1261,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Keep merge bases, but omit historical file contents.
           fetch-depth: 0
+          filter: blob:none
       - name: Does this PR touch what the suites guard?
         id: scope
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          set -euo pipefail
           if [ -z "$BASE" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          changed="$(git diff --name-only "$BASE"...HEAD)"
-          if printf '%s\n' "$changed" | grep -qE '^(scripts/perf/|scripts/ci/(test_)?cortex_m_|scripts/ci/fixtures/cortex_m_|\.github/workflows/(core-ci|core-identity)\.yml$)'; then
+          changed="$(git diff --no-renames --name-only "$BASE"...HEAD)"
+          if grep -qE '^(scripts/perf/|scripts/ci/(test_)?cortex_m_|scripts/ci/fixtures/cortex_m_|\.github/workflows/(core-ci|core-identity)\.yml$)' <<< "$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1300,7 +1303,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Keep merge bases, but omit historical file contents.
           fetch-depth: 0
+          filter: blob:none
       - name: Does this PR touch the CI scripts?
         id: scope
         env:
@@ -1310,7 +1315,7 @@ jobs:
           if [ -z "$BASE" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           # Let Git finish before matching. An early grep exit can give Git
           # SIGPIPE on large diffs, and a bad base must fail the step.
-          changed="$(git diff --name-only "$BASE"...HEAD)"
+          changed="$(git diff --no-renames --name-only "$BASE"...HEAD)"
           if grep -Eq '^(scripts/|validation/|examples/nrf52840-secure-boot-lab/|\.github/workflows/core-ci\.yml$)' <<< "$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -1923,7 +1928,9 @@ jobs:
       # Full history so the changed-path check can diff against the base.
       - uses: actions/checkout@v4
         with:
+          # Keep merge bases, but omit historical file contents.
           fetch-depth: 0
+          filter: blob:none
 
       - name: Does this change touch anything a demo lab can observe?
         id: scope
@@ -1938,8 +1945,8 @@ jobs:
           # Simulator, device descriptors, chip/system configs, the labs, this
           # lane's own script and this workflow. Anything else cannot change what
           # a lab firmware sees.
-          changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(crates/|configs/|examples/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/ci/lab-smoke-from-source\.sh$|\.github/workflows/core-ci\.yml$)'; then
+          changed="$(git diff --no-renames --name-only "$BASE_SHA"...HEAD)"
+          if grep -Eq '^(crates/|configs/|examples/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/ci/lab-smoke-from-source\.sh$|\.github/workflows/core-ci\.yml$)' <<< "$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1975,7 +1982,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Keep merge bases, but omit historical file contents.
           fetch-depth: 0
+          filter: blob:none
       - name: Select changes affecting the XIAO and chip smoke guests
         id: scope
         env:
@@ -1986,7 +1995,7 @@ jobs:
           if [ "$EVENT" != pull_request ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
+            changed="$(git diff --no-renames --name-only "$BASE_SHA"...HEAD)"
             if grep -Eq \
                 -e '^(crates/|configs/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/core-ci\.yml$)' \
                 -e '^examples/(seeed-xiao-nrf52840-sense|stm32l475vet6-smoke|atsamd21[egj]1[5-8]a-smoke|atmega(168|644p|1284p)-io|esp32s31-io|esp8266-uart-smoke|kw41z-iot-activity|ch32v307vct6)/' \

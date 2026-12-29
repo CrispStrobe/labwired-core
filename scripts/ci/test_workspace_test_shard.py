@@ -168,14 +168,20 @@ def test_ci_scripts_also_run_on_python_313_with_the_same_files():
     assert "|| true" not in mine and "continue-on-error" not in leg
 
 
-@pytest.mark.parametrize("changed, expected", [
-    ("scripts/prepare-rv1103-modules.py", "run=true"),
-    ("validation/test_registry_dir.py", "run=true"),
-    ("examples/nrf52840-secure-boot-lab/test_make_packages.py", "run=true"),
-    ("docs/README.md", "run=false"),
+@pytest.mark.parametrize("job, changed, expected", [
+    ("pr-ci-scripts-py313", "scripts/prepare-rv1103-modules.py", "run=true"),
+    ("pr-ci-scripts-py313", "validation/test_registry_dir.py", "run=true"),
+    ("pr-ci-scripts-py313", "examples/nrf52840-secure-boot-lab/test_make_packages.py", "run=true"),
+    ("pr-ci-scripts-py313", "docs/README.md", "run=false"),
+    ("pr-cortex-m-perf-suites", "scripts/perf/board_perf.py", "run=true"),
+    ("pr-cortex-m-perf-suites", "docs/README.md", "run=false"),
+    ("lab-smoke-from-source", "crates/core/src/lib.rs", "run=true"),
+    ("lab-smoke-from-source", "docs/README.md", "run=false"),
+    ("xiao-source-guest", "examples/stm32l475vet6-smoke/io-smoke.yaml", "run=true"),
+    ("xiao-source-guest", "docs/README.md", "run=false"),
 ])
-def test_py313_scope_handles_large_diffs_and_git_failure(tmp_path, changed, expected):
-    steps = core_workflow_jobs()["pr-ci-scripts-py313"]["steps"]
+def test_scope_handles_large_diffs_and_git_failure(tmp_path, job, changed, expected):
+    steps = core_workflow_jobs()[job]["steps"]
     scope = next(step["run"] for step in steps if step.get("id") == "scope")
     output = tmp_path / "output"
     # Match the first line with more than a pipe buffer still to write.
@@ -187,11 +193,12 @@ def test_py313_scope_handles_large_diffs_and_git_failure(tmp_path, changed, expe
     }
     """
     cmd = ["bash", "-eo", "pipefail", "-c", fake_git + scope]
-    env = dict(os.environ, GITHUB_OUTPUT=str(output), CHANGED=changed, BASE="base")
+    env = dict(os.environ, GITHUB_OUTPUT=str(output), CHANGED=changed,
+               EVENT="pull_request", BASE="base", BASE_SHA="base")
     subprocess.run(cmd, env=env, check=True, capture_output=True)
     assert output.read_text().splitlines() == [expected]
     output.unlink()
-    result = subprocess.run(cmd, env=dict(env, BASE="missing"), capture_output=True)
+    result = subprocess.run(cmd, env=dict(env, BASE="missing", BASE_SHA="missing"), capture_output=True)
     assert result.returncode == 42
     assert not output.exists()
 

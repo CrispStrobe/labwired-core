@@ -173,6 +173,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Test the downloaded wheel against the real guest in isolation.
+          sparse-checkout: /tests/fixtures/uart-ok-thumbv7m.elf
+          sparse-checkout-cone-mode: false
 
       - uses: actions/setup-python@v5
         with:
