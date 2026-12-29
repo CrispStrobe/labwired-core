@@ -147,6 +147,40 @@ def test_cortex_m_perf_suites_run_on_prs_and_fail_on_any_red_suite():
     assert "|| true" not in run and "continue-on-error" not in job
 
 
+def test_cortex_m_pr_and_direct_entry_points_collect_each_control_once(monkeypatch):
+    import runpy
+    import types
+    import unittest
+
+    def identities(suite):
+        for case in suite:
+            if isinstance(case, unittest.TestSuite):
+                yield from identities(case)
+            else:
+                yield case.id().split(".", 1)[1]
+
+    job = core_workflow_jobs()["pr-cortex-m-perf-suites"]
+    run = next(step["run"] for step in job["steps"] if "-m unittest" in step.get("run", ""))
+    command = next(line.split() for line in run.splitlines() if "-m unittest" in line)
+    modules = [word for word in command if word.startswith("test_")]
+    loader = unittest.TestLoader()
+    pr = list(identities(loader.loadTestsFromNames(modules)))
+
+    # Collect the direct Core Identity invocation without executing its cases.
+    calls = []
+    monkeypatch.setattr(unittest, "main", lambda: calls.append(True))
+    script = Path(__file__).with_name("test_cortex_m_perf_evidence.py")
+    namespace = runpy.run_path(str(script), run_name="__main__")
+    direct = list(identities(loader.loadTestsFromModule(types.SimpleNamespace(**namespace))))
+    assert calls == [True]
+    assert not loader.errors
+    assert {name.split(".")[0] for name in pr} >= {
+        "PerformanceControls", "CollectorOwnershipControls", "DiagnosticsControls", "RawProfileControls"
+    }
+    assert len(pr) == len(set(pr))
+    assert sorted(pr) == sorted(direct)
+
+
 def test_ci_scripts_also_run_on_python_313_with_the_same_files():
     jobs = core_workflow_jobs()
     leg = jobs["pr-ci-scripts-py313"]
