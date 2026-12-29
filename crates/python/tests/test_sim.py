@@ -257,8 +257,15 @@ RING_SYSTEM = ROOT / 'examples/nrf54l15-smart-ring/system.yaml'
 
 def test_inject_fault_lockstep_verdicts():
     with labwired.Sim(RING_ELF, system=RING_SYSTEM) as s:
-        crash = s.inject_fault('register_bit_flip', register='pc', bit=28, at_cycle=500,
+        fetch = dict(kind='register_bit_flip', register='pc', bit=28)
+        handled = s.inject_fault(**fetch, at_cycle=500, until_cycle=20_000)
+        assert handled['verdict'] == 'output_changed'
+        assert handled['faulted']['pc'] == 0x40  # HardFault self-loop
+        assert handled['faulted']['stopped'] is None
+        crash = s.inject_fault(faults=[dict(fetch, at_cycle=500), dict(fetch, at_cycle=510)],
                                until_cycle=20_000)
+        assert len(crash['injected']) == 2
+        assert crash['injected'][1]['pc'] == 0x40
         assert crash['verdict'] == 'crashed'
         assert 'Memory access violation' in crash['faulted']['stopped']
         out = s.inject_fault('register_bit_flip', register='R0', bit=3, at_cycle=500,

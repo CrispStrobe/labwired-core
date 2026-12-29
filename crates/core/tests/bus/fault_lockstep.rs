@@ -47,19 +47,33 @@ fn flip(register: &str, bit: u8) -> FaultAction {
 }
 
 /// Every verdict the engine can give, each reached on the same real firmware
-/// by a different fault at cycle 500 of a 20 000-cycle run.
+/// by a different fault plan starting at cycle 500 of a 20 000-cycle run.
 #[test]
 fn each_verdict_on_real_firmware() {
     let s = open_ring();
     let f = common::smart_ring_fixture();
 
-    // A PC flip into unmapped space: the faulted core faults on the fetch.
-    let r = s
-        .fault_experiment(&plan(500, flip("pc", 28), 20_000))
-        .unwrap();
-    assert_eq!(r.verdict, FaultVerdict::Crashed, "{}", r.summary);
+    // The first bad fetch vectors to the ring's HardFault self-loop.
+    let mut fetch = plan(500, flip("pc", 28), 20_000);
+    let r = s.fault_experiment(&fetch).unwrap();
+    assert_eq!(r.verdict, FaultVerdict::OutputChanged, "{}", r.summary);
     assert_eq!(r.injected.len(), 1);
     assert_eq!(r.injected[0].applied_cycle, 500);
+    assert_eq!(r.faulted.pc, 0x40);
+    assert!(r.faulted.stopped.is_none());
+    assert!(r.golden.stopped.is_none());
+    assert_eq!(r.golden.cycles, 20_000);
+
+    // A second bad fetch inside HardFault cannot escalate again (LOCKUP).
+    fetch.faults.push(ScheduledFault {
+        at_cycle: 510,
+        action: flip("pc", 28),
+    });
+    let r = s.fault_experiment(&fetch).unwrap();
+    assert_eq!(r.verdict, FaultVerdict::Crashed, "{}", r.summary);
+    assert_eq!(r.injected.len(), 2);
+    assert_eq!(r.injected[0].applied_cycle, 500);
+    assert_eq!(r.injected[1].pc, 0x40);
     let stop = r.faulted.stopped.as_deref().unwrap();
     assert!(stop.contains("Memory access violation"), "{stop}");
     assert!(r.golden.stopped.is_none());
