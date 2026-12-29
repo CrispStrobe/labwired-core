@@ -49,6 +49,22 @@ def test_issue_tracking_only_mutates_shipped_main(step_name, verdict):
     )
 
 
+def test_ir_measurement_preserves_a_failed_real_time_verdict():
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/core-perf.yml").read_text())
+    job = workflow["jobs"]["board-throughput"]
+    steps = job["steps"]
+    rtx = next(step for step in steps if step.get("id") == "rtx")
+    ir = next(step for step in steps if step.get("id") == "perf")
+    assert steps.index(rtx) < steps.index(ir)
+    assert not any(step.get("continue-on-error") for step in [job, rtx, ir])
+    assert "board_rtx.py --min-rtx 1.0" in rtx["run"]
+    assert "board_perf.py --require-all" in ir["run"]
+    assert ir["if"] == (
+        "${{ !cancelled() && (steps.rtx.outcome == 'success' || steps.rtx.outcome == 'failure') }}"
+    )
+
+
 def _chip(flash: int, ram: int, arch: str = "arm") -> dict:
     return {"arch": arch, "flash": {"base": flash}, "ram": {"base": ram}}
 

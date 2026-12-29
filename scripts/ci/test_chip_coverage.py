@@ -843,21 +843,24 @@ def test_chip_smoke_step_runs_real_script_paths_and_propagates_errors(tmp_path):
     assert not step.get("continue-on-error")
     build = tmp_path / "examples/esp32s31-io/build.sh"
     stm_build = tmp_path / "examples/stm32l475vet6-smoke/firmware/build.sh"
+    h7_build = tmp_path / "examples/stm32h750zbt6-smoke/firmware/build.sh"
     cli = tmp_path / "target/debug/labwired"
-    for tool in (build, stm_build, cli):
+    for tool in (build, stm_build, h7_build, cli):
         tool.parent.mkdir(parents=True)
     build.write_text("#!/bin/sh\ntouch target/esp32s31-io.elf\n")
     stm_build.write_text("#!/bin/sh\ntouch target/stm32l475vet6.elf\n")
+    h7_build.write_text("#!/bin/sh\ntouch target/stm32h750zbt6.elf\n")
     cli.write_text("""#!/bin/sh
 set -eu
 test "$1" = test && test "$2" = --script && test "$4" = --output-dir || exit 2
 test -f target/stm32l475vet6.elf
+test -f target/stm32h750zbt6.elf
 test -f target/esp32s31-io.elf
 test "$LABWIRED_ESP32S31_ROM" = ""
 echo "$3 $5" >> calls
 if test -f reject && test "$5" = out/chips/atmega644p; then exit 29; fi
 """)
-    for tool in (build, stm_build, cli):
+    for tool in (build, stm_build, h7_build, cli):
         tool.chmod(0o755)
     cmd = ["bash", "-c", step["run"]]
     subprocess.run(cmd, cwd=tmp_path, check=True)
@@ -875,11 +878,11 @@ if test -f reject && test "$5" = out/chips/atmega644p; then exit 29; fi
         firmware = (script.parent / doc["inputs"]["firmware"]).resolve()
         if chip == "esp32s31":
             assert firmware == REPO_ROOT / "target/esp32s31-io.elf"
-        elif chip == "stm32l475vet6":
-            assert firmware == REPO_ROOT / "target/stm32l475vet6.elf"
+        elif chip in {"stm32l475vet6", "stm32h750zbt6"}:
+            assert firmware == REPO_ROOT / f"target/{chip}.elf"
         else:
             assert firmware.read_bytes()[:4] == b"\x7fELF"
     assert chips == {"atmega168", "atmega644p", "atmega1284p", "esp32s31",
-                     "esp8266", "mkw41z4", "ch32v307vct6", "stm32l475vet6"}
+                     "esp8266", "mkw41z4", "ch32v307vct6", "stm32l475vet6", "stm32h750zbt6"}
     (tmp_path / "reject").touch()
     assert subprocess.run(cmd, cwd=tmp_path).returncode == 29

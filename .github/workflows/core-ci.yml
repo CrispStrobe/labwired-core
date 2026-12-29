@@ -1998,7 +1998,7 @@ jobs:
             changed="$(git diff --no-renames --name-only "$BASE_SHA"...HEAD)"
             if grep -Eq \
                 -e '^(crates/|configs/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/core-ci\.yml$)' \
-                -e '^examples/(seeed-xiao-nrf52840-sense|stm32l475vet6-smoke|atsamd21[egj]1[5-8]a-smoke|atmega(168|644p|1284p)-io|esp32s31-io|esp8266-uart-smoke|kw41z-iot-activity|ch32v307vct6)/' \
+                -e '^examples/(seeed-xiao-nrf52840-sense|stm32(l475vet6|h750zbt6)-smoke|atsamd21[egj]1[5-8]a-smoke|atmega(168|644p|1284p)-io|esp32s31-io|esp8266-uart-smoke|kw41z-iot-activity|ch32v307vct6)/' \
                 -e '^tests/fixtures/(avr/atmega(168|644p|1284p)-|kw41z-lcd-activity|esp8266-uart-smoke)' <<< "$changed"; then
               echo "run=true" >> "$GITHUB_OUTPUT"
             else
@@ -2055,7 +2055,7 @@ jobs:
 
       # Share the existing event-scheduler CLI on PRs and manual runs.
       # Keep each guest's results separate from the XIAO evidence.
-      - name: Install the STM32L475 guest compiler
+      - name: Install the STM32 guest compiler
         if: steps.scope.outputs.run == 'true'
         uses: ./.github/actions/apt-install-cached
         with:
@@ -2065,9 +2065,11 @@ jobs:
         run: |
           set -euo pipefail
           bash examples/stm32l475vet6-smoke/firmware/build.sh
+          bash examples/stm32h750zbt6-smoke/firmware/build.sh
           examples/esp32s31-io/build.sh
           export LABWIRED_ESP32S31_ROM=''
           target/debug/labwired test --script examples/stm32l475vet6-smoke/io-smoke.yaml --output-dir out/chips/stm32l475vet6
+          target/debug/labwired test --script examples/stm32h750zbt6-smoke/io-smoke.yaml --output-dir out/chips/stm32h750zbt6
           target/debug/labwired test --script examples/esp32s31-io/io-smoke.yaml --output-dir out/chips/esp32s31
           target/debug/labwired test --script examples/atmega168-io/io-smoke.yaml --output-dir out/chips/atmega168
           target/debug/labwired test --script examples/atmega644p-io/io-smoke.yaml --output-dir out/chips/atmega644p

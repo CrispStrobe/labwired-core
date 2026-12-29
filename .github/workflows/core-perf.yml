@@ -204,6 +204,7 @@ jobs:
           git checkout -- scripts/perf/rtf_baselines.json
 
       - name: Require real time on every chip
+        id: rtx
         run: |
           set -o pipefail
           python3 scripts/perf/board_rtx.py --min-rtx 1.0 \
@@ -217,6 +218,9 @@ jobs:
       # never hide whether the product actually meets real time.
       - name: Measure per-board throughput
         id: perf
+        # A failed real-time gate still fails this job. Collect independent
+        # instruction counts on the same build instead of needing a second run.
+        if: ${{ !cancelled() && (steps.rtx.outcome == 'success' || steps.rtx.outcome == 'failure') }}
         env:
           # Use the held producer's existing retention interface for the same
           # full required measurements; do not change measurement or gate logic.
