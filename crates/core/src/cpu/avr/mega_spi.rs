@@ -145,7 +145,7 @@ impl MegaSpi {
             && io[usize::from(self.cfg.pin + 1 - 0x20)] & self.cfg.ss == 0
     }
 
-    fn active(&self, io: &[u8]) -> bool {
+    pub(super) fn active(&self, io: &[u8]) -> bool {
         self.busy || self.cleared.get() != 0 || self.ss_watched(io)
     }
 

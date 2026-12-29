@@ -3505,24 +3505,20 @@ impl Avr {
         if max_count == 0 || !matches!(self.pc, 2 | 4) {
             return 0;
         }
-        let Ok(inc) = self.fetch_word(2) else {
+        let Some(pair) = self.flash.get(2..6) else {
             return 0;
         };
-        let Ok(branch) = self.fetch_word(4) else {
-            return 0;
-        };
+        let inc = u16::from_le_bytes([pair[0], pair[1]]);
+        let branch = u16::from_le_bytes([pair[2], pair[3]]);
         // INC Rd followed by RJMP from byte 4 back to byte 2.
         if inc & 0xFE0F != 0x9403 || branch != 0xCFFE {
             return 0;
         }
 
-        let starts_at_inc = self.pc == 2;
-        let inc_count = if starts_at_inc {
-            max_count.div_ceil(2)
-        } else {
-            max_count / 2
-        };
-        let branch_count = max_count - inc_count;
+        // Every pair costs three clocks. An odd tail executes the entry
+        // opcode once more and swaps the two byte PCs.
+        let odd = max_count & 1;
+        let inc_count = (max_count >> 1) + (odd & u32::from(self.pc == 2));
 
         if inc_count > 0 {
             let rd = ((inc >> 4) & 0x1F) as usize;
@@ -3531,18 +3527,25 @@ impl Avr {
             // INC preserves C, H, T and I and replaces V/Z/N/S from the final
             // increment. Since only the final architectural state is visible
             // under the caller's guards, applying those flags once is exact.
-            self.set_v(result == 0x80);
-            self.set_z(result);
-            self.set_n(result);
-            self.update_s_from_nv();
+            const INC_FLAGS: [u8; 256] = {
+                let mut flags = [0; 256];
+                flags[0] = 0x02; // Z
+                flags[0x80] = 0x0c; // N and V, so S is clear
+                let mut i = 0x81;
+                while i < 256 {
+                    flags[i] = 0x14; // N and S
+                    i += 1;
+                }
+                flags
+            };
+            self.sreg = (self.sreg & 0xe1) | INC_FLAGS[usize::from(result)];
         }
 
-        self.pc = match (starts_at_inc, max_count & 1) {
-            (true, 0) | (false, 1) => 2,
-            (true, 1) | (false, 0) => 4,
-            _ => unreachable!(),
-        };
-        self.cycles += u64::from(inc_count) + 2 * u64::from(branch_count);
+        self.pc ^= odd * (2 ^ 4);
+        self.cycles += 2 * u64::from(max_count) - u64::from(inc_count);
+        // The first retired opcode consumes the one-instruction SEI delay,
+        // including on parts without a watched input pad.
+        self.irq_shadow = false;
         max_count
     }
 }
@@ -3972,13 +3975,19 @@ impl Cpu for Avr {
                     || self.ucsr0b & UCSRB_RXCIE != 0
                     || self.oc != oc_pins::OcState::default()))
             || self.usb.active();
-        // A part with only timed SPI has no ADC or USART work to poll.
-        // Keep checking the transfer, clear latch and SS input every batch.
+        // The 328PB has one timed unit, SPI1. Test its transfer, pending
+        // clear and SS input directly, without redispatching by model for
+        // ADC and USART controllers this part does not clock here.
         let irq_takeable = irq_takeable
             || (self.timed_units
-                && (self.mega_spi_active()
-                    || (self.has_timed_adc() && self.madc.active(self.adcsra))
-                    || self.mega_usart_keeps_awake()));
+                && match self.model {
+                    AvrModel::Atmega328pb => self.spi1.active(&self.io),
+                    _ => {
+                        self.mega_spi_active()
+                            || (self.has_timed_adc() && self.madc.active(self.adcsra))
+                            || self.mega_usart_keeps_awake()
+                    }
+                });
         // The INC/RJMP spin touches no bus, so it can never push a pad edge:
         // it stays available under push capture, as long as the tap clock is
         // carried across the cycles it retires.
@@ -4000,7 +4009,6 @@ impl Cpu for Avr {
                 // Neither sampler uses PC, Rd or arithmetic flags. Keep the
                 // original read order, edge latches and per-read bus clock.
                 if sample_pads {
-                    self.irq_shadow = false;
                     self.pin_sample = None;
                     for _ in 0..retired {
                         if self.ext_watch != 0 {
@@ -4225,7 +4233,7 @@ mod tests {
         // C/H/T/I bits.
         for pc in [2, 4] {
             for budget in 1..=17 {
-                for initial in [0x00, 0x6f, 0x7f, 0xf7, 0xff] {
+                for initial in [0x00, 0x6f, 0x7f, 0x80, 0xf7, 0xff] {
                     let mut fast = Avr::new();
                     let mut reference = Avr::new();
                     for cpu in [&mut fast, &mut reference] {
@@ -4233,6 +4241,8 @@ mod tests {
                         cpu.pc = pc;
                         cpu.r[18] = initial;
                         cpu.sreg = 0xE1;
+                        // Also exercise a batch entered immediately after SEI.
+                        cpu.irq_shadow = initial == 0x80;
                         cpu.cycles = 123;
                     }
                     let mut reference_bus = MockBus::new();
@@ -4253,6 +4263,7 @@ mod tests {
 
                     assert_eq!(fast.r, reference.r, "pc={pc} budget={budget}");
                     assert_eq!(fast.sreg, reference.sreg, "pc={pc} budget={budget}");
+                    assert_eq!(fast.irq_shadow, reference.irq_shadow);
                     assert_eq!(fast.pc, reference.pc, "pc={pc} budget={budget}");
                     assert_eq!(fast.cycles, reference.cycles, "pc={pc} budget={budget}");
                 }
