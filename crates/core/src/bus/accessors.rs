@@ -1754,6 +1754,8 @@ impl crate::Bus for SystemBus {
             return false;
         };
         f(&mut *self.peripherals[idx].dev);
+        // Attaching a port after firmware enabled RX can arm bus DMA.
+        self.refresh_bus_tick_index(idx);
         self.refresh_legacy_tick_index(idx);
         self.refresh_legacy_tick_peer_write_observers(idx);
         self.collect_scheduled_events(idx);

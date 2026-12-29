@@ -365,8 +365,13 @@ impl Peripheral for FlexCan {
         self.set_word(i, (old & !(255 << shift)) | ((v as u32) << shift));
         Ok(())
     }
+    fn legacy_tick_active(&self) -> bool {
+        // Even a disabled controller drains an attached transport. MMIO
+        // writes and bus attachment both refresh the legacy walk.
+        self.wire.is_some() || self.regs[0] & MDIS == 0
+    }
     fn tick(&mut self) -> PeripheralTickResult {
-        if self.wire.is_none() && self.regs[0] & MDIS != 0 {
+        if !self.legacy_tick_active() {
             return PeripheralTickResult::default();
         }
         if let Some(wire) = self.wire.take() {
@@ -393,6 +398,23 @@ impl Peripheral for FlexCan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disabled_flexcan_still_drains_attached_transport() {
+        let mut can = FlexCan::new(1, [None; 3]);
+        assert!(!can.legacy_tick_active());
+        can.write_u32(0, 0).unwrap();
+        assert!(can.legacy_tick_active());
+        can.write_u32(0, MDIS).unwrap();
+        assert!(!can.legacy_tick_active());
+        let (tx, _) = std::sync::mpsc::channel();
+        let (sender, rx) = std::sync::mpsc::channel();
+        can.attach_bus(tx, rx).unwrap();
+        assert!(can.legacy_tick_active());
+        sender.send(CanFrame::classic(1, vec![1])).unwrap();
+        can.tick();
+        assert!(can.wire.as_ref().unwrap().1.try_recv().is_err());
+    }
+
     #[test]
     fn individual_mask_high_irq_lock_overrun_and_recovery() {
         let mut c = FlexCan::new(3, [Some(114), Some(115), Some(129)]);

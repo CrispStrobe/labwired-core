@@ -432,6 +432,39 @@ fn mmio_poll_streak_names_the_register_being_polled() {
     assert_eq!((offset, count), (0x00, 1), "another register restarts it");
 }
 
+#[test]
+fn reset_network_devices_wake_on_mmio_and_late_attachment() {
+    let load = |name: &str| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../configs/chips/{name}.yaml"));
+        let chip = ChipDescriptor::from_file(path).unwrap();
+        let manifest: SystemManifest =
+            serde_yaml::from_str(&format!("name: network-test\nchip: {name}.yaml\n")).unwrap();
+        SystemBus::from_config(&chip, &manifest).unwrap()
+    };
+    let mut can = load("s32k388");
+    let mut eth = load("stm32h753zi");
+    let mut idle = SystemBus::new();
+    idle.legacy_walk_disabled = true;
+    let recommended = idle.max_safe_tick_interval();
+    assert_eq!(can.max_safe_tick_interval(), recommended);
+    assert_eq!(eth.max_safe_tick_interval(), recommended);
+    can.write_u32(0x4030_4000, 0).unwrap();
+    assert_eq!(can.max_safe_tick_interval(), 1);
+    let idx = eth.find_peripheral_index_by_name("eth").unwrap();
+    assert!(eth.with_peripheral_mut("eth", &mut |mac| {
+        mac.write_u32(0, 1).unwrap();
+        mac.write_u32(0x1108, 1).unwrap();
+    }));
+    assert_eq!(eth.max_safe_tick_interval(), 1);
+    assert!(!eth.bus_tick_indices.contains(&idx));
+    let (port, _peer) = crate::network::ethernet::EthernetPort::pair();
+    assert!(eth.with_peripheral_mut("eth", &mut |mac| {
+        assert!(mac.attach_ethernet(port.clone()));
+    }));
+    assert!(eth.bus_tick_indices.contains(&idx));
+}
+
 /// `max_safe_tick_interval`: 1 while the legacy walk is live (the default
 /// bus), the batching recommendation once the walk is deleted, and back to
 /// 1 when a non-relaxable device (test-only HC-SR04 legacy pin) is present.

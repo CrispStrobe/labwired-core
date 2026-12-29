@@ -271,6 +271,12 @@ impl Peripheral for Ethernet {
         self.write_word(i, (old & !(255 << shift)) | ((v as u32) << shift));
         Ok(())
     }
+    fn legacy_tick_active(&self) -> bool {
+        // At reset tick only reports a deasserted IRQ. Keep the walk for
+        // attached peers, armed DMA (including a deferred tail) and IRQs
+        // that outlive the transfer. MMIO writes refresh both tick lists.
+        self.port.is_some() || self.kicked || (self.regs[TX] | self.regs[RX]) & 1 != 0 || self.irq()
+    }
     fn needs_bus_tick(&self) -> bool {
         (self.kicked && self.regs[TX] & 1 != 0 && self.regs[MAC] & 2 != 0)
             || (self.port.is_some() && self.regs[RX] & 1 != 0 && self.regs[MAC] & 1 != 0)
@@ -303,6 +309,29 @@ impl Peripheral for Ethernet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ethernet_walk_tracks_dma_irq_and_port_lifetime() {
+        let mut mac = Ethernet::default();
+        assert!(!mac.legacy_tick_active());
+        mac.write_word(TX_TAIL, 0);
+        assert!(mac.legacy_tick_active());
+        mac.write_word(MODE, 1);
+        assert!(!mac.legacy_tick_active());
+        for reg in [RX, TX] {
+            mac.write_word(reg, 1);
+            assert!(mac.legacy_tick_active());
+            mac.write_word(reg, 0);
+            assert!(!mac.legacy_tick_active());
+        }
+        mac.regs[STATUS] = TI | NIS;
+        mac.write_word(ENABLE, TI | NIS);
+        assert!(mac.legacy_tick_active() && mac.tick().irq);
+        mac.write_word(STATUS, TI | NIS);
+        assert!(!mac.legacy_tick_active());
+        assert!(mac.attach_ethernet(EthernetPort::pair().0));
+        assert!(mac.legacy_tick_active());
+    }
+
     #[test]
     fn loopback_dma_ownership_irqs_and_invalid_addresses() {
         let mut bus = crate::bus::SystemBus::new();
