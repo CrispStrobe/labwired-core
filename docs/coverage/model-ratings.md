@@ -26,7 +26,7 @@ same fields but never their source, chip YAML, binary or build paths.
 | amap42kp | open | L1 | 46 | 668.0 | 1.4 | ≥1× (CI) | [doc](docs/boards/amap42kp.md) |
 | mk64f12 | open | L1 | 27 | 668.0 | 1.4 | ≥1× (CI) | [doc](docs/boards/mk64f12.md) |
 | same70q21b | open | L1 | 26 | 668.0 | 1.4 | ≥1× (CI) | [doc](docs/boards/same70q21b.md) |
-| s32k388 | open | L1 | 38 | 668.0 | 1.4 | ≥1× (CI) | [doc](docs/boards/s32k388.md) |
+| s32k388 | open | L1 | 46 | 668.0 | 1.4 | ≥1× (CI) | [doc](docs/boards/s32k388.md) |
 | mimxrt595s | open | L1 | 20 | 676.2 | 1.4 | ≥1× (CI) | [doc](docs/boards/mimxrt595s.md) |
 | sam4s16c | open | L1 | 21 | — | — | ≥1× (CI) | [doc](docs/boards/sam4s16c.md) |
 | stm32f072 | open | L1 | 39 | 695.7 | 1.6 | ≥1× (CI) | [doc](docs/boards/stm32f072.md) |
@@ -172,7 +172,8 @@ same fields but never their source, chip YAML, binary or build paths.
 | rp2040-feather | open | L0 | 27 | 679.5 | 1.6 | ≥1× (CI) | — |
 | rp2350-feather | open | L0 | 29 | 679.4 | 1.7 | ≥1× (CI) | — |
 | stm32h723zg | open | L0 | 43 | 693.3 | 1.5 | ≥1× (CI) | — |
-| stm32h753zi | open | L0 | 43 | 693.4 | 1.3 | ≥1× (CI) | — |
+| stm32h750zbt6 | open | L0 | 3 | — | — | ≥1× (CI) | — |
+| stm32h753zi | open | L0 | 45 | 693.4 | 1.3 | ≥1× (CI) | — |
 | esp32c6fh4 | open | L0 | 69 | — | 3.8 | ≥1× (CI) | — |
 | k32w041z (closed) | closed | L2 | 9 | 987.8 | 1.6 | 6.50× | [doc](docs/boards/k32w041amdk6.md) |
 
