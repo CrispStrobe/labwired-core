@@ -338,14 +338,14 @@ def test_chip_discovery_matches_safe_loader_and_rejects_python_tags(tmp_path, mo
 
 @pytest.fixture(scope="module")
 def committed_chips():
-    """Parse the real repository once for the read-only planning cases."""
+    """Parse repository descriptors once for planning and stubbed reports."""
     return bp.discover_chips()
 
 
 @pytest.fixture
 def chips(committed_chips):
     # Keep nested descriptor mutations local to each test. Discovery tests,
-    # CLI calls and the actual gate still read their own inputs from disk.
+    # subprocess checks and the actual gate still read their own inputs from disk.
     return deepcopy(committed_chips)
 
 
@@ -691,7 +691,8 @@ def test_matched_board_modes_are_the_union_of_each_fixtures_modes(chips):
     assert [b for b, _ in matched] == sorted(b for b, _ in matched)
 
 
-def _check_coverage_output() -> str:
+@pytest.fixture(scope="module")
+def coverage_output() -> str:
     """`--check-coverage` exactly as the PR gate runs it."""
     proc = subprocess.run(
         [sys.executable, str(Path(bp.__file__)), "--check-coverage"],
@@ -716,7 +717,7 @@ def _coverage_with_a_hole(monkeypatch, capsys, drop=("esp32", "batch")) -> str:
     real coverage gets, and nobody is ever tempted to leave a board unmeasured
     to keep a test meaningful.
 
-    In-process rather than the `_check_coverage_output` subprocess, because a
+    In-process rather than the `coverage_output` subprocess, because a
     monkeypatched `load_baselines` cannot cross a process boundary and
     `BASELINE_PATH` has no override — adding one to the production script just
     to test it would be the tail wagging the dog.
@@ -771,9 +772,9 @@ def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
     assert "NEVER measured anywhere" in headline
 
 
-def test_check_coverage_names_every_never_measured_board_mode(chips):
+def test_check_coverage_names_every_never_measured_board_mode(chips, coverage_output):
     """A number nobody can act on is only half the fix; name them."""
-    out = _check_coverage_output()
+    out = coverage_output
     covered, _ = bp.plan_coverage(chips)
     never = bp.never_measured_board_modes(covered, bp.load_baselines())
     for board, mode in never:
@@ -800,9 +801,9 @@ def test_check_coverage_names_every_never_measured_board_mode(chips):
         )
 
 
-def test_check_coverage_labels_the_matched_total_as_not_a_measurement():
+def test_check_coverage_labels_the_matched_total_as_not_a_measurement(coverage_output):
     """Inventory counts may be printed — but never as measured coverage."""
-    out = _check_coverage_output()
+    out = coverage_output
     assert "a matched fixture is a build recipe, not a measurement" in out
 
 
@@ -829,6 +830,8 @@ def _stub_a_full_run(monkeypatch, tmp_path, chips, extra_argv=()):
         interval = bp.MIN_RECOMMENDED_TICK_INTERVAL if mode == bp.MODE_BATCH else None
         return bp.Measurement(baselines[board][mode], 1.0, interval)
 
+    # Use an independent copy of the real descriptors for each simulated run.
+    monkeypatch.setattr(bp, "discover_chips", lambda: deepcopy(chips))
     monkeypatch.setattr(bp, "build_fixtures", fake_build)
     monkeypatch.setattr(bp, "measure_board", fake_measure)
     monkeypatch.setattr(bp.shutil, "which", lambda _name: "/usr/bin/valgrind")
