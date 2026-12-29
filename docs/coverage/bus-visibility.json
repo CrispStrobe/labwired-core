@@ -897,6 +897,12 @@
   },
   {
     "buses": [
+      "UART"
+    ],
+    "name": "stm32l475vet6"
+  },
+  {
+    "buses": [
       "I2C",
       "SPI",
       "UART"
