@@ -277,6 +277,11 @@ impl Peripheral for Ethernet {
         // that outlive the transfer. MMIO writes refresh both tick lists.
         self.port.is_some() || self.kicked || (self.regs[TX] | self.regs[RX]) & 1 != 0 || self.irq()
     }
+    fn legacy_tick_dynamic(&self) -> bool {
+        // A fatal descriptor error can stop TX inside tick_with_bus. Refresh
+        // the cached walk unless an attached port keeps it active anyway.
+        self.port.is_none()
+    }
     fn needs_bus_tick(&self) -> bool {
         (self.kicked && self.regs[TX] & 1 != 0 && self.regs[MAC] & 2 != 0)
             || (self.port.is_some() && self.regs[RX] & 1 != 0 && self.regs[MAC] & 1 != 0)

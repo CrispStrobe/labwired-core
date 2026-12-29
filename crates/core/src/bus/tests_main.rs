@@ -433,6 +433,35 @@ fn mmio_poll_streak_names_the_register_being_polled() {
 }
 
 #[test]
+fn h7_ethernet_dma_error_keeps_only_an_enabled_irq_on_the_walk() {
+    use crate::peripherals::stm32h7_eth::Ethernet;
+    const BASE: u64 = 0x4002_8000;
+    const FATAL: u32 = (1 << 14) | (1 << 12); // AIS | FBE
+    for irq_enabled in [false, true] {
+        let mut bus = SystemBus::new();
+        bus.add_peripheral("eth", BASE, 0x2000, Some(61), Box::new(Ethernet::default()));
+        let idx = bus.find_peripheral_index_by_name("eth").unwrap();
+        assert!(!bus.legacy_tick_indices.contains(&idx));
+        bus.write_u32(BASE, 2).unwrap(); // MAC transmit enable
+        bus.write_u32(BASE + 0x1104, 1).unwrap(); // DMA start
+        if irq_enabled {
+            bus.write_u32(BASE + 0x1134, FATAL).unwrap();
+        }
+        // Ring base zero is outside DMA-accessible RAM.
+        bus.write_u32(BASE + 0x1120, 0).unwrap();
+        assert!(bus.bus_tick_indices.contains(&idx));
+        assert!(bus.legacy_tick_indices.contains(&idx));
+        bus.run_bus_tick_pass();
+        assert!(!bus.bus_tick_indices.contains(&idx));
+        assert_eq!(bus.read_u32(BASE + 0x1160).unwrap(), FATAL);
+        assert_eq!(bus.legacy_tick_indices.contains(&idx), irq_enabled);
+        assert_eq!(bus.peripherals[idx].dev.tick().irq, irq_enabled);
+        bus.write_u32(BASE + 0x1160, FATAL).unwrap();
+        assert!(!bus.legacy_tick_indices.contains(&idx));
+    }
+}
+
+#[test]
 fn reset_network_devices_wake_on_mmio_and_late_attachment() {
     let load = |name: &str| {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
