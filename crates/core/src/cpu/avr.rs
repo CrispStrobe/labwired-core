@@ -3491,37 +3491,39 @@ impl Avr {
         Err(SimulationError::DecodeError(pc as u64))
     }
 
-    /// Fold the tiny `INC Rd; RJMP -2` loop emitted by the AVR throughput
-    /// fixture. This is intentionally an exact two-word recognizer, not a
-    /// general AVR block executor: the latter would need to reproduce every
-    /// instruction boundary at essentially interpreter cost.
-    ///
-    /// Timer0, Timer2 and a takeable interrupt make intermediate cycle boundaries
-    /// observable, so callers refuse this path in either case. With those
-    /// guards, the loop has no bus accesses and its complete architectural
-    /// effect is the final register/flags/PC plus the summed instruction
-    /// cycles calculated here.
+    /// Collapse an INC/RJMP loop at either instruction boundary. The caller
+    /// rules out timers, observers and other intermediate side effects.
+    /// Inspect live flash so reprogramming a word invalidates the pair.
     fn try_run_inc_rjmp_spin(&mut self, max_count: u32) -> u32 {
-        if max_count == 0 || !matches!(self.pc, 2 | 4) {
+        if max_count == 0 {
             return 0;
         }
-        let Some(pair) = self.flash.get(2..6) else {
+        let Ok(current) = self.fetch_word(self.pc) else {
             return 0;
         };
-        let inc = u16::from_le_bytes([pair[0], pair[1]]);
-        let branch = u16::from_le_bytes([pair[2], pair[3]]);
-        // INC Rd followed by RJMP from byte 4 back to byte 2.
-        if inc & 0xFE0F != 0x9403 || branch != 0xCFFE {
+        let starts_at_inc = current != 0xcffe;
+        let inc = if starts_at_inc {
+            if current & 0xfe0f != 0x9403 || !matches!(self.fetch_word(self.pc + 2), Ok(0xcffe)) {
+                return 0;
+            }
+            current
+        } else {
+            let Ok(previous) = self.fetch_word(self.pc.wrapping_sub(2)) else {
+                return 0;
+            };
+            if previous & 0xfe0f != 0x9403 {
+                return 0;
+            }
+            previous
+        };
+        let rd = usize::from((inc >> 4) & 31);
+        if rd < 16 && self.is_avrrc() {
             return 0;
         }
-
-        // Every pair costs three clocks. An odd tail executes the entry
-        // opcode once more and swaps the two byte PCs.
-        let odd = max_count & 1;
-        let inc_count = (max_count >> 1) + (odd & u32::from(self.pc == 2));
+        let inc_count = (max_count >> 1) + ((max_count & 1) & u32::from(starts_at_inc));
+        let branch_count = max_count - inc_count;
 
         if inc_count > 0 {
-            let rd = ((inc >> 4) & 0x1F) as usize;
             let result = self.r[rd].wrapping_add(inc_count as u8);
             self.r[rd] = result;
             // INC preserves C, H, T and I and replaces V/Z/N/S from the final
@@ -3541,11 +3543,17 @@ impl Avr {
             self.sreg = (self.sreg & 0xe1) | INC_FLAGS[usize::from(result)];
         }
 
-        self.pc ^= odd * (2 ^ 4);
-        self.cycles += 2 * u64::from(max_count) - u64::from(inc_count);
-        // The first retired opcode consumes the one-instruction SEI delay,
-        // including on parts without a watched input pad.
+        if max_count & 1 != 0 {
+            self.pc = if starts_at_inc {
+                self.pc + 2
+            } else {
+                self.pc - 2
+            };
+        }
+        // At least one instruction retired. The delay after SEI/RETI has
+        // expired even if the only instruction executed was the branch.
         self.irq_shadow = false;
+        self.cycles += u64::from(max_count) + u64::from(branch_count);
         max_count
     }
 }
@@ -4231,13 +4239,13 @@ mod tests {
         // INC r18; RJMP back one word. Exercise both entry phases, odd/even
         // budgets, flag boundaries (0x7f -> 0x80 and 0xff -> 0), and preserved
         // C/H/T/I bits.
-        for pc in [2, 4] {
-            for budget in 1..=17 {
+        for pc in [2, 4, 0x202, 0x204] {
+            for budget in (1..=17).chain([255, 256, 257, 513]) {
                 for initial in [0x00, 0x6f, 0x7f, 0x80, 0xf7, 0xff] {
                     let mut fast = Avr::new();
                     let mut reference = Avr::new();
                     for cpu in [&mut fast, &mut reference] {
-                        cpu.load_words(2, &[0x9523, 0xCFFE]);
+                        cpu.load_words(if pc < 6 { 2 } else { 0x202 }, &[0x9523, 0xCFFE]);
                         cpu.pc = pc;
                         cpu.r[18] = initial;
                         cpu.sreg = 0xE1;
@@ -4333,6 +4341,21 @@ mod tests {
     }
 
     #[test]
+    fn inc_rjmp_batch_consumes_sei_delay_only_after_retirement() {
+        let cfg = SimulationConfig::default();
+        let mut bus = MockBus::new();
+        let mut cpu = Avr::for_chip_name("atmega328p");
+        cpu.load_words(0, &[0x9478, 0x9523, 0xcffe]); // SEI, INC r18, RJMP -2
+        cpu.step(&mut bus, &[], &cfg).unwrap();
+        assert_eq!(cpu.try_run_inc_rjmp_spin(0), 0);
+        assert!(cpu.irq_shadow);
+        cpu.step_batch(&mut bus, &[], &cfg, 1).unwrap();
+        cpu.set_exception_pending(VEC_TIMER0_OVF);
+        cpu.step(&mut bus, &[], &cfg).unwrap();
+        assert_eq!((cpu.r[18], cpu.pc), (1, 0x40));
+    }
+
+    #[test]
     fn inc_rjmp_batch_refuses_near_misses() {
         let mut cpu = Avr::new();
         cpu.load_words(2, &[0x9523, 0xCFFE]);
@@ -4343,6 +4366,9 @@ mod tests {
         cpu.load_words(4, &[0xCFFF]);
         cpu.pc = 2;
         assert_eq!(cpu.try_run_inc_rjmp_spin(16), 0);
+        let mut tiny = Avr::for_chip_name("attiny10");
+        tiny.load_words(0, &[0x9403, 0xcffe]); // INC r0 is illegal on AVRrc.
+        assert_eq!(tiny.try_run_inc_rjmp_spin(2), 0);
     }
 
     #[test]
