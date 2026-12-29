@@ -693,6 +693,20 @@ def test_fork_events_preserve_checks_without_inherited_timers():
             assert "workflow_dispatch" in events, path.name
 
 
+def test_fork_manual_lab_smoke_runs_without_pr_history():
+    path = Path(__file__).resolve().parents[2] / ".github/workflows/core-nightly.yml"
+    workflow = yaml.safe_load(path.read_text())
+    assert set(workflow.get("on", workflow.get(True))) == {"workflow_dispatch"}
+    steps = workflow["jobs"]["lab-smoke-from-source"]["steps"]
+    checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+    assert int(checkout.get("with", {}).get("fetch-depth", 1)) == 1
+    assert all("if" not in step for step in steps)
+    assert [step["run"] for step in steps if "run" in step] == [
+        "cargo build -p labwired-cli --features event-scheduler",
+        "scripts/ci/lab-smoke-from-source.sh target/debug/labwired",
+    ]
+
+
 def test_upstream_publication_is_separate_from_fork_validation():
     directory = Path(__file__).resolve().parents[2] / ".github/workflows"
     upstream = "github.repository == 'w1ne/labwired-core'"
