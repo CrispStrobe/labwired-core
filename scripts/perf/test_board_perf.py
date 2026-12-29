@@ -50,6 +50,51 @@ def test_issue_tracking_only_mutates_shipped_main(step_name, verdict):
     )
 
 
+def test_full_perf_runs_on_source_events_without_label_restarts():
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/core-perf.yml").read_text())
+    events = workflow.get("on", workflow.get(True))
+    assert set(events["pull_request"]["types"]) == {
+        "opened", "synchronize", "reopened", "ready_for_review"
+    }
+    assert events["push"]["branches"] == ["main"]
+    assert "workflow_dispatch" in events
+    jobs = workflow["jobs"]
+    assert jobs["board-throughput"]["if"] == "${{ needs.perf-scope.outputs.required == 'true' }}"
+    assert jobs["perf-verdict"]["needs"] == ["perf-scope", "board-throughput"]
+    assert "always()" in jobs["perf-verdict"]["if"]
+
+
+def test_full_perf_verdict_requires_an_explicit_matching_scope_and_result():
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/core-perf.yml").read_text())
+    step, = workflow["jobs"]["perf-verdict"]["steps"]
+    assert step["env"] == {
+        "SCOPE_RESULT": "${{ needs.perf-scope.result }}",
+        "REQUIRED": "${{ needs.perf-scope.outputs.required }}",
+        "BOARD_RESULT": "${{ needs.board-throughput.result }}",
+    }
+    for scope, required, board, accepted in [
+        ("success", "true", "success", True),
+        ("success", "false", "skipped", True),
+        ("success", "", "skipped", False),
+        ("success", "TRUE", "success", False),
+        ("success", "true", "skipped", False),
+        ("success", "true", "cancelled", False),
+        ("success", "true", "failure", False),
+        ("success", "false", "failure", False),
+        ("success", "false", "success", False),
+        ("failure", "false", "skipped", False),
+        ("cancelled", "true", "success", False),
+    ]:
+        result = subprocess.run(
+            ["bash", "-e", "-c", step["run"]],
+            env={"SCOPE_RESULT": scope, "REQUIRED": required, "BOARD_RESULT": board},
+            capture_output=True, text=True, timeout=5,
+        )
+        assert (result.returncode == 0) == accepted, (scope, required, board, result)
+
+
 def test_ir_measurement_preserves_a_failed_real_time_verdict():
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load((root / ".github/workflows/core-perf.yml").read_text())

@@ -9,6 +9,10 @@ upstream sync.
   PR ready starts normal qualification. Check existing runs for the exact
   commit before requesting any manual work. Main pushes retain their own
   checks and path filters.
+- Core Perf selects PRs from the tested merge on open, synchronization,
+  reopening and readiness. Changing labels does not request another matrix.
+  A selected run must finish successfully. Only an explicit negative scope
+  decision paired with a skipped measurement can pass without running it.
 - Use manual dispatch for the inherited nightly, coverage, Arduino and
   onboarding suites when needed. Existing job conditions and optional
   hardware or private input requirements still apply.

@@ -53,7 +53,9 @@ on:
   # The cheap scope job selects runtime/build/perf changes and preserves the
   # existing owned upstream-sync branch admission. Other PRs skip the build.
   pull_request:
-    types: [opened, synchronize, reopened, labeled, ready_for_review]
+    # Admission depends on the tested merge, never on labels. A label event
+    # would repeat the full matrix for the same source and compete for runners.
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
   workflow_dispatch:
@@ -68,8 +70,7 @@ on:
         default: ''
 
 concurrency:
-  # Unrelated labels must not cancel an existing measurement.
-  group: core-perf-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'perf' && '-other-label' || '' }}
+  group: core-perf-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -93,6 +94,12 @@ jobs:
           # PR event bases can precede the tested merge's first parent by
           # multiple commits; ancestry admission needs that complete history.
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
+          # Commit headers and a no-renames path diff need history and trees,
+          # but only the selector and its tests need checked-out file contents.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/perf/pr_hotpath_gate.py
+            /scripts/perf/test_pr_hotpath_gate.py
           persist-credentials: false
       - name: Test path and source-history admission
         run: python3 scripts/perf/test_pr_hotpath_gate.py
@@ -426,8 +433,13 @@ jobs:
             echo "perf-scope did not succeed ($SCOPE_RESULT)" >&2
             exit 1
           fi
-          if [[ "$REQUIRED" == true && "$BOARD_RESULT" != success ]]; then
-            echo "required board-throughput did not succeed ($BOARD_RESULT)" >&2
+          case "$REQUIRED" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) echo "Invalid perf-scope output '$REQUIRED'" >&2; exit 1 ;;
+          esac
+          if [[ "$BOARD_RESULT" != "$expected" ]]; then
+            echo "Expected board-throughput=$expected, got '$BOARD_RESULT'" >&2
             exit 1
           fi
           echo "perf admission complete: required=$REQUIRED board=$BOARD_RESULT"
