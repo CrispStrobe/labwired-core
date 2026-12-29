@@ -49,6 +49,29 @@ RELOCK_E3FA50BB = 'scripts/ci/fixtures/cortex_m_perf_relock_e3fa50bb.json'
 SYNC_7A608457 = 'scripts/ci/fixtures/cortex_m_perf_successor_7a608457.json'
 
 
+STREAMING_5863BA67 = 'scripts/ci/fixtures/cortex_m_perf_successor_5863ba67.json'
+
+
+def reverse_streaming_retention(root):
+    """Undo only the reviewed asset I/O changes before checking the earlier pins."""
+    data = (root / STREAMING_5863BA67).read_bytes()
+    if hashlib.sha256(data).hexdigest() != 'fdf44bb4f3298242fa37242b20e3208c24d0df97242d3adf60539bad377922dc':
+        raise AssertionError('5863ba67 retention provenance')
+    record = json.loads(data)
+    path = record['path']
+    current = (root / path).read_bytes()
+    if hashlib.sha256(current).hexdigest() != record['successor_sha256']:
+        raise AssertionError(path)
+    restored = current.decode()
+    for change in record['replacements']:
+        if restored.count(change['after']) != 1:
+            raise AssertionError(path)
+        restored = restored.replace(change['after'], change['before'], 1)
+    if hashlib.sha256(restored.encode()).hexdigest() != record['predecessor_sha256']:
+        raise AssertionError(path)
+    return restored
+
+
 def reverse_7a608457_successor(root):
     """Check the longer batch sample and new profiles before replaying older controls."""
     data = (root / SYNC_7A608457).read_bytes()
@@ -58,7 +81,8 @@ def reverse_7a608457_successor(root):
     restored = {}
     for entry in record['source_transitions']:
         path = entry['path']
-        current = (root / path).read_text()
+        current = (reverse_streaming_retention(root) if path == 'scripts/perf/board_perf.py'
+                   else (root / path).read_text())
         if hashlib.sha256(current.encode()).hexdigest() != entry['successor_sha256']:
             raise AssertionError(path)
         source = current
@@ -728,12 +752,38 @@ class DiagnosticsControls(unittest.TestCase):
                  'scripts/ci/fixtures/cortex_m_perf_successor_7afe07eb.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_f9ad21ad.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_b2c3e197.json',
-                 RELOCK_E3FA50BB, SYNC_7A608457)
+                 RELOCK_E3FA50BB, SYNC_7A608457, STREAMING_5863BA67)
         for path in paths:
             target = cold / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, target)
         return cold
+
+    def test_streaming_changes_only_retention_functions(self):
+        def functions(text):
+            return {n.name: ast.dump(n) for n in ast.parse(text).body if isinstance(n, ast.FunctionDef)}
+
+        old = functions(reverse_streaming_retention(ROOT))
+        new = functions((ROOT / 'scripts/perf/board_perf.py').read_text())
+        self.assertEqual({'_retain_asset'}, new.keys() - old.keys())
+        self.assertEqual({'retain_measurement'}, {key for key in old if old[key] != new[key]})
+
+    def test_streaming_rejects_digest_bypass_and_relabelled_fixture(self):
+        cold = self.preservation_copy()
+        tool = cold / 'scripts/perf/board_perf.py'
+        original = tool.read_text()
+        changed = original.replace('if copied.hexdigest() != key:', 'if False:', 1)
+        self.assertNotEqual(original, changed)
+        tool.write_text(changed)
+        with self.assertRaisesRegex(AssertionError, 'scripts/perf/board_perf.py'):
+            self.assert_preservation(cold)
+        tool.write_text(original)
+        fixture = cold / STREAMING_5863BA67
+        record = json.loads(fixture.read_text())
+        record['commit'] = '0' * 40
+        fixture.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+        with self.assertRaisesRegex(AssertionError, '5863ba67 retention provenance'):
+            self.assert_preservation(cold)
 
     def test_preservation_accepts_source_checkout_without_historical_commit(self):
         cold = self.preservation_copy()

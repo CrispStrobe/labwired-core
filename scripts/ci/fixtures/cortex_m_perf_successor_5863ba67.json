@@ -1,0 +1,20 @@
+{
+  "commit": "5863ba6795e9dd542270652c40c9e34bda6293cb",
+  "path": "scripts/perf/board_perf.py",
+  "predecessor_sha256": "853257d6570bb5fcc9843cb208129362fc03bf79c1e0a2b7cb971e7319dabc01",
+  "replacements": [
+    {
+      "after": "from contextlib import nullcontext\n",
+      "before": ""
+    },
+    {
+      "after": "# Only a lookup hint. Every invocation still hashes the input and compares\n# the saved bytes. The release CLI can exceed 500 MiB and is used by every run.\n_asset_hints: dict[Path, str] = {}\n_ASSET_BLOCK = 1024 * 1024\n\n\ndef _retain_asset(assets: Path, source: Path) -> dict:\n    hint = _asset_hints.get(source)\n    candidate = assets / hint if hint else None\n    digest = hashlib.sha256()\n    size = 0\n    compare = candidate is not None and candidate.is_file()\n    with source.open(\"rb\") as src, (candidate.open(\"rb\") if compare else nullcontext()) as saved:\n        same = True\n        while block := src.read(_ASSET_BLOCK):\n            digest.update(block)\n            size += len(block)\n            if saved is not None and saved.read(len(block)) != block:\n                same = False\n        key = digest.hexdigest()\n        if saved is not None and key == hint:\n            if not same or saved.read(1):\n                raise RuntimeError(\"measurement asset collision\")\n            return {\"sha256\": key, \"bytes\": size}\n\n    # First use or changed input. Check again during the copy, and remove\n    # only a partial asset created by this invocation if the source changed.\n    destination = assets / key\n    existing = destination.exists()\n    copied = hashlib.sha256()\n    with source.open(\"rb\") as src:\n        output = destination.open(\"rb\" if existing else \"xb\")\n        try:\n            with output:\n                while block := src.read(_ASSET_BLOCK):\n                    copied.update(block)\n                    if not existing:\n                        output.write(block)\n                    elif output.read(len(block)) != block:\n                        raise RuntimeError(\"measurement asset collision\")\n                if existing and output.read(1):\n                    raise RuntimeError(\"measurement asset collision\")\n                if copied.hexdigest() != key:\n                    raise RuntimeError(\"measurement asset changed during retention\")\n        except BaseException:\n            if not existing:\n                destination.unlink()\n            raise\n    _asset_hints[source] = key\n    return {\"sha256\": key, \"bytes\": size}\n\n\n",
+      "before": ""
+    },
+    {
+      "after": "        identities[label] = _retain_asset(assets, source)\n",
+      "before": "        raw = source.read_bytes()\n        digest = hashlib.sha256(raw).hexdigest()\n        destination = assets / digest\n        if destination.exists():\n            if destination.read_bytes() != raw:\n                raise RuntimeError(\"measurement asset collision\")\n        else:\n            with destination.open(\"xb\") as output:\n                output.write(raw)\n        identities[label] = {\"sha256\": digest, \"bytes\": len(raw)}\n"
+    }
+  ],
+  "successor_sha256": "528e2852bc0ef8ca7b9c14274b110d688d419485330222c9aeca3478c848d410"
+}
