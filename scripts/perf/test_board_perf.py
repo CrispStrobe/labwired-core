@@ -16,6 +16,7 @@ covered or waived") names each test file explicitly, so a new file under
 scripts/ runs nowhere until it is added to that list.
 """
 
+from copy import deepcopy
 import json
 import re
 import subprocess
@@ -335,9 +336,22 @@ def test_chip_discovery_matches_safe_loader_and_rejects_python_tags(tmp_path, mo
             bp.discover_chips()
 
 
-def test_rv1103_cpu_subset_is_waived_without_claiming_platform_performance():
+@pytest.fixture(scope="module")
+def committed_chips():
+    """Parse the real repository once for the read-only planning cases."""
+    return bp.discover_chips()
+
+
+@pytest.fixture
+def chips(committed_chips):
+    # Keep nested descriptor mutations local to each test. Discovery tests,
+    # CLI calls and the actual gate still read their own inputs from disk.
+    return deepcopy(committed_chips)
+
+
+def test_rv1103_cpu_subset_is_waived_without_claiming_platform_performance(chips):
     """A generic Cortex-A7 smoke ELF is not an RV1103 throughput fixture."""
-    covered, waived = bp.plan_coverage({"rv1103": bp.discover_chips()["rv1103"]})
+    covered, waived = bp.plan_coverage({"rv1103": chips["rv1103"]})
     assert covered == {}
     reason = waived["rv1103"]
     assert "Cortex-A7 CPU subset" in reason
@@ -346,10 +360,10 @@ def test_rv1103_cpu_subset_is_waived_without_claiming_platform_performance():
     assert "representative perf fixture" in reason
 
 
-def test_dspic33_m0_is_waived_without_claiming_timing():
+def test_dspic33_m0_is_waived_without_claiming_timing(chips):
     """A boot + UART M0 twin is not a PIC24 throughput fixture."""
     covered, waived = bp.plan_coverage(
-        {"dspic33fj32mc204": bp.discover_chips()["dspic33fj32mc204"]}
+        {"dspic33fj32mc204": chips["dspic33fj32mc204"]}
     )
     assert covered == {}
     reason = waived["dspic33fj32mc204"]
@@ -359,19 +373,19 @@ def test_dspic33_m0_is_waived_without_claiming_timing():
     assert "throughput claim" in reason
 
 
-def test_real_chip_tree_is_fully_classified():
+def test_real_chip_tree_is_fully_classified(chips):
     """The check the CI step runs: no chip in the tree is unaccounted for."""
-    covered, waived = bp.plan_coverage(bp.discover_chips())
+    covered, waived = bp.plan_coverage(chips)
     assert covered, "no chips covered — discovery is broken"
     overlap = set(covered) & set(waived)
     assert not overlap, f"chips both covered and waived: {overlap}"
 
 
-def test_every_covered_board_has_a_baseline():
+def test_every_covered_board_has_a_baseline(chips):
     """A covered board with no baseline is measured but gates nothing."""
     import json
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = json.loads(bp.BASELINE_PATH.read_text())
     # Boards on an optional toolchain are exempt: their first measurement can
     # only come from a machine that has that toolchain, so the baseline lands
@@ -385,7 +399,7 @@ def test_every_covered_board_has_a_baseline():
     )
 
 
-def test_every_covered_mode_has_a_baseline():
+def test_every_covered_mode_has_a_baseline(chips):
     """A board baselined in one mode still gates nothing in the other.
 
     The gap this closes: ARM had a `step` baseline and no `batch` one, so the
@@ -394,7 +408,7 @@ def test_every_covered_mode_has_a_baseline():
     """
     import json
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = json.loads(bp.BASELINE_PATH.read_text())
     missing = sorted(
         f"{board}[{mode}]"
@@ -409,11 +423,11 @@ def test_every_covered_mode_has_a_baseline():
     )
 
 
-def test_no_baseline_for_a_mode_a_board_does_not_have():
+def test_no_baseline_for_a_mode_a_board_does_not_have(chips):
     """A leftover mode key reads as coverage the gate does not have."""
     import json
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = json.loads(bp.BASELINE_PATH.read_text())
     orphans = sorted(
         f"{board}[{mode}]"
@@ -443,14 +457,14 @@ def test_baselines_are_per_mode_dicts():
             assert isinstance(value, (int, float)), f"{board}[{mode}]: {value!r}"
 
 
-def test_arm_boards_are_gated_on_the_path_the_browser_runs():
+def test_arm_boards_are_gated_on_the_path_the_browser_runs(chips):
     """Every Cortex-M board must be measured in `batch`, not only in `step`.
 
     `Sim::step_batch` in crates/wasm calls `Machine::advance`; the CLI default
     for ARM calls `Machine::step`. Measuring only the latter is what made #830's
     9-16x batching win show up here as +0.2%.
     """
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     arm = [b for b, f in covered.items() if bp.fixture_spec(f).target.startswith("thumb")]
     assert arm, "no Cortex-M boards discovered — fixture matching is broken"
     for board in arm:
@@ -568,11 +582,11 @@ def test_committed_baselines_are_two_different_loops():
     )
 
 
-def test_no_baseline_for_a_board_that_is_gone():
+def test_no_baseline_for_a_board_that_is_gone(chips):
     """A stale entry for a deleted chip makes coverage look wider than it is."""
     import json
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = json.loads(bp.BASELINE_PATH.read_text())
     orphans = sorted(set(baselines) - set(covered))
     assert not orphans, f"baselines for chips no longer covered: {orphans}"
@@ -640,7 +654,7 @@ def test_never_measured_note_names_the_toolchain_that_is_missing():
     assert "esp" in note and "xtensa-esp32-none-elf" in note
 
 
-def test_the_xtensa_parts_have_never_been_measured_anywhere():
+def test_the_xtensa_parts_have_never_been_measured_anywhere(chips):
     """The concrete case, pinned against the real tree.
 
     It WAS three — esp32[step], esp32s3[step], esp32s3-zero[step] — then one,
@@ -652,7 +666,7 @@ def test_the_xtensa_parts_have_never_been_measured_anywhere():
     have to be edited on the day the work completed — which is exactly what
     happened to the "chips with no measured mode at all" assertion below.
     """
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = bp.load_baselines()
     never = bp.never_measured_board_modes(covered, baselines)
     # THE GOAL STATE: nothing is unmeasured. 79 of 79 board-modes, 41 of 41
@@ -665,9 +679,9 @@ def test_the_xtensa_parts_have_never_been_measured_anywhere():
         assert mode not in baselines.get(board, {}), (board, mode)
 
 
-def test_matched_board_modes_are_the_union_of_each_fixtures_modes():
+def test_matched_board_modes_are_the_union_of_each_fixtures_modes(chips):
     """The denominator every report divides by, stated once."""
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     matched = bp.board_modes(covered)
     assert len(matched) == sum(len(bp.modes_for(f)) for f in covered.values())
     assert len(matched) > len(covered), "at least one board must have two modes"
@@ -720,7 +734,7 @@ def _coverage_with_a_hole(monkeypatch, capsys, drop=("esp32", "batch")) -> str:
 
 
 def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
-    monkeypatch, capsys
+    chips, monkeypatch, capsys
 ):
     """The PR gate's headline: first number honest, matched total labelled.
 
@@ -730,7 +744,7 @@ def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
     board-modes that have actually produced a number.
     """
     real_never = bp.never_measured_board_modes(
-        bp.plan_coverage(bp.discover_chips())[0], bp.load_baselines()
+        bp.plan_coverage(chips)[0], bp.load_baselines()
     )
     assert real_never == [], (
         "the tree now has a hole again; this test constructs its own, so "
@@ -741,7 +755,7 @@ def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
     out = _coverage_with_a_hole(monkeypatch, capsys)
     headline = out.splitlines()[0]
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     matched = bp.board_modes(covered)
 
     first = int(re.search(r"\d+", headline).group())
@@ -757,10 +771,10 @@ def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
     assert "NEVER measured anywhere" in headline
 
 
-def test_check_coverage_names_every_never_measured_board_mode():
+def test_check_coverage_names_every_never_measured_board_mode(chips):
     """A number nobody can act on is only half the fix; name them."""
     out = _check_coverage_output()
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     never = bp.never_measured_board_modes(covered, bp.load_baselines())
     for board, mode in never:
         assert f"{board}[{mode}]" in out, f"{board}[{mode}] not named in --check-coverage"
@@ -792,7 +806,7 @@ def test_check_coverage_labels_the_matched_total_as_not_a_measurement():
     assert "a matched fixture is a build recipe, not a measurement" in out
 
 
-def _stub_a_full_run(monkeypatch, tmp_path, extra_argv=()):
+def _stub_a_full_run(monkeypatch, tmp_path, chips, extra_argv=()):
     """Drive main() with the measurement replaced, Xtensa unbuildable as in life.
 
     valgrind and a release CLI are not available to a unit test, so the two
@@ -801,7 +815,7 @@ def _stub_a_full_run(monkeypatch, tmp_path, extra_argv=()):
     baseline back keeps the regression/stale arms quiet, so what the test
     observes is the REPORTING, which is the thing under test.
     """
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     xtensa = {f for f in set(covered.values()) if bp.fixture_spec(f).toolchain}
     baselines = bp.load_baselines()
 
@@ -824,14 +838,14 @@ def _stub_a_full_run(monkeypatch, tmp_path, extra_argv=()):
     return covered, xtensa
 
 
-def test_run_summary_separates_measured_skipped_and_never_measured(monkeypatch, capsys, tmp_path):
+def test_run_summary_separates_measured_skipped_and_never_measured(chips, monkeypatch, capsys, tmp_path):
     """The full-run summary, with the Xtensa fixture unbuildable as in real life.
 
     The three-way split end to end: stm32/nrf/kinetis/rp2xxx/riscv measured, and
     the Xtensa parts reported as never measured rather than folded into a
     "covered" total.
     """
-    covered, xtensa = _stub_a_full_run(monkeypatch, tmp_path)
+    covered, xtensa = _stub_a_full_run(monkeypatch, tmp_path, chips)
 
     assert bp.main() == 0
     out = capsys.readouterr().out
@@ -849,8 +863,8 @@ def test_run_summary_separates_measured_skipped_and_never_measured(monkeypatch, 
     assert not re.search(r"^covered:", out, re.M), out
 
 
-def test_boards_argument_limits_the_run_to_the_requested_chip(monkeypatch, capsys, tmp_path):
-    _stub_a_full_run(monkeypatch, tmp_path, ["--boards", "stm32f103"])
+def test_boards_argument_limits_the_run_to_the_requested_chip(chips, monkeypatch, capsys, tmp_path):
+    _stub_a_full_run(monkeypatch, tmp_path, chips, ["--boards", "stm32f103"])
 
     assert bp.main() == 0
     out = capsys.readouterr().out
@@ -858,15 +872,15 @@ def test_boards_argument_limits_the_run_to_the_requested_chip(monkeypatch, capsy
     assert not re.search(r"^stm32f401\s", out, re.M), out
 
 
-def test_boards_argument_rejects_unknown_chips(monkeypatch, capsys, tmp_path):
-    _stub_a_full_run(monkeypatch, tmp_path, ["--boards", "not-a-chip"])
+def test_boards_argument_rejects_unknown_chips(chips, monkeypatch, capsys, tmp_path):
+    _stub_a_full_run(monkeypatch, tmp_path, chips, ["--boards", "not-a-chip"])
 
     assert bp.main() == 2
     assert "unknown/uncovered boards: not-a-chip" in capsys.readouterr().err
 
 
 def test_a_baseline_moves_a_board_from_never_measured_to_merely_skipped(
-    monkeypatch, capsys, tmp_path
+    chips, monkeypatch, capsys, tmp_path
 ):
     """The middle state, which the tree does not currently exhibit.
 
@@ -880,7 +894,7 @@ def test_a_baseline_moves_a_board_from_never_measured_to_merely_skipped(
     real = bp.load_baselines()
     pretend = {**real, "esp32": {"step": 900.0, "batch": 890.0}}
     monkeypatch.setattr(bp, "load_baselines", lambda: pretend)
-    _stub_a_full_run(monkeypatch, tmp_path)
+    _stub_a_full_run(monkeypatch, tmp_path, chips)
 
     assert bp.main() == 0
     out = capsys.readouterr().out
@@ -890,7 +904,7 @@ def test_a_baseline_moves_a_board_from_never_measured_to_merely_skipped(
 
 
 def test_status_json_does_not_call_matched_board_modes_covered(
-    monkeypatch, capsys, tmp_path
+    chips, monkeypatch, capsys, tmp_path
 ):
     """The machine-readable twin of the report carries the same split.
 
@@ -899,7 +913,7 @@ def test_status_json_does_not_call_matched_board_modes_covered(
     no longer makes.
     """
     status = tmp_path / "status.json"
-    _stub_a_full_run(monkeypatch, tmp_path, ["--status-json", str(status)])
+    _stub_a_full_run(monkeypatch, tmp_path, chips, ["--status-json", str(status)])
     assert bp.main() == 0
     capsys.readouterr()
 
