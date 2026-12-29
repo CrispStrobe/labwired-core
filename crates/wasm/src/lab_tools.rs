@@ -1112,7 +1112,24 @@ pub(crate) mod tests {
             {"at_cycle": 500, "kind": "register_bit_flip", "register": "pc", "bit": 28}]}"#;
         let r: serde_json::Value =
             serde_json::from_str(&sim.fault_experiment_s(pc, true).unwrap()).unwrap();
+        // A bad fetch vectors to the ring firmware's HardFault self-loop.
+        assert_eq!(r["verdict"], "output_changed");
+        assert_eq!(r["faulted"]["pc"], 0x40);
+        assert!(r["faulted"]["stopped"].is_null());
+
+        // Repeating the fault inside HardFault must still report a crash.
+        let nested = r#"{"until_cycle": 20000, "faults": [
+            {"at_cycle": 500, "kind": "register_bit_flip", "register": "pc", "bit": 28},
+            {"at_cycle": 510, "kind": "register_bit_flip", "register": "pc", "bit": 28}]}"#;
+        let r: serde_json::Value =
+            serde_json::from_str(&sim.fault_experiment_s(nested, true).unwrap()).unwrap();
+        assert_eq!(r["injected"].as_array().unwrap().len(), 2);
+        assert_eq!(r["injected"][1]["pc"], 0x40);
         assert_eq!(r["verdict"], "crashed");
+        assert!(r["faulted"]["stopped"]
+            .as_str()
+            .unwrap()
+            .contains("Memory access violation"));
         assert_eq!(
             sim.machine_s().unwrap().total_cycles,
             200,
