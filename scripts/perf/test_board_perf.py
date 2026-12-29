@@ -772,6 +772,27 @@ def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
     assert "NEVER measured anywhere" in headline
 
 
+def test_coverage_distinguishes_a_missing_mode_from_a_wholly_unmeasured_chip(
+    chips, monkeypatch, capsys
+):
+    """Exercise both report sections even when every real mode has a reference."""
+    descriptors = {key: chips[key] for key in ("esp32", "stm32f103")}
+    step = bp.load_baselines()["stm32f103"]["step"]
+    monkeypatch.setattr(bp, "discover_chips", lambda: descriptors)
+    monkeypatch.setattr(bp, "load_baselines", lambda: {"stm32f103": {"step": step}})
+    monkeypatch.setattr(sys, "argv", ["board_perf.py", "--check-coverage"])
+
+    assert bp.main() == 0
+    out = capsys.readouterr().out
+    assert "1 of 4 board-modes" in out
+    assert "1 of 2 chips" in out
+    assert "3 NEVER measured anywhere" in out
+    assert sorted(re.findall(r"^    (\w+\[\w+\]):", out, re.M)) == [
+        "esp32[batch]", "esp32[step]", "stm32f103[batch]"
+    ]
+    assert re.search(r"^  chips with no measured mode at all \(1\): esp32$", out, re.M)
+
+
 def test_check_coverage_names_every_never_measured_board_mode(chips, coverage_output):
     """A number nobody can act on is only half the fix; name them."""
     out = coverage_output
