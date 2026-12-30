@@ -35,6 +35,7 @@ mod i2c_clock_stretch_wrappers;
 mod i2c_component;
 mod i2c_factory_kit_coverage;
 mod i2c_mux_tca9548a;
+mod ieee802154_air;
 mod imxrt1176_mu;
 mod imxrt_teensy41_audio_map;
 mod merge_pad_preservation;
