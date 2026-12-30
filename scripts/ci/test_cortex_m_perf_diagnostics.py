@@ -52,6 +52,30 @@ SYNC_7A608457 = 'scripts/ci/fixtures/cortex_m_perf_successor_7a608457.json'
 STREAMING_5863BA67 = 'scripts/ci/fixtures/cortex_m_perf_successor_5863ba67.json'
 
 
+
+STM32_2D395D00 = 'scripts/ci/fixtures/cortex_m_perf_successor_2d395d00.json'
+
+
+def reverse_stm32_additions(root):
+    """Check both initial STM32 readings and recover the exact earlier file."""
+    data = (root / STM32_2D395D00).read_bytes()
+    if hashlib.sha256(data).hexdigest() != 'fad2b0762e98bd051944b3ccae3a24e6892132d889807e7f1389a256970b3152':
+        raise AssertionError('STM32 reference provenance')
+    record = json.loads(data)
+    path = 'scripts/perf/baselines.json'
+    current = (root / path).read_bytes()
+    if hashlib.sha256(current).hexdigest() != record['successor_sha256']:
+        raise AssertionError(path)
+    added = record['added_references']
+    suffix = b',\n' + json.dumps(added, indent=2).encode()[2:-2] + b'\n}\n'
+    if not current.endswith(suffix):
+        raise AssertionError(path)
+    previous = current[:-len(suffix)] + b'\n}\n'
+    if hashlib.sha256(previous).hexdigest() != record['predecessor_sha256']:
+        raise AssertionError(path)
+    return previous.decode()
+
+
 def reverse_streaming_retention(root):
     """Undo only the reviewed asset I/O changes before checking the earlier pins."""
     data = (root / STREAMING_5863BA67).read_bytes()
@@ -82,7 +106,7 @@ def reverse_7a608457_successor(root):
     for entry in record['source_transitions']:
         path = entry['path']
         current = (reverse_streaming_retention(root) if path == 'scripts/perf/board_perf.py'
-                   else (root / path).read_text())
+                   else reverse_stm32_additions(root))
         if hashlib.sha256(current.encode()).hexdigest() != entry['successor_sha256']:
             raise AssertionError(path)
         source = current
@@ -752,12 +776,41 @@ class DiagnosticsControls(unittest.TestCase):
                  'scripts/ci/fixtures/cortex_m_perf_successor_7afe07eb.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_f9ad21ad.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_b2c3e197.json',
-                 RELOCK_E3FA50BB, SYNC_7A608457, STREAMING_5863BA67)
+                 RELOCK_E3FA50BB, SYNC_7A608457, STREAMING_5863BA67, STM32_2D395D00)
         for path in paths:
             target = cold / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, target)
         return cold
+
+    def test_first_stm32_readings_preserve_every_existing_mode(self):
+        before = json.loads(reverse_stm32_additions(ROOT))
+        after = json.loads((ROOT / 'scripts/perf/baselines.json').read_bytes())
+        added = json.loads((ROOT / STM32_2D395D00).read_bytes())['added_references']
+        self.assertEqual(set(added), {'stm32h750zbt6', 'stm32l475vet6'})
+        self.assertTrue(before.keys().isdisjoint(added))
+        self.assertEqual(after, {**before, **added})
+        for modes in added.values():
+            self.assertEqual(set(modes), {'step', 'batch'})
+            self.assertGreater(modes['step'], modes['batch'])
+            self.assertGreater(modes['batch'], 0)
+
+    def test_stm32_rejects_relabelled_or_changed_readings(self):
+        cold = self.preservation_copy()
+        target = cold / 'scripts/perf/baselines.json'
+        original = target.read_bytes()
+        rows = json.loads(original)
+        rows['stm32h750zbt6']['step'] += 1
+        target.write_text(json.dumps(rows, indent=2) + '\n')
+        with self.assertRaisesRegex(AssertionError, 'scripts/perf/baselines.json'):
+            self.assert_preservation(cold)
+        target.write_bytes(original)
+        fixture = cold / STM32_2D395D00
+        record = json.loads(fixture.read_bytes())
+        record['head'] = '0' * 40
+        fixture.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+        with self.assertRaisesRegex(AssertionError, 'STM32 reference provenance'):
+            self.assert_preservation(cold)
 
     def test_streaming_changes_only_retention_functions(self):
         def functions(text):
