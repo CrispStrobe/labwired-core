@@ -1998,8 +1998,8 @@ jobs:
             changed="$(git diff --no-renames --name-only "$BASE_SHA"...HEAD)"
             if grep -Eq \
                 -e '^(crates/|configs/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/core-ci\.yml$)' \
-                -e '^examples/(seeed-xiao-nrf52840-sense|stm32(l475vet6|h750zbt6)-smoke|atsamd21[egj]1[5-8]a-smoke|atmega(168|644p|1284p)-io|esp32s31-io|esp8266-uart-smoke|kw41z-iot-activity|ch32v307vct6)/' \
-                -e '^tests/fixtures/(avr/atmega(168|644p|1284p)-|kw41z-lcd-activity|esp8266-uart-smoke)' <<< "$changed"; then
+                -e '^examples/(seeed-xiao-nrf52840-sense|ci/arm-memory|stm32(l475vet6|h750zbt6|h755zit6|l052r8h6)-smoke|atsamd21[egj]1[5-8]a-smoke|atmega(168|644p|1284p)-io|esp32s31-io|esp8266-uart-smoke|kw41z-iot-activity|ch32v307vct6)/' \
+                -e '^tests/fixtures/(avr/atmega(168|644p|1284p)-|kw41z-lcd-activity|esp8266-uart-smoke|imxrt1064-teensy41-smoke)' <<< "$changed"; then
               echo "run=true" >> "$GITHUB_OUTPUT"
             else
               echo "run=false" >> "$GITHUB_OUTPUT"
@@ -2064,10 +2064,21 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: |
           set -euo pipefail
+          bash examples/stm32h755zit6-smoke/firmware/build.sh
+          bash examples/stm32l052r8h6-smoke/firmware/build.sh
+          arm-none-eabi-gcc -mthumb -mcpu=cortex-m0 -nostdlib -DRAM_BASE=0x20000000 -Wl,--build-id=none,-e,reset,-Ttext=0x0 examples/ci/arm-memory/reset.S -o target/arm-memory-zero.elf
+          arm-none-eabi-gcc -mthumb -mcpu=cortex-m0 -nostdlib -DRAM_BASE=0x341c0000 -Wl,--build-id=none,-e,reset,-Ttext=0x34180400 examples/ci/arm-memory/reset.S -o target/arm-memory-n657.elf
           bash examples/stm32l475vet6-smoke/firmware/build.sh
           bash examples/stm32h750zbt6-smoke/firmware/build.sh
           examples/esp32s31-io/build.sh
           export LABWIRED_ESP32S31_ROM=''
+          target/debug/labwired test --script examples/stm32h755zit6-smoke/io-smoke.yaml --output-dir out/chips/stm32h755zit6
+          target/debug/labwired test --script examples/stm32l052r8h6-smoke/io-smoke.yaml --output-dir out/chips/stm32l052r8h6
+          target/debug/labwired test --script examples/ci/arm-memory/efr32mg22.yaml --output-dir out/chips/efr32mg22
+          target/debug/labwired test --script examples/ci/arm-memory/mps3-an547.yaml --output-dir out/chips/mps3-an547
+          target/debug/labwired test --script examples/ci/arm-memory/mps4-corstone320.yaml --output-dir out/chips/mps4-corstone320
+          target/debug/labwired test --script examples/ci/arm-memory/stm32n657x0.yaml --output-dir out/chips/stm32n657x0
+          target/debug/labwired test --script examples/ci/arm-memory/imxrt1064.yaml --output-dir out/chips/imxrt1064
           target/debug/labwired test --script examples/stm32l475vet6-smoke/io-smoke.yaml --output-dir out/chips/stm32l475vet6
           target/debug/labwired test --script examples/stm32h750zbt6-smoke/io-smoke.yaml --output-dir out/chips/stm32h750zbt6
           target/debug/labwired test --script examples/esp32s31-io/io-smoke.yaml --output-dir out/chips/esp32s31

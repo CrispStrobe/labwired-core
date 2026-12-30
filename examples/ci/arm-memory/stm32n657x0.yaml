@@ -1,0 +1,9 @@
+schema_version: "1.0"
+inputs:
+  firmware: ../../../target/arm-memory-n657.elf
+  system: ../../../configs/systems/nucleo-n657x0-q.yaml
+limits: { max_steps: 128 }
+assertions:
+  - memory_value: { address: 0x341c0000, expected_value: 73 }
+  - memory_value: { address: 0x341c0004, expected_value: 74 }
+  - expected_stop_reason: max_steps

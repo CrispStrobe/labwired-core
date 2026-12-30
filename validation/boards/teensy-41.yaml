@@ -32,5 +32,6 @@ models:
   - crates/core/src/peripherals/stub.rs
   - crates/core/src/peripherals/systick.rs
   - configs/chips/imxrt1064.yaml
+  - configs/systems/imxrt1064-legacy.yaml
   - crates/core/src/peripherals/imx_ccm.rs
   - crates/core/src/peripherals/uart.rs

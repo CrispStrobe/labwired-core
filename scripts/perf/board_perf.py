@@ -316,6 +316,9 @@ FIXTURES = {
     # i.MX RT1064's smoke image executes directly from DTCM. It is still an
     # ordinary Cortex-M ELF to the runner; only its link origins differ.
     ("arm", 0x20000000, 0x20010000): ("imxrt", SPIN_CORTEX_M),
+    # N657 AXISRAM2. The spin ELF has no FSBL header, so its valid
+    # vector table is at the slot base, as preferred by Machine::reset.
+    ("arm", 0x34180000, 0x341C0000): ("stm32n6", SPIN_CORTEX_M),
     ("riscv", 0x42000000, 0x3FC80000): ("esp32c3", SPIN_RISCV),
     ("riscv", 0x42000000, 0x40800000): ("esp32c6", SPIN_RISCV),
     ("xtensa-lx6", 0x400D0000, 0x3FFB0000): ("esp32", SPIN_XTENSA_ESP32),

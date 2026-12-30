@@ -224,6 +224,13 @@ def test_every_low_high_repeat_needs_the_chunk_witness(monkeypatch, tmp_path):
         assert bp.scheduler_contract_met(measured) == (omitted is None)
 
 
+def test_n657_spin_uses_the_actual_axisram_slots(chips):
+    chip = chips["stm32n657x0"]
+    assert bp.fixture_for(chip) == "stm32n6"
+    assert bp.fixture_origins("stm32n6") == (chip["flash"]["base"], chip["ram"]["base"])
+    assert bp.fixture_spec("stm32n6") == bp.SPIN_CORTEX_M
+
+
 def test_each_memory_map_has_its_own_fixture():
     chips = {
         "nrf52840": _chip(0x00000000, 0x20000000),

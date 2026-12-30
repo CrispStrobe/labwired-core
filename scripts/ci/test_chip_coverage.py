@@ -833,7 +833,7 @@ def test_committed_workflow_matrix_is_computed_not_listed():
     assert len(plan.simulated_board_ids()) >= 20
 
 
-def test_chip_smoke_step_runs_real_script_paths_and_propagates_errors(tmp_path):
+def test_chip_smoke_step_runs_real_script_paths_and_propagates_errors(tmp_path, monkeypatch):
     """Probe the actual shell step without running any simulated guest."""
     cc.set_root(REPO_ROOT)
     jobs = cc.load_yaml(REPO_ROOT / ".github/workflows/core-ci.yml")["jobs"]
@@ -844,6 +844,18 @@ def test_chip_smoke_step_runs_real_script_paths_and_propagates_errors(tmp_path):
     build = tmp_path / "examples/esp32s31-io/build.sh"
     stm_build = tmp_path / "examples/stm32l475vet6-smoke/firmware/build.sh"
     h7_build = tmp_path / "examples/stm32h750zbt6-smoke/firmware/build.sh"
+    for board in ("stm32h755zit6", "stm32l052r8h6"):
+        builder = tmp_path / f"examples/{board}-smoke/firmware/build.sh"
+        builder.parent.mkdir(parents=True)
+        builder.write_text(f"#!/bin/sh\ntouch target/{board}.elf\n")
+    compiler = tmp_path / "arm-none-eabi-gcc"
+    compiler.write_text("""#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+touch "$2"
+""")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     cli = tmp_path / "target/debug/labwired"
     for tool in (build, stm_build, h7_build, cli):
         tool.parent.mkdir(parents=True)
@@ -855,6 +867,10 @@ set -eu
 test "$1" = test && test "$2" = --script && test "$4" = --output-dir || exit 2
 test -f target/stm32l475vet6.elf
 test -f target/stm32h750zbt6.elf
+test -f target/stm32h755zit6.elf
+test -f target/stm32l052r8h6.elf
+test -f target/arm-memory-zero.elf
+test -f target/arm-memory-n657.elf
 test -f target/esp32s31-io.elf
 test "$LABWIRED_ESP32S31_ROM" = ""
 echo "$3 $5" >> calls
@@ -878,11 +894,17 @@ if test -f reject && test "$5" = out/chips/atmega644p; then exit 29; fi
         firmware = (script.parent / doc["inputs"]["firmware"]).resolve()
         if chip == "esp32s31":
             assert firmware == REPO_ROOT / "target/esp32s31-io.elf"
-        elif chip in {"stm32l475vet6", "stm32h750zbt6"}:
+        elif chip in {"efr32mg22", "mps3-an547", "mps4-corstone320", "stm32n657x0"}:
+            slot = "n657" if chip == "stm32n657x0" else "zero"
+            assert firmware == REPO_ROOT / f"target/arm-memory-{slot}.elf"
+            assert (REPO_ROOT / "examples/ci/arm-memory/reset.S").is_file()
+        elif chip in {"stm32l475vet6", "stm32h750zbt6", "stm32h755zit6", "stm32l052r8h6"}:
             assert firmware == REPO_ROOT / f"target/{chip}.elf"
         else:
             assert firmware.read_bytes()[:4] == b"\x7fELF"
     assert chips == {"atmega168", "atmega644p", "atmega1284p", "esp32s31",
-                     "esp8266", "mkw41z4", "ch32v307vct6", "stm32l475vet6", "stm32h750zbt6"}
+                     "esp8266", "mkw41z4", "ch32v307vct6", "stm32l475vet6", "stm32h750zbt6",
+                     "stm32h755zit6", "stm32l052r8h6", "efr32mg22", "imxrt1064",
+                     "mps3-an547", "mps4-corstone320", "stm32n657x0"}
     (tmp_path / "reject").touch()
     assert subprocess.run(cmd, cwd=tmp_path).returncode == 29

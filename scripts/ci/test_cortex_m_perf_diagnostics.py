@@ -84,6 +84,16 @@ def reverse_streaming_retention(root):
     record = json.loads(data)
     path = record['path']
     current = (root / path).read_bytes()
+    # Undo exactly the new AXISRAM2 fixture before replaying the I/O edits.
+    addition = b'''    # N657 AXISRAM2. The spin ELF has no FSBL header, so its valid
+    # vector table is at the slot base, as preferred by Machine::reset.
+    ("arm", 0x34180000, 0x341C0000): ("stm32n6", SPIN_CORTEX_M),
+'''
+    if hashlib.sha256(current).hexdigest() != 'cad7f2db2b155f5bca10962272d0d0b249358ac1f3bc9914f9c1168b9a205f75':
+        raise AssertionError(path)
+    if current.count(addition) != 1:
+        raise AssertionError(path)
+    current = current.replace(addition, b'', 1)
     if hashlib.sha256(current).hexdigest() != record['successor_sha256']:
         raise AssertionError(path)
     restored = current.decode()
