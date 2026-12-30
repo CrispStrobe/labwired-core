@@ -3960,6 +3960,18 @@ impl Cpu for Avr {
         config: &SimulationConfig,
         max_count: u32,
     ) -> SimResult<u32> {
+        self.step_batch_fill(bus, observers, config, max_count, 0, max_count)
+    }
+
+    fn step_batch_fill(
+        &mut self,
+        bus: &mut dyn Bus,
+        observers: &[Arc<dyn SimulationObserver>],
+        config: &SimulationConfig,
+        max_count: u32,
+        cycles_left: u64,
+        steps_left: u32,
+    ) -> SimResult<u32> {
         let push_tap = bus.logic_tap().filter(|tap| tap.push_armed());
         let timer_stopped = self.t0_prescaler() == 0
             && self.t1.prescaler() == 0
@@ -4032,11 +4044,29 @@ impl Cpu for Avr {
                     }
                     return Ok(retired);
                 }
-                // Without pad reads a single accumulated update suffices.
-                crate::advance_batch_cycle(
-                    bus,
-                    u64::from(config.peripheral_tick_interval > 1) * u64::from(retired),
-                );
+                let clock_step = u64::from(config.peripheral_tick_interval > 1);
+                crate::advance_batch_cycle(bus, clock_step * u64::from(retired));
+                // The two instructions cannot start a timer, change I, or
+                // access I/O. Reuse the eligibility checks for the remaining
+                // slices, keeping the planner's exact widths and clock writes.
+                if retired < steps_left && push_tap.is_none() && !bus.batch_stop_armed() {
+                    let worst = u64::from(self.max_step_cycles());
+                    let mut total = retired;
+                    while total < steps_left && !bus.batch_stop_hit() {
+                        let left = cycles_left.saturating_sub(self.cycles - cycles_before);
+                        if left < worst {
+                            break;
+                        }
+                        let count = (left / worst).min(u64::from(steps_left - total)) as u32;
+                        let n = self.try_run_inc_rjmp_spin(count);
+                        if n == 0 {
+                            break;
+                        }
+                        crate::advance_batch_cycle(bus, clock_step * u64::from(n));
+                        total += n;
+                    }
+                    return Ok(total);
+                }
                 return Ok(retired);
             }
         }
@@ -4174,6 +4204,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockBus {
+        batch_clock: Vec<u64>,
         mem: HashMap<u64, u8>,
         mmio_bases: Vec<u64>,
         config: SimulationConfig,
@@ -4182,6 +4213,7 @@ mod tests {
     impl MockBus {
         fn new() -> Self {
             Self {
+                batch_clock: Vec::new(),
                 mem: HashMap::new(),
                 mmio_bases: Vec::new(),
                 config: SimulationConfig::default(),
@@ -4190,6 +4222,9 @@ mod tests {
     }
 
     impl Bus for MockBus {
+        fn advance_cycle(&mut self, delta: u64) {
+            self.batch_clock.push(delta);
+        }
         fn read_u8(&self, addr: u64) -> SimResult<u8> {
             Ok(*self.mem.get(&addr).unwrap_or(&0))
         }
@@ -4275,6 +4310,58 @@ mod tests {
                     assert_eq!(fast.pc, reference.pc, "pc={pc} budget={budget}");
                     assert_eq!(fast.cycles, reference.cycles, "pc={pc} budget={budget}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn inc_rjmp_fill_matches_separate_slices_at_tick_and_fuel_limits() {
+        let cfg = SimulationConfig {
+            batch_mode_enabled: true,
+            peripheral_tick_interval: 1024,
+            ..Default::default()
+        };
+        for pc in [2, 4] {
+            for (cycles, fuel) in [(4, 1), (17, 4), (37, 13), (1024, 511), (1024, 1024)] {
+                let mut fast = Avr::new_model(AvrModel::Atmega328pb);
+                let mut slow = Avr::new_model(AvrModel::Atmega328pb);
+                for cpu in [&mut fast, &mut slow] {
+                    cpu.load_words(2, &[0x9523, 0xcffe]);
+                    cpu.pc = pc;
+                    cpu.r[18] = 0x7f;
+                    cpu.irq_shadow = true;
+                    cpu.cycles = 123;
+                }
+                let mut bus = MockBus::new();
+                let mut reference = MockBus::new();
+                let worst = u64::from(fast.max_step_cycles());
+                let first = ((cycles / worst) as u32).min(fuel);
+                let n = fast
+                    .step_batch_fill(&mut bus, &[], &cfg, first, cycles, fuel)
+                    .unwrap();
+                let mut expected = 0;
+                while expected < fuel {
+                    let left = cycles - (slow.cycles - 123);
+                    if left < worst {
+                        break;
+                    }
+                    let more = ((left / worst) as u32).min(fuel - expected);
+                    let count = slow.step_batch(&mut reference, &[], &cfg, more).unwrap();
+                    assert!(count > 0);
+                    expected += count;
+                }
+                assert_eq!(n, expected);
+                if fuel == 1024 {
+                    assert!(n > first);
+                }
+                assert_eq!(fast.r, slow.r);
+                assert_eq!(fast.pc, slow.pc);
+                assert_eq!(fast.sreg, slow.sreg);
+                assert_eq!(fast.irq_shadow, slow.irq_shadow);
+                assert_eq!(fast.cycles, slow.cycles);
+                assert_eq!(bus.batch_clock, reference.batch_clock);
+                #[cfg(feature = "event-scheduler")]
+                assert_eq!(bus.batch_clock.iter().sum::<u64>(), u64::from(n));
             }
         }
     }

@@ -253,6 +253,20 @@ pub trait Cpu: Send {
     ) -> SimResult<u32> {
         default_step_batch(self, bus, observers, config, max_count)
     }
+    /// Refill the remainder of an existing tick window. By default run
+    /// just the conservative first slice. A CPU may combine later slices
+    /// only when it preserves their cycle, instruction and stop boundaries.
+    fn step_batch_fill(
+        &mut self,
+        bus: &mut dyn Bus,
+        observers: &[Arc<dyn SimulationObserver>],
+        config: &SimulationConfig,
+        max_count: u32,
+        _cycles_left: u64,
+        _steps_left: u32,
+    ) -> SimResult<u32> {
+        self.step_batch(bus, observers, config, max_count)
+    }
     fn set_pc(&mut self, val: u32);
     fn get_pc(&self) -> u32;
     fn set_sp(&mut self, val: u32);
@@ -632,6 +646,17 @@ impl Cpu for Box<dyn Cpu> {
         max_count: u32,
     ) -> SimResult<u32> {
         (**self).step_batch(bus, observers, config, max_count)
+    }
+    fn step_batch_fill(
+        &mut self,
+        bus: &mut dyn Bus,
+        observers: &[Arc<dyn SimulationObserver>],
+        config: &SimulationConfig,
+        max_count: u32,
+        cycles_left: u64,
+        steps_left: u32,
+    ) -> SimResult<u32> {
+        (**self).step_batch_fill(bus, observers, config, max_count, cycles_left, steps_left)
     }
     fn set_pc(&mut self, val: u32) {
         (**self).set_pc(val)

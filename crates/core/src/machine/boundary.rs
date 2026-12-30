@@ -370,14 +370,17 @@ impl<C: Cpu> Machine<C> {
                                 break;
                             }
                             // Batch entry: the recorded PC is the batch-start PC (accepted granularity).
-                            if self.bus.memory_policy.active() {
+                            let record_pc = self.bus.memory_policy.active();
+                            if record_pc {
                                 self.bus.memory_policy.note_pc(self.cpu.get_pc());
                             }
-                            let n = self.cpu.step_batch(
+                            let n = self.cpu.step_batch_fill(
                                 &mut self.bus,
                                 &self.observers,
                                 &self.config,
                                 more,
+                                left,
+                                if record_pc { more } else { room },
                             )?;
                             if n == 0 {
                                 break;
