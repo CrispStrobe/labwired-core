@@ -61,7 +61,8 @@ impl Media {
         // RF mode: one shared medium, so cells interfere only through declared
         // group path loss. Ideal mode: one isolated medium per cell, unchanged.
         let shared = rf.map(|rf| {
-            let air = Ieee802154AirBus::with_listening_snapshot();
+            let senders = rf.burst_size.unwrap_or(1) * c.routers;
+            let air = Ieee802154AirBus::with_snapshot_burst(senders);
             air.enable_link_budget(rf.capture_margin_db).unwrap();
             for &channel in &blackout.channels {
                 air.add_interference_window(channel, c.fault_start_ns, c.fault_end_ns)
@@ -88,6 +89,12 @@ impl Media {
                 let router_filter = radio_filter(0xFFFF_0000 + id as u64, channel, true, true);
                 air.set_filter(router, &router_filter);
                 if let Some(rf) = rf {
+                    if let Some(window) = rf.router_outage.filter(|w| w.cell == id) {
+                        let mut offline = router_filter.clone();
+                        offline.listening = false;
+                        air.set_filter_at(router, &offline, window.start_ns);
+                        air.set_filter_at(router, &router_filter, window.end_ns);
+                    }
                     air.set_radio_phy(router, rf.router_radio).unwrap();
                     air.set_radio_group(router, router_group(id)).unwrap();
                 }
@@ -109,6 +116,13 @@ impl Media {
             cell.air.set_filter(endpoint, &f);
             if let Some(rf) = rf {
                 cell.air.set_radio_phy(endpoint, rf.sensor_radio).unwrap();
+                if let Some(w) = rf.link_window.filter(|w| w.sensor == id) {
+                    for (src, dst) in [(endpoint, cell.router), (cell.router, endpoint)] {
+                        cell.air
+                            .set_path_loss_window(src, dst, w.start_ns..w.end_ns, w.loss_db)
+                            .unwrap();
+                    }
+                }
                 cell.air
                     .set_radio_group(endpoint, sensor_group(id % c.routers))
                     .unwrap();

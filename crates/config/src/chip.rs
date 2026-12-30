@@ -830,12 +830,14 @@ pub struct ChipDescriptor {
     /// shadow a peripheral the chip declares, and a chip that omits the key is
     /// byte-identical to before. Accepts an integer or the same
     /// `"0x…"`/`_`-separated string forms as `base_address`.
+    /// Series 2 EFR32 places the NS view above the mapped secure view,
+    /// so its translation is negative. This does not model access permissions.
     #[serde(
         default,
-        deserialize_with = "deserialize_opt_u64_lax",
+        deserialize_with = "deserialize_ns_offset",
         skip_serializing_if = "Option::is_none"
     )]
-    pub ns_alias_offset: Option<u64>,
+    pub ns_alias_offset: Option<i64>,
     /// Extra CPU-visible memory windows beyond `flash`/`ram` (e.g. ESP32 IRAM
     /// and flash-DROM). Empty for chips with a simple two-region map.
     #[serde(default)]
@@ -1022,9 +1024,16 @@ pub(crate) fn validate_environment_interconnect_config(
                 index,
                 kind,
                 &interconnect.config,
-                &["peripheral", "endpoints", "bitrate", "id"],
+                &["peripheral", "endpoints", "bitrate", "id", "timed"],
             )?;
             optional_nonempty_interconnect_string(index, kind, &interconnect.config, "id")?;
+            if interconnect
+                .config
+                .get("timed")
+                .is_some_and(|v| !v.is_bool())
+            {
+                anyhow::bail!("interconnects[{index}]: can_bus config.timed must be a boolean");
+            }
             if let Some(bitrate) = interconnect.config.get("bitrate") {
                 // Classic CAN runs from 10 kbit/s up to 1 Mbit/s
                 // (ISO 11898-2 high-speed physical layer).
@@ -1127,7 +1136,28 @@ pub(crate) fn validate_environment_interconnect_config(
             }
         }
         "ble_air" => {
-            reject_unknown_interconnect_config_keys(index, kind, &interconnect.config, &[])?;
+            reject_unknown_interconnect_config_keys(
+                index,
+                kind,
+                &interconnect.config,
+                &["drop_collisions", "loss_probability"],
+            )?;
+            if interconnect
+                .config
+                .get("drop_collisions")
+                .is_some_and(|v| !v.is_bool())
+            {
+                anyhow::bail!(
+                    "interconnects[{index}]: ble_air config.drop_collisions must be a boolean"
+                );
+            }
+            if let Some(value) = interconnect.config.get("loss_probability") {
+                if !value.as_f64().is_some_and(|p| (0.0..=1.0).contains(&p)) {
+                    anyhow::bail!(
+                        "interconnects[{index}]: ble_air loss_probability must be in [0,1]"
+                    );
+                }
+            }
             if interconnect.nodes.is_empty() {
                 anyhow::bail!("ble_air: requires at least one node");
             }

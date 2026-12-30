@@ -13,6 +13,16 @@ use serde_json::json;
 
 pub fn self_test() {
     assert_eq!(fcs(b"123456789"), 0x2189);
+    let small = Config::full("retry", 100, 60).unwrap();
+    let result = run(small, None);
+    crate::outcome::full_oracle(small, &result);
+    assert_eq!(result.counts.recovered, 1200);
+    assert!(Config::full("healthy", 101, 300).is_none());
+    assert!(Config::full("healthy", 100, 7).is_none());
+    assert!(!crate::engine::slots_fit(
+        Config::full("healthy", 60_000, 5).unwrap(),
+        None
+    ));
     let base = Config {
         key: "healthy",
         sensors: 1,
@@ -58,6 +68,10 @@ pub fn self_test() {
             duplicate_deliveries: 1
         }
     );
+    let summary = crate::outcome::report(lost_ack, None, ack_retry);
+    assert_eq!(summary["events_processed"], 4);
+    assert_eq!(summary["sensors_by_unique_deliveries"], json!({"1": 1}));
+    assert_eq!(summary["p99_latency_ms"], data_end as f64 / 1e6);
     let lost_data = Config {
         key: "data-loss",
         fault_start_ns: 0,
@@ -223,6 +237,10 @@ fn two_cell_rf(inter_cell: Option<i16>, channels: [u32; 2], csma: Option<CsmaCa>
         sensor_radio: radio,
         router_radio: radio,
         cell_channels: channels.to_vec(),
+        cell_clock_ppm: None,
+        burst_size: None,
+        router_outage: None,
+        link_window: None,
         intra_cell_loss_db: 60,
         sensor_to_sensor_loss_db: Some(60),
         inter_cell_loss_db: vec![vec![None, inter_cell], vec![inter_cell, None]],
@@ -254,12 +272,39 @@ fn rf_self_test() -> u32 {
     let isolated = run(base, Some(&two_cell_rf(None, [11, 11], None)));
     assert_eq!(isolated.counts, ideal.counts);
     assert_eq!(isolated.replay_digest, ideal.replay_digest);
+    // Silence one router for round one. Its co-channel peer stays up.
+    let mut muted = two_cell_rf(None, [11, 11], None);
+    muted.router_outage = Some(crate::scenario::RouterOutage {
+        cell: 0,
+        start_ns: 0,
+        end_ns: base.period_ns,
+    });
+    let restored = run(base, Some(&muted));
+    assert_eq!(restored.counts.attempts, 8);
+    assert_eq!(restored.cells[0].counts.delivered_unique, 2);
+    assert_eq!(restored.cells[1].counts.delivered_unique, 4);
+    assert_eq!(restored.counts.acknowledged, 6);
+    // In each isolated cell the first pair collides. The third sensor
+    // keeps its slot and gets an ACK in both rounds.
+    let mut burst = two_cell_rf(None, [11, 11], None);
+    burst.burst_size = Some(2);
+    let grouped = run(Config { sensors: 6, ..base }, Some(&burst));
+    assert_eq!(grouped.counts.generated, 12);
+    assert_eq!(grouped.counts.delivered_unique, 4);
+    assert_eq!(grouped.counts.acknowledged, 4);
     // 2. Equal-power cross-cell overlap without CSMA: every frame collides.
     let collided = run(base, Some(&two_cell_rf(Some(60), [11, 11], None)));
     assert_eq!(collided.counts.attempts, 8);
     assert_eq!(collided.counts.delivered_unique, 0);
     assert_eq!(collided.counts.acknowledged, 0);
     assert!(collided.rf.as_ref().unwrap().medium_link_drops >= 8);
+    // Opposite 20 ppm clocks still collide at t=0 but separate by 6 ms
+    // at the second slot, long enough for both data and ACK.
+    let mut drift = two_cell_rf(Some(60), [11, 11], None);
+    drift.cell_clock_ppm = Some(vec![-20, 20]);
+    let shifted = run(base, Some(&drift));
+    assert_eq!(shifted.counts.delivered_unique, 6);
+    assert_eq!(shifted.counts.acknowledged, 6);
     // 3. Negative controls: orthogonal channels, or interference below the
     // capture margin, deliver every frame.
     assert!(delivered_all(&run(

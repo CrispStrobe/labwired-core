@@ -42,6 +42,10 @@ Each chip's Tier-1 fixture is **real firmware** that drives these peripheral cla
 
 What the rubric grid does not cover: real sensor/protocol behavior over a bus (ideally through an unmodified driver decoding sensor values), register-level firmware checks, chip-specific advanced peripherals, and shims (hardcoded stubs or declarative register files with no engine behind them). From `validation/firmware_exercise.yaml`.
 
+### `stm32l052r8h6`
+
+_Bare STM32L052R8H6. The local examples/stm32l052r8h6-smoke/io-smoke.yaml checks the last SRAM word, PA5 output latch and USART2 banner. No CI firmware lane, silicon comparison or beyond-rubric peripherals._
+
 ### `stm32l475vet6`
 
 _Bare STM32L475VET6. The local examples/stm32l475vet6-smoke/io-smoke.yaml checks a USART2 banner after RCC and GPIOA setup. No CI firmware lane, silicon comparison or beyond-rubric peripherals._
@@ -324,6 +328,10 @@ _Two firmware paths drive this die. The NUCLEO-H723ZG Rust smoke (core-onboardin
 ### `stm32h750zbt6`
 
 _Bare STM32H750ZBT6. The local examples/stm32h750zbt6-smoke/io-smoke.yaml checks ITCM, DTCM, AXI SRAM, SRAM1–4, RCC enables, PA5 output latch, PA2 AF7 and a USART2 banner. No CI firmware lane or silicon comparison._
+
+### `stm32h755zit6`
+
+_Bare STM32H755ZIT6 Cortex-M7 only. The local examples/stm32h755zit6-smoke/io-smoke.yaml checks a bank 2 banner, ITCM, DTCM, AXI SRAM, SRAM1–4, RCC enables, PA5 output latch, PA2 AF7 and a USART2 banner. No CI firmware lane or silicon comparison._
 
 ### `stm32h753zi`
 

@@ -2329,7 +2329,8 @@ impl World {
     /// Build a `can_bus` interconnect. Its nodes are taken in lexical order,
     /// so manifest order does not change the topology. When every endpoint
     /// is an on-chip controller with a timed mode (bxCAN, FDCAN) the bus is
-    /// timed and fault-confined ([`crate::network::timed_can`]); otherwise
+    /// timed and fault-confined ([`crate::network::timed_can`]) unless the
+    /// manifest explicitly requests functional delivery with `timed: false`. Otherwise
     /// (a CAN device below an SPI controller) it stays the untimed fan-out.
     fn build_can_bus(&mut self, ic: &labwired_config::InterconnectConfig) -> anyhow::Result<()> {
         use anyhow::Context;
@@ -2397,9 +2398,19 @@ impl World {
             .unwrap_or_else(|| format!("can{}", self.can_buses.len()));
         // No `config.bitrate`: a timed bus runs at its controllers' rate.
         let bitrate = ic.config.get("bitrate").and_then(|v| v.as_u64());
-        let timed = members
+        let capable = members
             .iter()
             .all(|(node, endpoint)| self.machines[node].can_timed_capable(endpoint));
+        let timed = ic
+            .config
+            .get("timed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(capable);
+        if timed && !capable {
+            anyhow::bail!(
+                "can_bus '{id}': timed delivery requires timed controllers at every endpoint"
+            );
+        }
         if !timed {
             let mut can_bus = crate::network::CanBus::new();
             for (node_id, endpoint) in &members {
@@ -2942,6 +2953,8 @@ impl World {
         }
 
         let mut analog = Vec::new();
+        let mut ble_collisions = None;
+        let mut ble_loss = None;
         for ic in &manifest.interconnects {
             match ic.r#type.as_str() {
                 "uart_cross_link" => {
@@ -3052,6 +3065,32 @@ impl World {
                 }
                 "ble_air" => {
                     world.attach_ble_nodes(&ic.nodes).context("ble_air")?;
+                    if let Some(p) = ic.config.get("loss_probability").and_then(|v| v.as_f64()) {
+                        if ble_loss.replace(p).is_some_and(|prev| prev != p) {
+                            anyhow::bail!(
+                                "conflicting loss_probability settings on shared BLE air"
+                            );
+                        }
+                        let seed = manifest.rf.as_ref().map_or(0, |rf| rf.seed);
+                        world
+                            .ble_air()
+                            .context("missing BLE air")?
+                            .set_packet_loss(seed, p);
+                    }
+                    if let Some(drop) = ic.config.get("drop_collisions").and_then(|v| v.as_bool()) {
+                        if ble_collisions
+                            .replace(drop)
+                            .is_some_and(|prev| prev != drop)
+                        {
+                            anyhow::bail!("conflicting drop_collisions settings on shared BLE air");
+                        }
+                        if drop {
+                            world
+                                .ble_air()
+                                .context("missing BLE air")?
+                                .enable_collision_loss();
+                        }
+                    }
                 }
                 "ble_central" => {
                     world.attach_ble_nodes(&ic.nodes).context("ble_central")?;

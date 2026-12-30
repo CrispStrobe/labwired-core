@@ -673,7 +673,7 @@ fn build_xtensa_node(
     // the single-chip ESP32 path uses.
     let mut bus = crate::bus::SystemBus::new();
     bus.cpu_hz = system.cpu_hz.filter(|&hz| hz > 0).unwrap_or(chip.cpu_hz);
-    let pro_cpu = crate::system::xtensa::configure_xtensa_esp32(&mut bus);
+    let pro_cpu = crate::system::xtensa::configure_xtensa_esp32_for_system(&mut bus, system)?;
     // The programmatic bank bypasses `from_config`, so copy the pad supply and
     // input thresholds explicitly or every volts-driven pin route is refused.
     bus.attach_chip_io_levels(chip);
@@ -782,7 +782,7 @@ fn build_esp32s3_node(
     // path its flash size is the part's capacity the model reports over RDID —
     // a 16 MiB module booted on a 4 MiB backing fails `esp_flash`'s size check
     // before `app_main`.
-    let base = Esp32s3Opts::try_for_system(chip, system)?;
+    let base = Esp32s3Opts::default();
     let opts = match &flash_image {
         Some(image) => Esp32s3Opts {
             real_reset_boot: true,
@@ -807,7 +807,8 @@ fn build_esp32s3_node(
             },
             ..base
         },
-    };
+    }
+    .try_with_system(Some(chip), system)?;
 
     let mut bus = crate::bus::SystemBus::new();
     let wiring = configure_xtensa_esp32s3(&mut bus, &opts);

@@ -229,3 +229,46 @@ fn the_two_families_disagree_and_the_table_says_how() {
         assert_eq!(flavour.op_for_index(0), None);
     }
 }
+
+#[test]
+fn series2_nonsecure_clock_aliases_share_the_mapped_cmu() {
+    for chip in ["efr32mg24", "efr32mg26"] {
+        let mut bus = bus_for(chip);
+        let ns = CMU_CLKEN0 + 0x1000_0000;
+        bus.write_u32(ns + SET, CLKEN0_GPIO).unwrap();
+        assert_ne!(bus.read_u32(CMU_CLKEN0).unwrap() & CLKEN0_GPIO, 0);
+        bus.write_u32(CMU_CLKEN0 + CLR, CLKEN0_GPIO).unwrap();
+        assert_eq!(bus.read_u32(ns).unwrap() & CLKEN0_GPIO, 0);
+        assert_eq!(
+            bus.read_u32(0x5000_8280).unwrap(),
+            bus.read_u32(0x4000_8280).unwrap()
+        );
+    }
+}
+
+#[test]
+fn series2_radio_enables_are_independent_and_mask_reserved_bits() {
+    for chip in ["efr32mg22", "efr32mg24", "efr32mg26"] {
+        let mut bus = bus_for(chip);
+        let (radio, synth) = if chip == "efr32mg22" { (1, 1) } else { (3, 2) };
+        for (base, version) in [
+            (0xa800_4000, radio),
+            (0xa800_c000, radio),
+            (0xa801_0000, 0),
+            (0xa801_4000, radio),
+            (0xa801_8000, synth),
+            (0xa802_0000, radio),
+        ] {
+            let ns = base + 0x1000_0000;
+            bus.write_u32(ns, !0).unwrap();
+            assert_eq!(bus.read_u32(base).unwrap(), version);
+            assert_eq!(bus.read_u32(base + 4).unwrap(), 0);
+            bus.write_u32(ns + SET + 4, !0).unwrap();
+            assert_eq!(bus.read_u32(base + 4).unwrap(), 1);
+            bus.write_u32(base + CLR + 4, 1).unwrap();
+            assert_eq!(bus.read_u32(ns + 4).unwrap(), 0);
+            bus.write_u32(ns + TGL + 4, 1).unwrap();
+            assert_eq!(bus.read_u32(base + 4).unwrap(), 1);
+        }
+    }
+}

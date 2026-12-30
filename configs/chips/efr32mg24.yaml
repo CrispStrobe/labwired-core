@@ -34,6 +34,8 @@ flash:
 
 reset_vector_offset: 0x8000
 atomic_register_aliases: "efr32s2"
+# CMSIS CMU_NS_BASE 0x50008000 and CMU_S_BASE 0x40008000 share registers.
+ns_alias_offset: "-0x1000_0000"
 
 memory_regions:
   - name: "userdata"
@@ -46,6 +48,38 @@ ram:
   size: "256KB"
 
 peripherals:
+  # Radio IPVERSION and EN only. No RF datapath.
+  - id: "frc"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8004000
+    size: "8B"
+    config: { ipversion: 3 }
+  - id: "agc"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa800c000
+    size: "8B"
+    config: { ipversion: 3 }
+  - id: "rfcrc"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8010000
+    size: "8B"
+    config: { ipversion: 0 }
+  - id: "modem"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8014000
+    size: "8B"
+    config: { ipversion: 3 }
+  - id: "synth"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8018000
+    size: "8B"
+    config: { ipversion: 2 }
+  - id: "rac"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8020000
+    size: "8B"
+    config: { ipversion: 3 }
+
   - id: "usart0"
     type: "efr32s2_usart"
     clock: { reg: "clken0", bit: 9 }

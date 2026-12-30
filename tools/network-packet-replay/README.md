@@ -55,7 +55,7 @@ The model is deliberately explicit:
 - 25 **independent, isolated radio cells**, each with one router and 2,400
   registered sensors. There is no cross-cell propagation or interference
   unless `--rf-config` selects the shared RF medium.
-- Each sensor produces one sample every 300 seconds, for 120 reporting rounds.
+- By default each sensor produces one sample every 300 seconds, for 120 reporting rounds.
   This offers 7,200,000 unique samples during `[0, 36,000 s)`.
 - Each cell uses channel key 11. Primary slots are 125 ms apart. A complete
   exchange occupies 2 ms including a 16 us ACK timeout guard. Sensors sleep
@@ -243,3 +243,73 @@ ACK withdrawal, receiver-specific capture, group path loss across cells,
 pair-over-group precedence, CCA window edges, CSMA-CA backoff exponents,
 sleeping-receiver release and retention of interfering energy for a late
 receiver. With the earlier floor rule, that last test fails.
+
+### Delivery metrics
+
+`events_processed` counts scheduler events drained during the run, including
+retry work. `sensors_by_unique_deliveries` maps each delivery count to the
+number of sensors with that count. It includes sensors with zero deliveries.
+For example, `{"108":12000,"120":48000}` means 12,000 sensors missed 12 of
+120 reports and the other 48,000 delivered every report.
+
+The p50, p95 and p99 latency fields use nearest rank over the first successful
+delivery of each sample, measured from its original creation time. A retry
+includes the wait. Duplicate deliveries do not count. An empty distribution
+returns null. Memory use scales with sensor count and distinct latency values.
+
+Use `--sensors N` to change the population for any scenario. The default is
+60,000. Each of the 25 routers serves the same number of sensors, so N must
+be a positive multiple of 25 up to 60,000. The retry offset remains half a
+slot after the one-hour delay. For example, run
+`.build/packet-replay --scenario retry --sensors 100` for four sensors per router.
+
+Use `--period-s 60 --sensors 1000` for one sample per minute from each of
+1,000 sensors. The interval must divide 3,600 seconds evenly so outages
+cover whole rounds. The 13-bit round index limits a 10-hour run to intervals
+of at least 5 whole seconds. The driver also checks that a half-slot can
+contain the exchange, including the configured worst-case CSMA-CA backoff.
+
+### Reporting clock drift
+
+In the RF JSON, set `cell_clock_ppm` to an array of signed 16-bit integers,
+one per router. A positive offset means a faster clock. Each cell starts at
+time zero and schedules all its sensors against that clock. The simulator
+converts each local deadline to global nanoseconds by dividing by
+`1 + ppm / 1000000` and rounding down. Air time, backoff, blackout windows
+and retry delays stay on the global clock. Omitting the array keeps the
+original schedule. A run is rejected if the maximum accumulated skew plus
+the worst-case exchange consumes a half-slot. This preserves the report
+count and reserved retry windows. The offset is constant throughout the run.
+
+### Synchronized reporting bursts
+
+Set `burst_size` in the RF JSON to group consecutive sensors within each
+cell. Each group releases its reports at the first member's scheduled time.
+For example, 100 sensors across 25 cells and `"burst_size": 4` release
+all 100 reports together when cell clocks agree. A final partial group
+keeps its first slot. Omit the field or use 1 for the original schedule.
+The maximum is the sensor count per cell. Reporting cadence and offered
+load stay constant. Channel access can still spread actual transmissions.
+
+The shared RF replay budgets a data frame and an ACK per simultaneous
+sender across cells, with a minimum depth of 256 and a maximum of 2,048.
+These are retention limits, not delivery guarantees. The driver rejects
+runs with pending evictions. Native radio queues keep their existing limits.
+
+### Router receive outage
+
+Add `"router_outage": {"cell": 0, "start_ns": 3600000000000, "end_ns": 7200000000000}`
+to the RF JSON to disable router 0 reception and automatic ACKs during
+the second hour. The interval includes its start and excludes its end.
+Sensors keep transmitting. Other routers sharing the channel keep listening.
+The original receive filter resumes at the end. This models radio availability
+only. It does not simulate reboot, association or backlog recovery.
+
+### Temporary link loss
+
+Use `"link_window": {"sensor": 0, "start_ns": 3600000000000, "end_ns": 7200000000000, "loss_db": 120}`
+to model one sensor moving behind an obstruction during the second hour.
+This replaces the loss in both directions on its own router link. Each
+frame, including an ACK, samples loss at its first bit in the half-open
+interval. The previous loss applies again at the end. The caller supplies
+the loss. Position, handover and effects on other links are outside this model.

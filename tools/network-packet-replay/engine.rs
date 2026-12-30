@@ -69,6 +69,52 @@ struct Replay<'a> {
     retry_span_ns: u64,
 }
 
+/// Longest transaction including every permitted CSMA-CA backoff.
+fn transaction_span_ns(csma: Option<CsmaCa>) -> u64 {
+    airtime_ns(DATA_LEN)
+        + TURNAROUND_NS
+        + airtime_ns(5)
+        + ACK_GUARD_NS
+        + csma.map_or(0, |csma| {
+            (0..=csma.max_backoffs)
+                .map(|nb| csma.backoff_ns(nb, u64::MAX) + CCA_NS)
+                .sum::<u64>()
+                + TURNAROUND_NS
+        })
+}
+
+// Convert absolute local deadlines once, without accumulating rounding errors.
+fn deadline(local: u64, ppm: i16) -> u64 {
+    (u128::from(local) * 1_000_000 / (1_000_000 + i32::from(ppm)) as u128) as u64
+}
+
+fn created(c: Config, rf: Option<&RfConfig>, gap: u64, id: usize, round: u32) -> u64 {
+    // Release each group at its first slot. Keep subsequent groups and the
+    // next round on their original schedule, even for a short final group.
+    let width = rf.and_then(|r| r.burst_size).unwrap_or(1);
+    let slot = id / c.routers;
+    let local = u64::from(round) * c.period_ns + (slot - slot % width) as u64 * gap;
+    match rf.and_then(|r| r.cell_clock_ppm.as_ref()) {
+        Some(ppm) => deadline(local, ppm[id % c.routers]),
+        None => local,
+    }
+}
+
+pub fn slots_fit(c: Config, rf: Option<&RfConfig>) -> bool {
+    let gap = c.period_ns / (c.sensors / c.routers) as u64;
+    let span = transaction_span_ns(rf.and_then(|r| r.csma));
+    // Keep the entire nominal workload within the horizon and leave room
+    // for retries, whose delay is measured in global radio time.
+    let skew = rf
+        .and_then(|r| r.cell_clock_ppm.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|&ppm| deadline(c.duration_ns, ppm).abs_diff(c.duration_ns))
+        .max()
+        .unwrap_or(0);
+    gap / 2 > span + skew
+}
+
 pub fn run(c: Config, rf: Option<&RfConfig>) -> Outcome {
     let started = Instant::now();
     let mut r = Replay::new(c, rf);
@@ -80,6 +126,7 @@ pub fn run(c: Config, rf: Option<&RfConfig>) -> Outcome {
         );
         r.s.advance_to(now);
         r.s.drain_due_into(&mut due);
+        r.out.events_processed += due.len() as u64;
         for ev in &due {
             let (kind, id, round) = decode(ev.event_token);
             let e = Event {
@@ -89,7 +136,7 @@ pub fn run(c: Config, rf: Option<&RfConfig>) -> Outcome {
                 round,
                 cell: id % c.routers,
                 bin: (now * BINS as u64 / c.duration_ns) as usize,
-                created_ns: round as u64 * c.period_ns + (id / c.routers) as u64 * r.gap,
+                created_ns: created(c, rf, r.gap, id, round),
             };
             // Deadlines are processed in order, and all newly scheduled sends
             // start no earlier than this deadline. Equal-time events remain
@@ -126,7 +173,7 @@ impl<'a> Replay<'a> {
         let population = c.sensors / c.routers;
         let rounds = (c.duration_ns / c.period_ns) as usize;
         let gap = c.period_ns / population as u64;
-        let exchange_ns = airtime_ns(DATA_LEN) + TURNAROUND_NS + airtime_ns(5) + ACK_GUARD_NS;
+        let exchange_ns = transaction_span_ns(None);
         assert!(
             gap >= 2 * exchange_ns,
             "paired slots require nonoverlapping exchanges"
@@ -171,17 +218,10 @@ impl<'a> Replay<'a> {
                 .unwrap();
         }
         let csma = rf.and_then(|rf| rf.csma);
-        // Longest retry transaction: every CSMA-CA backoff and CCA, then TX.
-        let retry_span_ns = exchange_ns
-            + csma.map_or(0, |csma| {
-                (0..=csma.max_backoffs)
-                    .map(|nb| csma.backoff_ns(nb, u64::MAX) + CCA_NS)
-                    .sum::<u64>()
-                    + TURNAROUND_NS
-            });
+        let retry_span_ns = transaction_span_ns(csma);
         let mut s = EventScheduler::new();
         for id in 0..c.sensors {
-            schedule(&mut s, (id / c.routers) as u64 * gap, id, 0, TX);
+            schedule(&mut s, created(c, rf, gap, id, 0), id, 0, TX);
         }
         let samples = c.sensors * rounds;
         let out = Outcome::new(&c, rf.is_some(), media.blackout.clone());
@@ -213,7 +253,7 @@ impl<'a> Replay<'a> {
         if !retry {
             self.out.count(e.cell, e.bin, |n| n.generated += 1);
             if (e.round as usize + 1) < self.rounds {
-                let next = e.created_ns + self.c.period_ns;
+                let next = created(self.c, self.rf, self.gap, e.id, e.round + 1);
                 schedule(&mut self.s, next, e.id, e.round + 1, TX);
             }
         }
@@ -446,8 +486,7 @@ impl<'a> Replay<'a> {
                     n.delivered_unique += 1;
                     n.recovered += u64::from(sender_retry);
                 });
-                self.out.total_latency_ns += u128::from(latency);
-                self.out.max_latency_ns = self.out.max_latency_ns.max(latency);
+                self.out.record_delivery(sender, latency);
                 if sender_retry {
                     self.out.recovered_latency_ns += u128::from(latency);
                     self.out.recovered_max_latency_ns =

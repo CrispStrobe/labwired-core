@@ -48,7 +48,7 @@ use labwired_core::memory::{LinearMemory, ProgramImage};
 use labwired_core::peripherals::adc::Adc;
 use labwired_core::system::arch_policy::{machine_family, MachineFamily};
 use labwired_core::system::cortex_m::configure_cortex_m;
-use labwired_core::system::xtensa::configure_xtensa_esp32;
+use labwired_core::system::xtensa::configure_xtensa_esp32_for_system;
 use labwired_core::Arch as CoreArch;
 use labwired_core::Bus;
 use labwired_core::{AdvanceRequest, AdvanceStop, Cpu, Machine};
@@ -1348,7 +1348,8 @@ impl WasmSimulator {
         // Match from_config before registering peripherals or external motors:
         // the manifest operating clock overrides the chip's declared clock.
         bus.cpu_hz = manifest.cpu_hz.unwrap_or(chip.cpu_hz);
-        let cpu = configure_xtensa_esp32(&mut bus);
+        let cpu = configure_xtensa_esp32_for_system(&mut bus, manifest)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
         // Programmatic peripherals still need the resolved descriptor's GPIO
         // supply and input thresholds before co-simulation binds voltage routes.
         bus.attach_chip_io_levels(chip);
@@ -1474,28 +1475,15 @@ impl WasmSimulator {
                 drom: drom.clone(),
             }),
             flash_image: Some(flash.clone()),
-            // Size the backing from the CHIP descriptor, exactly like the
-            // native `--rom-boot` CLI (`commands/run.rs`) — never from the
-            // image's own byte count. The part's capacity is a property of the
-            // module, not of how much of it this build happens to fill, and the
-            // model publishes it as the JEDEC capacity byte
-            // (`spi_mem_flash.rs` CMD_RDID: `log2(backing.len())`). Sizing to
-            // the image made an 8,455,860-byte N16R8 image report an 8 MiB part
-            // while its own header declares 16 MB, and esp_flash refuses to
-            // boot on the mismatch:
-            //   E spi_flash: Detected size(8192k) smaller than the size in the
-            //   binary image header(16384k). Probe failed.
-            // The `.max(image len)` floor stays so a chip YAML that understates
-            // the part still cannot truncate the image itself.
+            // Use the descriptor/image fallback unless the module specifies capacity.
             flash_size: labwired_core::system::builder::esp32s3_flash_backing_size(
                 chip.flash.size,
                 flash.len(),
             ),
-            // Core clock from the manifest override or chip descriptor: both the
-            // SYSTIMER divider and `bus.cpu_hz` derive from this.
-            ..Esp32s3Opts::try_for_system(chip, manifest)
-                .map_err(|e| JsValue::from_str(&format!("{e:#}")))?
-        };
+            ..Esp32s3Opts::default()
+        }
+        .try_with_system(Some(chip), manifest)
+        .map_err(|e| JsValue::from_str(&format!("{e:#}")))?;
         let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
         bus.attach_chip_io_levels(chip);
         if wiring.boot_mode != Esp32s3BootMode::Faithful {

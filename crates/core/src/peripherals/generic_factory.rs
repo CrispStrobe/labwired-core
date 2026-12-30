@@ -461,6 +461,7 @@ pub const MODEL_TYPES: &[&str] = &[
     "nrf54l_rramc",
     "nrf54l_wdt",
     "efr32s2_busalloc",
+    "efr32s2_radio_enable",
     "efr32s2_cmu",
     "efr32s2_gpio_head",
     "efr32s2_smu",
@@ -550,10 +551,17 @@ pub const MODEL_TYPES: &[&str] = &[
     // NXP i.MX RT CCM / IOMUXC.
     "imx_ccm",
     "imx_iomuxc",
+    "ethos_u55",
+    "stm32n6_sau_registers",
+    "stm32n6_rcc",
+    "stm32n6_pwr",
+    "stm32n6_syscfg",
+    "ethos_u85",
     // NXP i.MX RT10xx first-class models (peripherals/imxrt).
     "imxrt_ccm",
     "imxrt_anadig",
     "imxrt_dcdc",
+    "imxrt1176_dcdc",
     "imxrt_adc",
     "imxrt_lpuart",
     "imxrt_lpi2c",
@@ -599,6 +607,7 @@ pub const MODEL_TYPES: &[&str] = &[
     "sam4s_rstc",
     "sam4s_eefc",
     // Cortex-M7 L1 cache maintenance window + the SCB cache-ID geometry.
+    "stm32h747_art",
     "cortex_m7_cache",
     // Cortex-M FP extension: FPCCR/FPCAR/FPDSCR/MVFR + FP context stacking.
     "cortex_m_fpu",
@@ -1535,6 +1544,11 @@ pub fn try_build(
         // radio register anywhere gets a declared simulator device instead of
         // an invented register map that would read as silicon in an inspector.
         "virtual_ble" => Box::new(crate::peripherals::virtual_ble::VirtualBle::new_default()),
+        "efr32s2_radio_enable" => Box::new(crate::peripherals::efr32::RadioEnable {
+            version: efr32_ipversion(p_cfg)?
+                .ok_or_else(|| anyhow::anyhow!("{} needs ipversion", p_cfg.id))?,
+            enabled: false,
+        }),
         // Silicon Labs Series-2 CMU — its own model, NOT an `RccRegisterLayout`
         // variant. `rcc.rs` is one struct per STM32 family by design, and this
         // silicon shares no register with any of them.
@@ -2852,6 +2866,9 @@ pub fn try_build(
         // I/O compensation cell the H7 HAL enables + polls during rcc.freeze:
         // CCCSR @ 0x20, READY = bit 8. Seed it so the poll exits (EN is a
         // read-modify-write the stub drops, but the READY read returns the seed).
+        "syscfg" if p_cfg.config.get("profile").and_then(|v| v.as_str()) == Some("stm32h747") => {
+            Box::new(crate::peripherals::syscfg::H747Syscfg::default())
+        }
         "syscfg" => {
             let mut s = crate::peripherals::stub::StubPeripheral::new(0x00);
             s.values.insert(0x20, 0x0000_0100);
@@ -3609,6 +3626,7 @@ pub fn try_build(
         "imx_iomuxc" => Box::new(crate::peripherals::imx_iomuxc::ImxIomuxc::new()),
         "imxrt_ccm" => Box::new(crate::peripherals::imxrt::ccm::ImxrtCcm::new()),
         "imxrt_anadig" => Box::new(crate::peripherals::imxrt::anadig::ImxrtAnadig::new()),
+        "imxrt1176_dcdc" => Box::new(crate::peripherals::imxrt::dcdc::ImxrtDcdc::rt1176()),
         "imxrt_dcdc" => Box::new(crate::peripherals::imxrt::dcdc::ImxrtDcdc::new()),
         "imxrt_adc" => {
             let mut adc = crate::peripherals::imxrt::adc::ImxrtAdc::new();
@@ -3703,6 +3721,12 @@ pub fn try_build(
                 get("xip_size", 16 << 20) as usize,
             ))
         }
+        "ethos_u55" => Box::new(crate::peripherals::ethos_u55::EthosU55::default()),
+        "stm32n6_sau_registers" => Box::new(crate::peripherals::stm32n6::SauRegisters::default()),
+        "stm32n6_rcc" => Box::new(crate::peripherals::stm32n6::Control::Rcc([0; 128])),
+        "stm32n6_pwr" => Box::new(crate::peripherals::stm32n6::Control::Pwr([0; 12])),
+        "stm32n6_syscfg" => Box::new(crate::peripherals::stm32n6::Control::Syscfg([0; 104])),
+        "ethos_u85" => Box::new(crate::peripherals::ethos_u55::EthosU85::default()),
         "imxrt_lpuart" => {
             // LPUART functional clock (after CCM UART_CLK_SEL/PODF).
             let clk = p_cfg
@@ -3816,6 +3840,7 @@ pub fn try_build(
                 gpnvm_bits as u32,
             ))
         }
+        "stm32h747_art" => Box::new(crate::system::stm32h747::ArtControl::default()),
         "cortex_m7_cache" => {
             let kb = |key: &str| -> anyhow::Result<u32> {
                 p_cfg

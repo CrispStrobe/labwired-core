@@ -104,6 +104,8 @@ reset_vector_offset: 0x8000
 # `+0x1000` is SET and `+0x2000` is CLR. Naming the family is what keeps a
 # "clock enable" from decoding as a clock disable.
 atomic_register_aliases: "efr32s2"
+# CMSIS CMU_NS_BASE 0x50008000 and CMU_S_BASE 0x40008000 share registers.
+ns_alias_offset: "-0x1000_0000"
 # The flash INFORMATION block's user-data page — RM section 6.3 Table 6.1 p.60:
 # "Information N/A 0x0FE00000 ... User Data (UD) 1 kB". This is where a project
 # puts anything it wants to survive a reset, and it is the page MSC writes.
@@ -128,6 +130,38 @@ ram:
   size: "512KB"
 
 peripherals:
+  # SiSDK v2025.6.3 efr32xg26 revA0. Radio IPVERSION and EN only. No RF datapath.
+  - id: "frc"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8004000
+    size: "8B"
+    config: { ipversion: 3 }
+  - id: "agc"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa800c000
+    size: "8B"
+    config: { ipversion: 3 }
+  - id: "rfcrc"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8010000
+    size: "8B"
+    config: { ipversion: 0 }
+  - id: "modem"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8014000
+    size: "8B"
+    config: { ipversion: 3 }
+  - id: "synth"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8018000
+    size: "8B"
+    config: { ipversion: 2 }
+  - id: "rac"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa8020000
+    size: "8B"
+    config: { ipversion: 3 }
+
   # ── VCOM console: USART1 ─────────────────────────────────────────────────
   # BRD2709A routes the on-board J-Link OB virtual COM port to USART1
   # (TX=PB02, RX=PB03, 115200 8N1 — UG594). The engine's UART model drives its

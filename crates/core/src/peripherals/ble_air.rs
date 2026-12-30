@@ -39,9 +39,10 @@
 //!
 //! ## Idealised — present, but not physical
 //!
-//! * **The channel is lossless and collision-free.** No bit errors, no
-//!   interference, no path loss, no two-transmitter collision, no capture
-//!   effect. A frame that is pushed is a frame that is received.
+//! * **Lossless by default.** With `drop_collisions: true`, overlapping
+//!   timed packets from different radios on one channel are lost. There
+//!   is no capture effect. Receivers must wait for the last bit to observe
+//!   later interference. Already delivered frames cannot be recalled.
 //! * **Propagation is instantaneous** and there is no notion of distance or
 //!   RSSI. A frame is visible to receivers the moment it is pushed.
 //! * **No PHY.** No GFSK, no preamble, no access-address bit sync, no
@@ -58,6 +59,7 @@
 
 mod pcap;
 
+use super::noise::{channel_seed, SplitMix64};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -135,11 +137,26 @@ impl BleAirFrame {
 #[derive(Debug, Default)]
 struct BleAir {
     /// Per-channel ring of frames still inside the retention window.
-    channels: HashMap<u8, VecDeque<BleAirFrame>>,
+    channels: HashMap<u8, VecDeque<Reception>>,
+    drop_collisions: bool,
+    loss: Option<(f64, SplitMix64)>,
     /// Next sequence number to hand out.
     next_seq: u64,
     /// Bounded transmit trace, oldest first. Never drained by receivers.
     tx_history: VecDeque<BleAirFrame>,
+}
+
+// Keep damaged transmissions in the ring: their tails can spoil later packets.
+#[derive(Debug)]
+struct Reception {
+    frame: BleAirFrame,
+    lost: bool,
+}
+
+impl Reception {
+    fn intact(&self) -> Option<&BleAirFrame> {
+        (!self.lost).then_some(&self.frame)
+    }
 }
 
 /// A shared BLE air. Controllers minted with the same bus hear each other;
@@ -155,6 +172,17 @@ impl BleAirBus {
         Self::default()
     }
 
+    /// Enable on a new world before stepping any radios.
+    pub(crate) fn enable_collision_loss(&self) {
+        self.inner.lock().unwrap().drop_collisions = true;
+    }
+
+    /// One draw per timed transmission, independent of receiver polling order.
+    pub(crate) fn set_packet_loss(&self, seed: u64, probability: f64) {
+        let rng = SplitMix64::new(channel_seed(seed, "ble_air", "packet_loss"));
+        self.inner.lock().unwrap().loss = Some((probability, rng));
+    }
+
     /// Push a PDU onto `channel`. Returns the sequence number assigned.
     pub fn transmit(&self, frame: BleAirFrame) -> u64 {
         let Ok(mut air) = self.inner.lock() else {
@@ -165,8 +193,32 @@ impl BleAirBus {
         let mut frame = frame;
         frame.seq = seq;
         let ch = frame.channel;
+        let lost = frame.air_ns.is_some()
+            && air
+                .loss
+                .as_mut()
+                .is_some_and(|(p, rng)| rng.next_f64_open01() < *p || *p == 1.0);
+        let drop_collisions = air.drop_collisions;
         let q = air.channels.entry(ch).or_default();
-        q.push_back(frame.clone());
+        let mut collided = false;
+        if drop_collisions {
+            if let (Some(start), Some(end)) = (frame.air_ns, frame.end_ns()) {
+                for other in q.iter_mut() {
+                    let f = &other.frame;
+                    if f.source != frame.source
+                        && f.air_ns.is_some_and(|t| t < end)
+                        && f.end_ns().is_some_and(|t| t > start)
+                    {
+                        other.lost = true;
+                        collided = true;
+                    }
+                }
+            }
+        }
+        q.push_back(Reception {
+            frame: frame.clone(),
+            lost: lost || collided,
+        });
         while q.len() > AIR_DEPTH {
             q.pop_front();
         }
@@ -192,6 +244,7 @@ impl BleAirBus {
         air.channels
             .get(&channel)?
             .iter()
+            .filter_map(Reception::intact)
             .find(|f| f.seq >= cursor && f.access_address == access_address && f.source != listener)
             .cloned()
     }
@@ -227,6 +280,7 @@ impl BleAirBus {
         air.channels
             .get(&channel)?
             .iter()
+            .filter_map(Reception::intact)
             .filter(|f| accepts(f))
             .min_by_key(|f| (f.air_ns, f.seq))
             .cloned()
@@ -250,6 +304,7 @@ impl BleAirBus {
             .iter()
             .filter_map(|ch| air.channels.get(ch))
             .flat_map(|q| q.iter())
+            .filter_map(Reception::intact)
             .filter(|f| {
                 f.source != listener && f.air_ns.is_some_and(|t| t >= from_ns && t <= to_ns)
             })
@@ -313,6 +368,20 @@ pub fn default_ble_air_bus() -> &'static BleAirBus {
     BUS.get_or_init(BleAirBus::new)
 }
 
+// Bluetooth Core, Vol 6 Part B §3.1.1. PDU bytes arrive least significant
+// bit first. Reflect the 24-bit seed and polynomial (0x65b) for this order.
+pub(super) fn crc_bytes(pdu: &[u8], init: u32) -> [u8; 3] {
+    let mut state = init.reverse_bits() >> 8;
+    for &byte in pdu {
+        state ^= u32::from(byte);
+        for _ in 0..8 {
+            state = (state >> 1) ^ if state & 1 == 1 { 0xda6000 } else { 0 };
+        }
+    }
+    let [a, b, c, _] = state.to_le_bytes();
+    [a, b, c]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +396,57 @@ mod tests {
             crc_init: 0x0055_5555,
             pdu: payload.to_vec(),
         }
+    }
+
+    #[test]
+    fn seeded_packet_loss_is_per_transmission_and_keeps_the_capture() {
+        let replay = |seed| {
+            let air = BleAirBus::new();
+            air.set_packet_loss(seed, 0.5);
+            for t in 0..32 {
+                air.transmit(BleAirFrame {
+                    air_ns: Some(t),
+                    ..frame(37, 1, &[0, 0])
+                });
+            }
+            assert_eq!(air.trace_snapshot().len(), 32);
+            let heard = |id| {
+                air.frames_between(&[37], 0, 32, id)
+                    .into_iter()
+                    .map(|f| f.seq)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(heard(2), heard(3));
+            heard(2)
+        };
+        let first = replay(0);
+        assert!((1..32).contains(&first.len()));
+        assert_eq!(first, replay(0));
+        assert_ne!(first, replay(1));
+    }
+
+    #[test]
+    fn overlapping_transmitters_corrupt_even_a_different_access_address() {
+        let air = BleAirBus::new();
+        air.enable_collision_loss();
+        let width = airtime_ns(2);
+        let send = |source, ch, t| {
+            air.transmit(BleAirFrame {
+                source,
+                air_ns: Some(t),
+                ..frame(ch, source as u32, &[0, 0])
+            })
+        };
+        send(1, 39, 0);
+        send(2, 39, width - 1);
+        send(3, 39, width);
+        send(4, 38, width);
+        send(5, 39, 2 * width);
+        assert!(air.receive_from(39, 1, 0, 9).is_none());
+        assert!(air.receive_window(39, 3, 0, width, 9).is_none());
+        let heard = air.frames_between(&[38, 39], 0, 2 * width, 9);
+        assert_eq!(heard.iter().map(|f| f.source).collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(air.trace_snapshot().len(), 5);
     }
 
     /// Broadcast: two receivers with independent cursors both see one frame.

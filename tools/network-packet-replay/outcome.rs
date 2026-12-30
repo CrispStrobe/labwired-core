@@ -7,6 +7,7 @@ use crate::medium::Blackout;
 use crate::scenario::{Config, RfConfig, BINS, DATA_LEN, SECOND};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 #[derive(Default, Clone, Serialize, PartialEq, Eq, Debug)]
 pub struct Counts {
@@ -53,6 +54,9 @@ pub struct Outcome {
     pub blackout: Blackout,
     pub timeline: Vec<TimelineBin>,
     pub cells: Vec<CellReport>,
+    pub events_processed: u64,
+    deliveries: Vec<u64>,
+    latency_ns: BTreeMap<u64, u64>,
     pub total_latency_ns: u128,
     pub max_latency_ns: u64,
     pub recovered_latency_ns: u128,
@@ -85,6 +89,9 @@ impl Outcome {
                     ..CellReport::default()
                 })
                 .collect(),
+            events_processed: 0,
+            deliveries: vec![0; c.sensors],
+            latency_ns: BTreeMap::new(),
             total_latency_ns: 0,
             max_latency_ns: 0,
             recovered_latency_ns: 0,
@@ -98,6 +105,26 @@ impl Outcome {
             peak_rss_kib: 0,
         }
     }
+    pub fn record_delivery(&mut self, sender: usize, latency: u64) {
+        self.deliveries[sender] += 1;
+        *self.latency_ns.entry(latency).or_default() += 1;
+        self.total_latency_ns += u128::from(latency);
+        self.max_latency_ns = self.max_latency_ns.max(latency);
+    }
+
+    // Nearest rank over unique deliveries, including successful retries.
+    fn percentile_ms(&self, percent: u64) -> Option<f64> {
+        let rank = (self.counts.delivered_unique * percent).div_ceil(100);
+        let mut cumulative = 0;
+        for (&ns, &count) in &self.latency_ns {
+            cumulative += count;
+            if cumulative >= rank {
+                return Some(ns as f64 / 1e6);
+            }
+        }
+        None
+    }
+
     /// Add `delta` to the run, one cell and one timeline bin.
     pub fn count(&mut self, cell: usize, bin: usize, delta: impl Fn(&mut Counts)) {
         delta(&mut self.counts);
@@ -108,7 +135,7 @@ impl Outcome {
 
 pub fn full_oracle(c: Config, out: &Outcome) {
     // Independent arithmetic oracle. In this fixed scenario every cell has
-    // equal population and slots; the outage covers exactly12 reporting rounds.
+    // equal population and slots; the outage covers whole reporting rounds.
     let generated = c.sensors as u64 * (c.duration_ns / c.period_ns);
     let losses = c.affected_cells as u64
         * (c.sensors / c.routers) as u64
@@ -138,6 +165,10 @@ pub fn report(c: Config, rf: Option<&RfConfig>, out: Outcome) -> Value {
     } else {
         out.recovered_latency_ns as f64 / out.counts.recovered as f64 / 1e6
     };
+    let mut sensors_by_deliveries = BTreeMap::new();
+    for &count in &out.deliveries {
+        *sensors_by_deliveries.entry(count).or_insert(0_u64) += 1;
+    }
     let rf_counts = out.rf.clone();
     let mut value = serde_json::to_value(&out.counts).unwrap();
     let obj = value.as_object_mut().unwrap();
@@ -155,6 +186,11 @@ pub fn report(c: Config, rf: Option<&RfConfig>, out: Outcome) -> Value {
             "data_mpdu_bytes": DATA_LEN, "ack_mpdu_bytes": 5,
             "primary_slot_ms": c.period_ns as f64 / (c.sensors / c.routers) as f64 / 1e6
         },
+        "events_processed": out.events_processed,
+        "sensors_by_unique_deliveries": sensors_by_deliveries,
+        "p50_latency_ms": out.percentile_ms(50),
+        "p95_latency_ms": out.percentile_ms(95),
+        "p99_latency_ms": out.percentile_ms(99),
         "mean_latency_ms": mean_ms, "max_latency_ms": out.max_latency_ns as f64 / 1e6,
         "recovered_mean_latency_ms": recovered_ms,
         "recovered_max_latency_ms": out.recovered_max_latency_ns as f64 / 1e6,
@@ -189,6 +225,18 @@ pub fn report(c: Config, rf: Option<&RfConfig>, out: Outcome) -> Value {
         } else {
             "paired fixed slots; data sent at the slot without CCA; no MAC frame retries"
         }));
+        if let Some(window) = rf.link_window {
+            scenario.insert("link_window".into(), json!(window));
+        }
+        if let Some(window) = rf.router_outage {
+            scenario.insert("router_outage".into(), json!(window));
+        }
+        if let Some(size) = rf.burst_size {
+            scenario.insert("burst_size".into(), json!(size));
+        }
+        if let Some(ppm) = &rf.cell_clock_ppm {
+            scenario.insert("cell_clock_ppm".into(), json!(ppm));
+        }
         obj.insert("oracle".into(), json!("none for RF outcomes: they are model outputs of the supplied calibration; conservation invariants still checked"));
         obj.insert(
             "rf".into(),

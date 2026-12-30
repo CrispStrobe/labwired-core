@@ -1793,6 +1793,8 @@ impl RccModel for H5Rcc {
 // round-trip — is modelled; clock *frequencies* are not.
 #[derive(Debug, serde::Serialize)]
 pub struct H7Rcc {
+    #[serde(skip)]
+    d2_stopped: bool,
     cr: u32,        // 0x00
     hsicfgr: u32,   // 0x04
     crrcr: u32,     // 0x08
@@ -1871,6 +1873,7 @@ fn h7_cr_ready(mut cr: u32) -> u32 {
 impl H7Rcc {
     fn new() -> Self {
         Self {
+            d2_stopped: false,
             cr: h7_cr_ready(0x0000_0001), // HSION → HSIRDY|HSIDIVF (= 0x25)
             hsicfgr: 0x4000_0000,
             crrcr: 0,
@@ -1922,6 +1925,8 @@ impl H7Rcc {
 impl RccModel for H7Rcc {
     fn read_reg(&self, offset: u64) -> u32 {
         match offset {
+            // D2CKRDY follows the M4 domain, even after an unrelated CR write.
+            0x00 if self.d2_stopped => self.cr & !(1 << 15),
             0x00 => self.cr,
             0x04 => self.hsicfgr,
             0x08 => self.crrcr,
@@ -3515,6 +3520,12 @@ impl crate::Peripheral for Rcc {
 
     fn stm32_uart_pad_af_override(&self) -> Option<u8> {
         matches!(self, Self::Stm32G0(_) | Self::At32F421(_)).then_some(1)
+    }
+
+    fn set_stm32h7_d2_stopped(&mut self, stopped: bool) {
+        if let Self::Stm32H7(rcc) = self {
+            rcc.d2_stopped = stopped;
+        }
     }
 
     /// The RCC is this chip's clock controller: resolve `clock:` register names
