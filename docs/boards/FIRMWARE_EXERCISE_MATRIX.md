@@ -42,13 +42,39 @@ Each chip's Tier-1 fixture is **real firmware** that drives these peripheral cla
 
 What the rubric grid does not cover: real sensor/protocol behavior over a bus (ideally through an unmodified driver decoding sensor values), register-level firmware checks, chip-specific advanced peripherals, and shims (hardcoded stubs or declarative register files with no engine behind them). From `validation/firmware_exercise.yaml`.
 
+### `efr32mg22`
+
+_The reset guest writes and reads SRAM. The Series 2 register tests check radio block versions, enable masks and atomic aliases. No RF datapath or firmware radio transfer is claimed._
+
+**Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
+- `FRC, AGC, RFCRC, MODEM, SYNTH, RAC` (crates/core/tests/vendor/efr32mg26_atomic_aliases.rs) — The RadioEnable model latches enable bits only.
+
+### `mps3-an547`
+
+_The firmware smoke covers reset and TCM. Bus tests exercise U55 DMA, stop conditions, signed pooling and pointwise operations. No firmware accelerator workload or timing result is claimed._
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `ethos_u55`
+
+### `mps4-corstone320`
+
+_The firmware smoke covers reset and TCM. Bus tests exercise U85 stream resume, parse interrupts and signed operations. No firmware accelerator workload or timing result is claimed._
+
+**Advanced peripherals — unit-tested only** (no firmware drives them): `ethos_u85`
+
+### `stm32n657x0`
+
+_The memory smoke uses the vector table at offset 0x400. The separate examples/n657-cmsis-nn CPU example requires external CMSIS-NN sources. Neither guest exercises Neural-ART._
+
+**Shims** (hardcoded stubs or engine-less declarative register files — not real fidelity):
+- `RCC, PWR, SYSCFG, SAU` (crates/core/src/peripherals/stm32n6.rs) — Register latches only. The bus test checks RCC aliases and SAU region selection. No clock propagation or security isolation.
+
 ### `stm32l052r8h6`
 
-_Bare STM32L052R8H6. The local examples/stm32l052r8h6-smoke/io-smoke.yaml checks the last SRAM word, PA5 output latch and USART2 banner. No CI firmware lane, silicon comparison or beyond-rubric peripherals._
+_Bare STM32L052R8H6. The CI script examples/stm32l052r8h6-smoke/io-smoke.yaml checks the last SRAM word, PA5 output latch and USART2 banner. No silicon comparison or beyond-rubric peripherals._
 
 ### `stm32l475vet6`
 
-_Bare STM32L475VET6. The local examples/stm32l475vet6-smoke/io-smoke.yaml checks a USART2 banner after RCC and GPIOA setup. No CI firmware lane, silicon comparison or beyond-rubric peripherals._
+_Bare STM32L475VET6. The CI script examples/stm32l475vet6-smoke/io-smoke.yaml checks a USART2 banner after RCC and GPIOA setup. No silicon comparison or beyond-rubric peripherals._
 
 ### `stm32l476`
 
@@ -327,11 +353,11 @@ _Two firmware paths drive this die. The NUCLEO-H723ZG Rust smoke (core-onboardin
 
 ### `stm32h750zbt6`
 
-_Bare STM32H750ZBT6. The local examples/stm32h750zbt6-smoke/io-smoke.yaml checks ITCM, DTCM, AXI SRAM, SRAM1–4, RCC enables, PA5 output latch, PA2 AF7 and a USART2 banner. No CI firmware lane or silicon comparison._
+_Bare STM32H750ZBT6. The CI script examples/stm32h750zbt6-smoke/io-smoke.yaml checks ITCM, DTCM, AXI SRAM, SRAM1–4, RCC enables, PA5 output latch, PA2 AF7 and a USART2 banner. No silicon comparison._
 
 ### `stm32h755zit6`
 
-_Bare STM32H755ZIT6 Cortex-M7 only. The local examples/stm32h755zit6-smoke/io-smoke.yaml checks a bank 2 banner, ITCM, DTCM, AXI SRAM, SRAM1–4, RCC enables, PA5 output latch, PA2 AF7 and a USART2 banner. No CI firmware lane or silicon comparison._
+_Bare STM32H755ZIT6 Cortex-M7 only. The CI script examples/stm32h755zit6-smoke/io-smoke.yaml checks a bank 2 banner, ITCM, DTCM, AXI SRAM, SRAM1–4, RCC enables, PA5 output latch, PA2 AF7 and a USART2 banner. No silicon comparison._
 
 ### `stm32h753zi`
 
