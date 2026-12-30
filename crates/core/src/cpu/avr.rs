@@ -4204,7 +4204,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockBus {
-        batch_clock: Vec<u64>,
+        batch_clock: Option<Vec<u64>>,
+        stop_armed: bool,
         mem: HashMap<u64, u8>,
         mmio_bases: Vec<u64>,
         config: SimulationConfig,
@@ -4213,7 +4214,8 @@ mod tests {
     impl MockBus {
         fn new() -> Self {
             Self {
-                batch_clock: Vec::new(),
+                batch_clock: None,
+                stop_armed: false,
                 mem: HashMap::new(),
                 mmio_bases: Vec::new(),
                 config: SimulationConfig::default(),
@@ -4223,7 +4225,12 @@ mod tests {
 
     impl Bus for MockBus {
         fn advance_cycle(&mut self, delta: u64) {
-            self.batch_clock.push(delta);
+            if let Some(clock) = &mut self.batch_clock {
+                clock.push(delta);
+            }
+        }
+        fn batch_stop_armed(&self) -> bool {
+            self.stop_armed
         }
         fn read_u8(&self, addr: u64) -> SimResult<u8> {
             Ok(*self.mem.get(&addr).unwrap_or(&0))
@@ -4334,6 +4341,8 @@ mod tests {
                 }
                 let mut bus = MockBus::new();
                 let mut reference = MockBus::new();
+                bus.batch_clock = Some(Vec::new());
+                reference.batch_clock = Some(Vec::new());
                 let worst = u64::from(fast.max_step_cycles());
                 let first = ((cycles / worst) as u32).min(fuel);
                 let n = fast
@@ -4361,9 +4370,42 @@ mod tests {
                 assert_eq!(fast.cycles, slow.cycles);
                 assert_eq!(bus.batch_clock, reference.batch_clock);
                 #[cfg(feature = "event-scheduler")]
-                assert_eq!(bus.batch_clock.iter().sum::<u64>(), u64::from(n));
+                assert_eq!(
+                    bus.batch_clock.as_ref().unwrap().iter().sum::<u64>(),
+                    u64::from(n)
+                );
             }
         }
+    }
+
+    #[test]
+    fn inc_rjmp_fill_returns_to_the_planner_when_a_stop_is_armed() {
+        let cfg = SimulationConfig {
+            batch_mode_enabled: true,
+            peripheral_tick_interval: 1024,
+            ..Default::default()
+        };
+        let mut cpu: Box<dyn Cpu> = {
+            let mut avr = Avr::new_model(AvrModel::Atmega328pb);
+            avr.load_words(2, &[0x9523, 0xcffe]);
+            avr.pc = 2;
+            Box::new(avr)
+        };
+        let mut bus = MockBus::new();
+        bus.stop_armed = true;
+        let start = cpu.clock_cycles();
+        let first = cpu
+            .step_batch_fill(&mut bus, &[], &cfg, 16, 64, 64)
+            .unwrap();
+        assert_eq!(first, 16);
+        assert_eq!(cpu.clock_cycles() - start, 24);
+
+        bus.stop_armed = false;
+        let next = cpu
+            .step_batch_fill(&mut bus, &[], &cfg, 10, 40, 48)
+            .unwrap();
+        assert!(next > 10);
+        assert!(cpu.clock_cycles() - start <= 64);
     }
 
     #[test]
