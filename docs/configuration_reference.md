@@ -344,7 +344,7 @@ This is the complete `SystemManifest` surface (`crates/config/src/manifest.rs`).
 | `chip` | A **bare word** (`stm32f103`) is a built-in/plugin chip name; anything containing `/`, `\`, or ending `.yaml`/`.yml`/`.json` is a path resolved relative to THIS manifest, so a manifest is relocatable with the files it names. | `chip: "stm32f103"` |
 | `cpu_hz` | Board-level override of the chip's declared clock, in Hz. Absent ⇒ the chip's default. | `cpu_hz: 4_000_000` (`configs/systems/nucleo-l476rg.yaml`) |
 | `max_peripheral_tick_interval` | Optional positive integer cap, in CPU cycles, on the peripheral service grid. Both native and custom-runner advances clamp larger host requests before execution. Omit to preserve existing defaults. Zero, negative, fractional, and out-of-range values are invalid. | `max_peripheral_tick_interval: 32` (`examples/nokia5110-invaders-lab/system.yaml`) |
-| `memory_overrides` | One key is read: `reset_vector_offset`, the offset from the flash base of the vector table that reset enters. It replaces the chip descriptor's value, for a board whose resident bootloader hands over to an application image (0x10000 on the Arduino Nano 33 BLE). A value that is not a number fails the load. Every other key is ignored with a warning — region sizes come from the chip descriptor. | `memory_overrides: {reset_vector_offset: "0x10000"}` | `memory_overrides: {flash: "512KB"}` |
+| `memory_overrides` | `reset_vector_offset` replaces the chip's vector table offset from flash base (e.g. `"0x10000"` on the Arduino Nano 33 BLE). ESP32-S3 modules can specify `flash_size` (4, 8, 16 or 32 MiB) and `psram_size` (0 or 8 MiB). Omitted sizes retain the boot path's defaults. | `memory_overrides: {flash_size: "8192KB", psram_size: "0"}` |
 | `peripherals` | Chip-peripheral patches/additions. An entry whose `id` matches a chip peripheral merges its `config` keys and overrides `base_address` (when nonzero; `0` keeps the chip's), `irq` and `size`; a `type` that differs from the chip's replaces the model and drops the chip's `config` and `irq` (a SAM SERCOM as the SPI or I2C controller a board uses it as); an unmatched `id` adds a new peripheral. `id`, `type` and `base_address` are required on every entry. | `peripherals: [{id: "usart1", type: "uart", base_address: 0, config: {profile: "stm32f1"}}]` |
 | `external_devices` | The parts on the board's buses — see [External devices](#external-devices). | see below |
 | `parts` | Manifest-carried part packs (private/vendor catalogs). The `labwired.part/v1` contract lives in [Part packs](part-packs.md); `- path:` is a CLI convenience that `SystemManifest::from_file` inlines, so a manifest handed straight to the browser/engine must carry the pack inline. | `parts: [{path: "./acme.yaml"}]` |
@@ -467,7 +467,7 @@ canonical `type:`; the table below is rendered from that file by
 | `sht30` | I²C | Sensirion SHT30 I²C temperature and humidity sensor |
 | `sht31` | I²C | Temperature + humidity sensor over I²C (Sensirion CRC-8) |
 | `sht40` | I²C | Sensirion SHT40 I²C temperature and humidity sensor (single-byte commands, CRC-8) |
-| `sps30` | I²C | Laser particulate-matter sensor (PM1/2.5/4/10) over I2C |
+| `sps30` | I²C | Particulate matter PM1.0/2.5/4.0/10 over I2C, float or uint16 mode |
 | `tmp102` | I²C | 12-bit I²C temperature sensor (self-drifting demo) |
 | `tmp117` | I²C | TI TMP117 high-accuracy digital temperature sensor over I2C |
 | `tsl2591` | I²C | ams TSL2591 high-dynamic-range light sensor (full-spectrum + IR channels) over I²C |
@@ -516,7 +516,6 @@ canonical `type:`; the table below is rendered from that file by
 | `74hc245` | GPIO | Eight bidirectional bits; DIR picks the direction, OE isolates both buses |
 | `74hc4051` | GPIO | Routes one of eight analog inputs (Y0..Y7) to an ADC channel, selected by three GPIO pins |
 | `74lvc1t45` | GPIO | Single-bit bidirectional translator; DIR picks the direction, OE isolates |
-| `a4988` | GPIO | A4988/DRV8825/TMC2209-class STEP/DIR twin (step count + angle) |
 | `bldc-motor` | GPIO | Configurable deterministic three-phase BLDC motor plant |
 | `bldc_hall_driver` | GPIO | PWM/DIR/ENABLE in; 6-step Hall pattern out. Duty→RPM not modelled |
 | `cyw43439` | GPIO | Infineon CYW43439 on the RP2040/RP2350 PIO gSPI bus: firmware download, SDPCM ioctls and the WL_GPIO0 LED |
@@ -537,6 +536,7 @@ canonical `type:`; the table below is rendered from that file by
 | `lm393-moisture` | GPIO | Resistive soil/moisture module with LM393 comparator DOUT (LOW=wet, HIGH=dry) |
 | `logic_level_shifter_4ch` | GPIO | BSS138-class 4-channel bidirectional shifter; DIR is a sim strap (not on the PCB) |
 | `neopixel` | GPIO | Addressable RGB LED strip on one data pin (edge-timed bit stream) |
+| `pushbutton` | GPIO | Passive momentary contact on one shared GPIO pad |
 | `pybadge_buttons` | GPIO | Eight active-low buttons through the board's SN74HC165 |
 | `rotary_encoder` | GPIO | Incremental quadrature knob (EC11) |
 | `segment-display-mux` | GPIO | N-digit 7/14/16-segment LED display, multiplexed by GPIO segment and digit-select lines |
@@ -544,10 +544,10 @@ canonical `type:`; the table below is rendered from that file by
 | `seven-segment` | GPIO | Bare single-digit 7-segment LED display driven straight from nine GPIO pins |
 | `sk6812` | GPIO | Addressable RGBW LED strip on one data pin (32-bit edge-timed frames) |
 | `st7701-rgb` | GPIO | S040 16-bit RGB frame receiver and 9-bit GPIO control |
+| `stepper` | GPIO | GPIO coil or step and direction motor |
 | `tcs3200` | GPIO | Programmable RGB light-to-frequency converter (S0/S1 scale, S2/S3 filter, OE) |
 | `tm1637-7seg` | GPIO | 4-digit 7-segment LED display with the TM1637 2-wire (CLK/DIO) driver |
 | `tm1638` | GPIO | 8-digit 7-segment + 8 LED display with the TM1638 3-wire (STB/CLK/DIO) driver |
-| `uln2003` | GPIO | Four-phase unipolar stepper twin (IN1..IN4) |
 | `uln2803` | GPIO | Eight inverting open-collector Darlington sink channels (500 mA each), 200 ns delay |
 | `acs712` | Analog | Ratiometric Hall current sensor, 185 mV/A and VCC/2 at zero current |
 | `gp2y0a21` | Analog | Sharp GP2Y0A21YK0F analogue infrared distance sensor, 10–80 cm (Vo on ADC) |
@@ -670,6 +670,7 @@ top-level keys (`crates/config/src/peripherals.rs` `DeviceDescriptor`):
 | `segment_display` | Multiplexed 7/14/16-segment display. |
 | `led_matrix` | Row/column multiplexed LED matrix. |
 | `analog_mux` | Analog multiplexer: select pins, channel count, enable. |
+| `part_group` | Composes existing analog sources and GPIO contacts under one public component ID. |
 | `dc_motor` / `bldc_motor` | Motor plants — converted to the typed plants at the loader boundary. |
 
 The wire-level detail (register encoding keys, schedules, artifacts, rules)
@@ -786,6 +787,11 @@ netlist's wired rail: `supply_voltage_v`, `pwm_pin` and the direction / brake /
 enable / timer keys are refused. Every motor also publishes
 `motor.<id>.speed_rpm` and `motor.<id>.current_a` change-point series in
 `analog_series` (with `armature: circuit`, current is absent until routed).
+Every `servo` publishes its commanded pulse width there as
+`servo.<id>.pulse_us` (unit `us`). A servo on a PWM controller output is
+sampled every 4 ms of simulated time; other servos record each command as it
+happens. The channel has no point before the first pulse, and does not exist
+when the chip declares no `cpu_hz`.
 The netlist may also route the rail feeding the winding in on
 `board.motor.<id>.supply_v`; the motor reports it as its `bus_voltage_v`
 (0 while unrouted).
@@ -923,14 +929,13 @@ Thumb reset vector at `flash.base + reset_vector_offset` (SP in RAM and
 Thumb-bit reset handler in flash). See the [CI Test Runner](ci_test_runner.md)
 for the closed world-interconnect schema.
 
-A node may set `profile: arduino-esp32`, the same boot profile a test script
-names in `inputs.profile`: a classic-ESP32 (Xtensa LX6) node running an
-Arduino-ESP32 sketch ELF then takes the Arduino fast boot
-(`install_arduino_esp32_profile`). Any other value, or the profile on any other
-chip, is refused, and a world admits one such node (the profile's boot thunks
-keep per-thread state). ESP32-S3 and ESP32-C3 nodes need no profile; their mask
-ROMs are provisioned like the single-chip engine's (in the browser, passed as
-the node's `blobs`).
+A world can run multiple classic ESP32 (Xtensa LX6) nodes with
+`profile: arduino-esp32`. Each node boots its own Arduino-ESP32 sketch ELF
+with the same fast boot used by a test script's `inputs.profile`
+(`install_arduino_esp32_profile`) and keeps its own boot and runtime state.
+The world rejects unknown profiles and rejects this profile on other chips.
+ESP32-S3 and ESP32-C3 nodes need no profile. Their mask ROMs are provisioned
+as in the single-chip engine (in the browser, passed as the node's `blobs`).
 
 World completion stays in the `inputs.env` test script, not the manifest. Set
 `limits.stop_when_assertions_pass: true` to opt into a durable early completion:

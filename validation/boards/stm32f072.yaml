@@ -37,3 +37,4 @@ models:
 - crates/firmware-stm32f072b-disco-smoke
 - configs/chips/stm32f072.yaml
 - configs/systems/stm32f072b-disco.yaml
+- crates/core/src/peripherals/stm32f0_adc.rs

@@ -635,6 +635,72 @@ pub struct LogicEdgeBatch {
     pub edges: Vec<LogicEdge>,
 }
 
+/// Per-channel-fair accumulator for a run that drains the edge ring as it goes.
+///
+/// The engine ring is one shared window: on overflow it evicts the globally
+/// oldest edge, so a fast bus line (SPI SCK, a UART at 115200) silently erases
+/// the early history of a slow one (a 50 Hz servo PWM) that never came close to
+/// a fair share of the capacity. A host that keeps the whole run's evidence
+/// drains the ring periodically into this accumulator, which bounds each
+/// channel independently: a channel only ever loses its OWN oldest edges, and
+/// only past `per_channel_cap`. Every eviction is counted in `dropped`, so the
+/// per-channel loss (`edge_count - transitions`) still sums exactly to it.
+pub struct LogicEdgeAccumulator {
+    per_channel_cap: usize,
+    lanes: Vec<VecDeque<LogicEdge>>,
+    cursor: u64,
+    ring_dropped: u64,
+    evicted: u64,
+}
+
+impl LogicEdgeAccumulator {
+    pub fn new(per_channel_cap: usize) -> Self {
+        Self {
+            per_channel_cap: per_channel_cap.max(1),
+            lanes: Vec::new(),
+            cursor: 0,
+            ring_dropped: 0,
+            evicted: 0,
+        }
+    }
+
+    /// Cursor to pass to the next `read_edges` call.
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    /// Absorb one batch read with [`Self::cursor`].
+    pub fn absorb(&mut self, batch: LogicEdgeBatch) {
+        self.cursor = batch.cursor;
+        self.ring_dropped = self.ring_dropped.max(batch.dropped);
+        for edge in batch.edges {
+            let ch = edge.ch as usize;
+            if self.lanes.len() <= ch {
+                self.lanes.resize_with(ch + 1, VecDeque::new);
+            }
+            let lane = &mut self.lanes[ch];
+            if lane.len() == self.per_channel_cap {
+                lane.pop_front();
+                self.evicted += 1;
+            }
+            lane.push_back(edge);
+        }
+    }
+
+    /// Merge every retained edge, oldest first in the ring's `(cycle, ch)`
+    /// order, with `dropped` covering both ring overflow and per-channel
+    /// eviction.
+    pub fn finish(self) -> LogicEdgeBatch {
+        let mut edges: Vec<LogicEdge> = self.lanes.into_iter().flatten().collect();
+        edges.sort_by_key(|e| (e.cycle, e.ch));
+        LogicEdgeBatch {
+            cursor: self.cursor,
+            dropped: self.ring_dropped + self.evicted,
+            edges,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Serialized edge shape (shared with the TS `ChannelEdgeSeries`)
 // ---------------------------------------------------------------------------
@@ -907,15 +973,32 @@ pub fn build_logic_edges_result(
     }
 }
 
+/// A world's private driver channels follow the interactive and net channels.
+/// Keep their history across analyzer re-arms, outside both acknowledged rings.
+/// Indices in `edges` are relative to `pins`, independent of the watch prefix.
+#[derive(Default)]
+pub(crate) struct OutputTrace {
+    pub pins: Vec<(usize, u8)>,
+    pub edges: Vec<LogicEdge>,
+    pub truncated: bool,
+}
+
 /// In-engine logic-analyzer capture buffer. Owned by [`Machine`](crate::Machine).
 #[derive(Default)]
 pub struct LogicCapture {
+    pub(crate) outputs: Option<Box<OutputTrace>>,
     channels: Vec<LogicChannel>,
     ring: VecDeque<LogicEdge>,
     /// Total edges ever pushed since the watch set was installed. Also the
     /// exclusive upper bound of the cursor space; the oldest retained edge has
     /// sequence `next_seq - ring.len()`.
     next_seq: u64,
+    /// Every edge below this sequence has been handed to a reader, so nothing
+    /// may be inserted before it.
+    read_seq: u64,
+    /// Edges the last read withheld. They do not count against the ring's
+    /// capacity: the reader could not take them.
+    withheld: usize,
     dropped: u64,
     /// The four-state ring, on its own sequence space (see [`Self::read_states`]).
     states: VecDeque<LogicStateEdge>,
@@ -992,11 +1075,20 @@ impl LogicCapture {
         self.any_push = self.channels.iter().any(|c| c.push);
         self.ring.clear();
         self.next_seq = 0;
+        self.read_seq = 0;
+        self.withheld = 0;
         self.dropped = 0;
         self.states.clear();
         self.state_next_seq = 0;
         self.state_dropped = 0;
-        self.counts = vec![0; self.channels.len()];
+        let private = self.outputs.as_ref().map_or(0, |trace| trace.pins.len());
+        self.counts = vec![0; self.channels.len() - private];
+    }
+
+    /// Edges currently retained (not yet acknowledged) in the ring.
+    #[inline]
+    pub fn retained_edges(&self) -> usize {
+        self.ring.len()
     }
 
     /// Total transitions observed per channel since the watch set was installed
@@ -1079,7 +1171,6 @@ impl LogicCapture {
         read: impl Fn(LogicSource) -> Option<bool>,
         read_drive: impl Fn(LogicSource) -> Option<PadDrive>,
     ) {
-        self.sample(now, &read);
         for i in 0..self.channels.len() {
             if self.channels[i].push {
                 continue;
@@ -1087,10 +1178,7 @@ impl LogicCapture {
             let Some(source) = self.channels[i].resolved else {
                 continue;
             };
-            if let Some(drive) = read_drive(source) {
-                self.channels[i].drive = Some(drive);
-            }
-            self.refresh_state(i, now);
+            self.observe(i, now, read(source), read_drive(source));
         }
     }
 
@@ -1130,26 +1218,43 @@ impl LogicCapture {
     /// is ever missed. Re-sampling the same cycle is harmless: capture is
     /// transitions-only, so an unchanged pad records nothing.
     pub fn sample(&mut self, now: u64, read: impl Fn(LogicSource) -> Option<bool>) {
-        for i in 0..self.channels.len() {
-            if self.channels[i].push {
-                continue; // event-driven channel: its peripheral pushes edges
+        self.sample_with_drive(now, read, |_| None);
+    }
+
+    /// Both push and poll reach this point with a settled boundary stamp.
+    /// Only a level change while this chip drives the pad is an output edge.
+    fn observe(&mut self, ch: usize, cycle: u64, level: Option<bool>, drive: Option<PadDrive>) {
+        let channel = &mut self.channels[ch];
+        let changed = level.is_some() && channel.last != level;
+        channel.last = level.or(channel.last);
+        channel.drive = drive.or(channel.drive);
+        if ch >= self.counts.len() {
+            // These channels never advance the net scheduler's state cursor
+            // or consume space in a marker or instrument ring.
+            if changed {
+                let trace = self.outputs.as_mut().expect("private GPIO channel");
+                match channel.drive {
+                    Some(PadDrive::Driven) if trace.edges.len() < LOGIC_RING_CAPACITY => {
+                        trace.edges.push(LogicEdge {
+                            ch: (ch - self.counts.len()) as u32,
+                            cycle,
+                            value: level.unwrap(),
+                        });
+                    }
+                    None | Some(PadDrive::Driven | PadDrive::Contention) => trace.truncated = true,
+                    Some(PadDrive::HighZ | PadDrive::PullUp | PadDrive::PullDown) => {}
+                }
             }
-            let Some(source) = self.channels[i].resolved else {
-                continue;
-            };
-            let Some(level) = read(source) else {
-                continue;
-            };
-            if self.channels[i].last != Some(level) {
-                self.channels[i].last = Some(level);
-                self.push_edge(LogicEdge {
-                    ch: i as u32,
-                    cycle: now,
-                    value: level,
-                });
-                self.refresh_state(i, now);
-            }
+            return;
         }
+        if changed {
+            self.push_edge(LogicEdge {
+                ch: ch as u32,
+                cycle,
+                value: level.unwrap(),
+            });
+        }
+        self.refresh_state(ch, cycle);
     }
 
     /// Ingest a drained batch of push events, recording transitions with
@@ -1191,19 +1296,8 @@ impl LogicCapture {
                         }
                     }
                 }
-                if let Some(level) = level {
-                    if self.channels[ch].last != Some(level) {
-                        self.channels[ch].last = Some(level);
-                        self.push_edge(LogicEdge {
-                            ch: ch as u32,
-                            cycle: stamp,
-                            value: level,
-                        });
-                    }
-                    if drive.is_some() {
-                        self.channels[ch].drive = drive;
-                    }
-                    self.refresh_state(ch, stamp);
+                if level.is_some() {
+                    self.observe(ch, stamp, level, drive);
                 }
             }
             i = j;
@@ -1211,19 +1305,27 @@ impl LogicCapture {
     }
 
     fn push_edge(&mut self, edge: LogicEdge) {
-        if self.ring.len() == LOGIC_RING_CAPACITY {
+        if self.ring.len() >= LOGIC_RING_CAPACITY + self.withheld {
+            // Evicting an edge the reader already has loses nothing.
+            if self.next_seq - self.ring.len() as u64 >= self.read_seq {
+                self.dropped += 1;
+            }
             self.ring.pop_front();
-            self.dropped += 1;
         }
         if let Some(count) = self.counts.get_mut(edge.ch as usize) {
             *count += 1;
         }
+        // Time order, then channel order. A controller that publishes a
+        // finished transfer stamps edges in the past, so an edge may belong
+        // before ones already here, but never before one a reader has.
+        let unread = (self.next_seq - self.read_seq) as usize;
         let at = self.ring.len()
             - self
                 .ring
                 .iter()
                 .rev()
-                .take_while(|e| e.cycle == edge.cycle && e.ch > edge.ch)
+                .take(unread)
+                .take_while(|e| (e.cycle, e.ch) > (edge.cycle, edge.ch))
                 .count();
         self.ring.insert(at, edge);
         self.next_seq += 1;
@@ -1236,6 +1338,14 @@ impl LogicCapture {
     /// recorded edge. Edges lost to capacity overflow are silently skipped —
     /// `dropped` reflects that loss.
     pub fn read_edges(&mut self, cursor: u64) -> LogicEdgeBatch {
+        self.read_edges_before(cursor, u64::MAX)
+    }
+
+    /// [`read_edges`](Self::read_edges), holding back edges at or after cycle
+    /// `horizon`: a transfer still on the wire will publish edges from there,
+    /// and a reader is owed them in time order. A backlog above a quarter of
+    /// the ring is handed over regardless: late edges beat lost ones.
+    pub fn read_edges_before(&mut self, cursor: u64, horizon: u64) -> LogicEdgeBatch {
         let retained_base = self.next_seq - self.ring.len() as u64;
         let acknowledge_to = cursor.max(retained_base).min(self.next_seq);
         let acknowledged = (acknowledge_to - retained_base) as usize;
@@ -1244,9 +1354,21 @@ impl LogicCapture {
         let base = self.next_seq - self.ring.len() as u64;
         let start = cursor.max(base).min(self.next_seq);
         let skip = (start - base) as usize;
-        let edges = self.ring.iter().skip(skip).copied().collect();
+        let unread = self.ring.len() - skip;
+        let mut take = self
+            .ring
+            .range(skip..)
+            .take_while(|e| e.cycle < horizon)
+            .count();
+        if unread - take > LOGIC_RING_CAPACITY / 4 {
+            take = unread;
+        }
+        self.withheld = unread - take;
+        let edges: Vec<LogicEdge> = self.ring.range(skip..skip + take).copied().collect();
+        let cursor = start + edges.len() as u64;
+        self.read_seq = self.read_seq.max(cursor);
         LogicEdgeBatch {
-            cursor: self.next_seq,
+            cursor,
             dropped: self.dropped,
             edges,
         }

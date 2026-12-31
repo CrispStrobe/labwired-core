@@ -42,8 +42,8 @@ use crate::bus::SystemBus;
 use crate::cpu::XtensaLx7;
 use crate::memory::ProgramImage;
 use crate::system::xtensa::{
-    attach_esp32_external_devices, configure_xtensa_esp32, install_arduino_esp32_profile,
-    ArduinoEsp32Profile,
+    attach_esp32_external_devices, configure_xtensa_esp32_for_system,
+    install_arduino_esp32_profile, ArduinoEsp32Profile,
 };
 use crate::{Cpu, Machine};
 
@@ -81,6 +81,11 @@ pub struct ArduinoElfBootOpts {
     pub appcpu_up_flag_addrs: Vec<u32>,
     pub pro_cpu_sp: u32,
     pub app_cpu_sp: u32,
+    /// Optional core clock from the chip descriptor, in Hz. When `Some(hz)`
+    /// (`hz > 0`), seeds `bus.cpu_hz` before `configure_xtensa_esp32` so a
+    /// non-240 MHz classic-ESP32 descriptor propagates to attached devices
+    /// when `manifest.cpu_hz` is omitted.
+    pub chip_cpu_hz: Option<u64>,
 }
 
 impl Default for ArduinoElfBootOpts {
@@ -90,6 +95,7 @@ impl Default for ArduinoElfBootOpts {
             appcpu_up_flag_addrs: Vec::new(),
             pro_cpu_sp: PRO_CPU_INITIAL_SP,
             app_cpu_sp: APP_CPU_INITIAL_SP,
+            chip_cpu_hz: None,
         }
     }
 }
@@ -293,7 +299,6 @@ pub const ARDUINO_ESP32_SYMBOLS: &[&str] = &[
     //    All stubbed to no-op or fake-ptr; consumers that don't actually
     //    use the returned data (which is most setup() / loop() code on
     //    the sketch's render path) get to keep running.
-    "__getreent",        // returns a DRAM pointer (zeroed reent struct)
     "esp_panic_handler", // we don't want to enter the panic path at all
     "esp_panic_handler_reconfigure_wdts",
     "xTaskGetCurrentTaskHandle",
@@ -486,7 +491,10 @@ pub fn build_arduino_elf_machine(
     opts: &ArduinoElfBootOpts,
 ) -> Result<ArduinoElfMachine, String> {
     let mut bus = SystemBus::new();
-    let cpu = configure_xtensa_esp32(&mut bus);
+    if let Some(hz) = opts.chip_cpu_hz.filter(|&hz| hz > 0) {
+        bus.cpu_hz = hz;
+    }
+    let cpu = configure_xtensa_esp32_for_system(&mut bus, manifest).map_err(|e| e.to_string())?;
 
     let uart_sink = Arc::new(Mutex::new(Vec::new()));
     bus.attach_uart_tx_sink(uart_sink.clone(), false);

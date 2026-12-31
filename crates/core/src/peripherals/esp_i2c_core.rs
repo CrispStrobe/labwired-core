@@ -170,7 +170,47 @@ pub(crate) struct EspI2cCore {
     rx_fifo: RefCell<VecDeque<u8>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct EspI2cCoreSnapshot {
+    rx_fifo: VecDeque<u8>,
+    slaves: Vec<(u8, Option<Vec<u8>>)>,
+}
+
 impl EspI2cCore {
+    pub(crate) fn runtime_snapshot(&self) -> EspI2cCoreSnapshot {
+        EspI2cCoreSnapshot {
+            rx_fifo: self.rx_fifo.borrow().clone(),
+            slaves: self
+                .slaves
+                .iter()
+                .map(|d| (d.address(), d.runtime_snapshot()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn restore_runtime_snapshot(
+        &mut self,
+        snapshot: EspI2cCoreSnapshot,
+    ) -> crate::SimResult<()> {
+        if snapshot.rx_fifo.len() > FIFO_CAPACITY
+            || snapshot.slaves.len() != self.slaves.len()
+            || snapshot
+                .slaves
+                .iter()
+                .zip(&self.slaves)
+                .any(|((address, bytes), dev)| *address != dev.address() || bytes.is_none())
+        {
+            return Err(crate::SimulationError::NotImplemented(
+                "I2C snapshot has incompatible topology or an unsupported device".into(),
+            ));
+        }
+        for ((_, bytes), dev) in snapshot.slaves.into_iter().zip(&mut self.slaves) {
+            dev.restore_runtime_snapshot(&bytes.expect("snapshot support validated"))?;
+        }
+        *self.rx_fifo.borrow_mut() = snapshot.rx_fifo;
+        Ok(())
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             slaves: Vec::new(),
@@ -180,10 +220,13 @@ impl EspI2cCore {
 
     /// Raw slave push — does NOT wrap for tracing. The only production caller is
     /// the bus choke point [`crate::bus::SystemBus::attach_i2c_slave`], which
-    /// wraps first. Slaves are matched by address at transaction time; later
-    /// additions take precedence on duplicate addresses.
+    /// wraps first.
     pub(crate) fn push_slave(&mut self, slave: Box<dyn I2cDevice>) {
         self.slaves.push(slave);
+    }
+
+    pub(crate) fn remove_slave(&mut self, index: usize) {
+        self.slaves.remove(index);
     }
 
     pub(crate) fn slaves(&self) -> &[Box<dyn I2cDevice>] {
@@ -621,13 +664,20 @@ macro_rules! esp_i2c_family_suite {
         $(
             // ── Headline test: an attached I2cDevice round-trips a
             //    write-then-read transaction driven exactly as this chip's
-            //    firmware would. Uses the Bmp280 register-pointer device.
+            //    firmware would. Uses the declarative BMP280 register-pointer
+            //    device (`configs/devices/bmp280.yaml`).
             #[test]
             fn $bmp280_test() {
-                use crate::peripherals::components::Bmp280;
                 let mut p = <$ctrl>::new();
                 // Default address 0x76.
-                p.push_slave(Box::new(Bmp280::new(0x76)));
+                p.push_slave(Box::new(
+                    crate::peripherals::components::GenericI2cDevice::from_yaml(
+                        labwired_config::embedded_device_yaml("bmp280")
+                            .expect("bmp280 descriptor is embedded"),
+                        0x76,
+                    )
+                    .expect("bmp280.yaml builds"),
+                ));
 
                 // Canonical register-pointer read: set pointer to 0xD0
                 // (chip-id), then repeated-start and read one byte. CHIP_ID

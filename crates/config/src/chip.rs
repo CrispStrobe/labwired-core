@@ -14,7 +14,7 @@ pub enum Arch {
     Arm,
     #[serde(alias = "riscv32", alias = "rv32i", alias = "rv32imac")]
     RiscV,
-    #[serde(alias = "xtensa-lx7", alias = "xtensa-lx6")]
+    #[serde(alias = "xtensa-lx7", alias = "xtensa-lx6", alias = "xtensa-lx106")]
     Xtensa,
     /// AVR8 (ATmega328P / classic Arduino Nano).
     #[serde(alias = "avr8", alias = "atmega328p")]
@@ -351,11 +351,10 @@ impl From<PeripheralConfigWire> for PeripheralConfig {
     }
 }
 
-/// One entry in a chip's authoritative pin map: which GPIO peripheral this pin's
-/// output register lives on, and the bit within that port's data register. This
-/// is silicon truth (from the SVD / board pinmux) — the pin *label* no longer
-/// implies a port, so a board whose silkscreen labels a `gpioc` pin "PB0" resolves
-/// correctly.
+/// One entry in a chip's authoritative pin map: the owning peripheral and
+/// the pad number within its pin port. For a single-register GPIO port the
+/// pad number is also the register bit. The label need not match the port
+/// name: a board whose silkscreen labels a `gpioc` pin "PB0" resolves correctly.
 ///
 /// `functions:` is the same table's alternate-function list, transcribed from
 /// the datasheet pinout. The app codegen and the analog engine read it; GPIO
@@ -831,12 +830,14 @@ pub struct ChipDescriptor {
     /// shadow a peripheral the chip declares, and a chip that omits the key is
     /// byte-identical to before. Accepts an integer or the same
     /// `"0x…"`/`_`-separated string forms as `base_address`.
+    /// Series 2 EFR32 places the NS view above the mapped secure view,
+    /// so its translation is negative. This does not model access permissions.
     #[serde(
         default,
-        deserialize_with = "deserialize_opt_u64_lax",
+        deserialize_with = "deserialize_ns_offset",
         skip_serializing_if = "Option::is_none"
     )]
-    pub ns_alias_offset: Option<u64>,
+    pub ns_alias_offset: Option<i64>,
     /// Extra CPU-visible memory windows beyond `flash`/`ram` (e.g. ESP32 IRAM
     /// and flash-DROM). Empty for chips with a simple two-region map.
     #[serde(default)]
@@ -975,8 +976,10 @@ pub(crate) fn validate_environment_interconnect_config(
                 index,
                 kind,
                 &interconnect.config,
-                &["node_a_uart", "node_b_uart"],
+                &["node_a_uart", "node_b_uart", "direction"],
             )?;
+            crate::UartLinkDirection::from_interconnect_config(&interconnect.config)
+                .with_context(|| format!("interconnects[{index}].config"))?;
             optional_nonempty_interconnect_string(
                 index,
                 kind,
@@ -997,8 +1000,12 @@ pub(crate) fn validate_environment_interconnect_config(
             crate::UartNetworkConfig::from_interconnect_config(&interconnect.config)
                 .with_context(|| format!("interconnects[{index}]"))?;
         }
-        "gpio_net" => {
-            let cfg = crate::GpioNetConfig::from_interconnect_config(&interconnect.config)
+        "world_analog" => {
+            crate::WorldAnalogConfig::from_interconnect(interconnect)
+                .with_context(|| format!("interconnects[{index}]"))?;
+        }
+        "gpio_net" | "world_spi" | "world_i2c" | "world_pwm" => {
+            let cfg = crate::GpioNetConfig::from_interconnect(interconnect)
                 .with_context(|| format!("interconnects[{index}]"))?;
             let mut members: Vec<&str> = cfg.members.iter().map(|m| m.node.as_str()).collect();
             members.sort_unstable();
@@ -1017,9 +1024,16 @@ pub(crate) fn validate_environment_interconnect_config(
                 index,
                 kind,
                 &interconnect.config,
-                &["peripheral", "endpoints", "bitrate", "id"],
+                &["peripheral", "endpoints", "bitrate", "id", "timed"],
             )?;
             optional_nonempty_interconnect_string(index, kind, &interconnect.config, "id")?;
+            if interconnect
+                .config
+                .get("timed")
+                .is_some_and(|v| !v.is_bool())
+            {
+                anyhow::bail!("interconnects[{index}]: can_bus config.timed must be a boolean");
+            }
             if let Some(bitrate) = interconnect.config.get("bitrate") {
                 // Classic CAN runs from 10 kbit/s up to 1 Mbit/s
                 // (ISO 11898-2 high-speed physical layer).
@@ -1115,8 +1129,35 @@ pub(crate) fn validate_environment_interconnect_config(
         }
         // One shared BLE air for the listed nodes, stepped in time lockstep so
         // connections (150 µs request/response) work between them.
-        "ble_air" => {
+        "ieee802154_air" => {
             reject_unknown_interconnect_config_keys(index, kind, &interconnect.config, &[])?;
+            if interconnect.nodes.is_empty() {
+                anyhow::bail!("ieee802154_air: requires at least one firmware node");
+            }
+        }
+        "ble_air" => {
+            reject_unknown_interconnect_config_keys(
+                index,
+                kind,
+                &interconnect.config,
+                &["drop_collisions", "loss_probability"],
+            )?;
+            if interconnect
+                .config
+                .get("drop_collisions")
+                .is_some_and(|v| !v.is_bool())
+            {
+                anyhow::bail!(
+                    "interconnects[{index}]: ble_air config.drop_collisions must be a boolean"
+                );
+            }
+            if let Some(value) = interconnect.config.get("loss_probability") {
+                if !value.as_f64().is_some_and(|p| (0.0..=1.0).contains(&p)) {
+                    anyhow::bail!(
+                        "interconnects[{index}]: ble_air loss_probability must be in [0,1]"
+                    );
+                }
+            }
             if interconnect.nodes.is_empty() {
                 anyhow::bail!("ble_air: requires at least one node");
             }
@@ -1465,6 +1506,16 @@ impl ChipDescriptor {
         self.arch == Arch::Xtensa && self.name.starts_with("esp32")
     }
 
+    /// Is this an ESP8266EX (single-core Xtensa LX106, CALL0 ABI) part?
+    ///
+    /// Not an [`Self::is_espressif_xtensa`] part: the ESP8266 has neither the
+    /// ESP32 memory map nor a second core, so every dispatch site asks this
+    /// first and builds the code-wired ESP8266 bank instead
+    /// (`system::xtensa::configure_xtensa_esp8266`).
+    pub fn is_esp8266(&self) -> bool {
+        self.arch == Arch::Xtensa && self.name.starts_with("esp8266")
+    }
+
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path)?;
@@ -1566,7 +1617,7 @@ impl From<labwired_ir::IrDevice> for ChipDescriptor {
         let arch = match ir_arch.as_str() {
             "CM3" | "CM4" | "CM7" | "ARM" => Arch::Arm,
             "RISCV" | "RV32" => Arch::RiscV,
-            "XTENSA" | "LX7" | "LX6" => Arch::Xtensa,
+            "XTENSA" | "LX7" | "LX6" | "LX106" => Arch::Xtensa,
             _ => Arch::Arm, // Default to Arm for CMSIS-SVD
         };
         // CMSIS-SVD carries the exact core ("CM3", "CM4", "CM33", ...);

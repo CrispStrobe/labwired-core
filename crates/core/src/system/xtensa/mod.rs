@@ -22,6 +22,8 @@ mod esp32s2;
 pub use esp32s2::*;
 mod esp32s3;
 pub use esp32s3::*;
+mod esp8266;
+pub use esp8266::*;
 
 /// Phase B compatibility shim. Delegates to `configure_xtensa_esp32s3`
 /// with default options and discards the wiring (icache/dcache backings)
@@ -731,7 +733,7 @@ board_io: []
     }
 
     fn servo_angle(bus: &SystemBus) -> f32 {
-        let servos: Vec<&crate::peripherals::components::servo::Servo> =
+        let servos: Vec<&crate::peripherals::components::declarative_pwm_servo::Servo> =
             bus.observed_of().collect();
         assert_eq!(servos.len(), 1);
         servos[0].angle_degrees()
@@ -784,7 +786,7 @@ board_io: []
     }
 
     fn classic_servo_angles(bus: &SystemBus) -> Vec<(String, f32)> {
-        bus.observed_of::<crate::peripherals::components::servo::Servo>()
+        bus.observed_of::<crate::peripherals::components::declarative_pwm_servo::Servo>()
             .map(|s| (s.id().to_string(), s.angle_degrees()))
             .collect()
     }

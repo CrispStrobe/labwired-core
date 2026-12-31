@@ -40,3 +40,4 @@ models:
 - crates/firmware-l552ze-zephyr
 - configs/chips/stm32l552.yaml
 - configs/systems/nucleo-l552ze-q.yaml
+- crates/core/src/peripherals/adc.rs

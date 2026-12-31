@@ -30,8 +30,7 @@
 name: Install canary
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   release:
     types: [published]
   workflow_dispatch:

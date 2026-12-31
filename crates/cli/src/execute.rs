@@ -15,7 +15,11 @@ pub(crate) struct TestExecutionContext<'a, C: labwired_core::Cpu> {
     pub machine: &'a mut labwired_core::Machine<C>,
     pub resolved_limits: &'a TestLimits,
     pub assertions: &'a [TestAssertion],
+    /// ELF bytes used for symbolization/resource analysis. May be empty on ROM-boot paths.
     pub firmware_bytes: &'a [u8],
+    /// Exact executable image bytes whose identity is recorded in result.json.
+    /// Normally identical to `firmware_bytes`; ELF-less ROM boot supplies the flash image here.
+    pub provenance_firmware_bytes: &'a [u8],
     pub uart_tx: &'a Arc<Mutex<Vec<u8>>>,
     pub rtt_tx: &'a Arc<Mutex<Vec<u8>>>,
     pub itm_tx: &'a Arc<Mutex<Vec<u8>>>,
@@ -93,6 +97,9 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
 
     let max_steps = ctx.resolved_limits.max_steps;
     let max_cycles = ctx.resolved_limits.max_cycles;
+    // A cycle limit bounds even perpetual native WFI. Without one, retain
+    // the step watchdog so a guest with recurring deadlines cannot run forever.
+    let charge_sleep = max_cycles.is_none() || ctx.machine.cpu.sleep_consumes_step();
     let max_uart_bytes = ctx.resolved_limits.max_uart_bytes;
     let detect_stuck = ctx.resolved_limits.no_progress_steps;
     let script_wall_time_ms = ctx.resolved_limits.wall_time_ms;
@@ -273,6 +280,10 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
         max_steps,
     );
 
+    if ctx.machine.exact_batch_boundaries && ctx.machine.bus.irq_fabric.esp32c3.routing {
+        crate::log_ts::eventln!("labwired-cli test: exact RV32 batch cap={batch_size}");
+    }
+
     // ── Fuel budget vs CPU batch width ──────────────────────────────────────
     // These are two different knobs that this loop used to collapse into one
     // number, and the collapse silently disarmed idle fast-forward.
@@ -293,14 +304,8 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
     // full plan/commit round trip. A `vTaskDelay(200)` window is ~32M cycles;
     // it wants to go in a few thousand skips, not 32M of them.
     //
-    // The widened fuel below is applied ONLY on an iteration where the CPU is
-    // already parked waiting for an interrupt (`idle_fast_forward_budget` is
-    // `Some`). That is the tight guard: while the CPU is parked the advance
-    // call retires no instructions at all, so nothing this loop observes
-    // between calls — PC, retired-step counts, assertion settling — can move
-    // inside the widened window. On every instruction-retiring iteration the
-    // fuel is exactly what it was before this change, so a busy run is
-    // unchanged instruction for instruction.
+    // Widen fuel only for a sleeping primary. A work limit returns to
+    // this loop at the first event or ordinary step if a peer is active.
     //
     // `idle_ff_wide_observation` is the standing half of the condition. It
     // excludes the features this loop — not `advance` — implements per
@@ -759,7 +764,24 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
 
     let mut step = 0;
     let mut heartbeat = Heartbeat::new(ctx.args.heartbeat_file.clone());
+    // Drain the shared 64k edge ring into a per-channel-fair accumulator as
+    // the run goes, so a fast bus line cannot evict a slow line's history
+    // (e.g. a 50 Hz servo PWM next to an SPI reader over a multi-second run).
+    // A 2.5 s, 20 kHz signal produces 100,000 edges. Keep that normal
+    // observation window in full while retaining a finite per-channel bound;
+    // longer/faster captures still report every eviction as lost evidence.
+    const CLI_LOGIC_EDGES_PER_CHANNEL: usize =
+        2 * labwired_core::logic_capture::LOGIC_RING_CAPACITY;
+    let mut logic_accumulator =
+        labwired_core::logic_capture::LogicEdgeAccumulator::new(CLI_LOGIC_EDGES_PER_CHANNEL);
     'run: while step < max_steps {
+        if logic_capture_armed
+            && ctx.machine.logic_retained_edges()
+                >= labwired_core::logic_capture::LOGIC_RING_CAPACITY / 2
+        {
+            let batch = ctx.machine.logic_read_edges(logic_accumulator.cursor());
+            logic_accumulator.absorb(batch);
+        }
         crate::log_ts::refresh_cycles(ctx.machine.total_cycles);
         heartbeat.tick(step, ctx.machine.total_cycles);
         // JIT-eligible path: mirror the machine's authoritative counters into
@@ -959,6 +981,10 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
                 std::num::NonZeroU32::new(batch_cap.max(1)).expect("advance batch cap is non-zero"),
             )
             .with_breakpoints(labwired_core::BreakpointPolicy::Ignore);
+        if !ctx.jit_eligible && limit > u64::from(to_execute) {
+            request = request.with_work_limit(1);
+        }
+        let sleep_before = ctx.machine.primary_sleep_cycles_skipped;
         if let Some(cycles_to_trigger) = cycle_cap {
             request = request.with_cycle_limit(cycles_to_trigger);
         }
@@ -1007,15 +1033,12 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
         // skip, and so do the checks between calls (assertions, settling,
         // `max_steps`). The wide-fuel arm above is off there for that reason.
         //
-        // Otherwise a step is a retired instruction. A skipped poll-loop
-        // iteration is instructions the core would have retired, and
-        // `primary_steps` already carries them (`Machine::advance` adds the
-        // skip's instruction count), so `max_steps` stops where it does
-        // without the skip. Adding `poll_loop_cycles_skipped` on top counted
-        // every skipped poll-loop instruction twice and halved the device
-        // time a `max_steps` budget buys on a `delay()` sketch.
+        // Match the CPU's reference step contract for a sleeping primary.
+        // Poll loops already report their retired iterations in primary_steps.
         step += if ctx.counter_metrics {
             report.fuel_consumed
+        } else if charge_sleep {
+            report.primary_steps + (ctx.machine.primary_sleep_cycles_skipped - sleep_before)
         } else {
             report.primary_steps
         };
@@ -1043,32 +1066,6 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
             stop_reason = StopReason::Halt;
             break;
         }
-        // Dead sleep: the core is parked and nothing can wake it. On this path
-        // `step` counts retired instructions only, so each further skip moves
-        // device time without moving `step`, and a `loop { wfi() }` firmware
-        // with no interrupt source would spin here forever. With idle
-        // fast-forward off every one of those WFI cycles is a step, so that
-        // arm stops at `max_steps` (or at `max_cycles`, whichever comes first,
-        // one cycle per step). End the run the same way.
-        if report.primary_steps == 0
-            && !ctx.counter_metrics
-            && cosim.is_none()
-            && pending_stimuli.iter().all(|(_, fired)| *fired)
-            && pending_uart_injections.iter().all(|(_, fired)| *fired)
-            && max_cycles.is_none_or(|limit| {
-                limit.saturating_sub(ctx.machine.total_cycles) > max_steps.saturating_sub(step)
-            })
-            && ctx.machine.parked_without_wake_source()
-        {
-            info!(
-                "core parked with no wake source at cycle {}; ending at max_steps",
-                ctx.machine.total_cycles
-            );
-            step = max_steps;
-            steps_executed = step;
-            break;
-        }
-
         // ── Co-simulation boundary ──────────────────────────────────────────
         // What the session did at the boundary it stopped the machine on.
         // Empty when no model is declared or none was due.
@@ -1313,7 +1310,7 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
     // can be shown to have actually fast-forwarded — the failure mode this
     // guards is a build or a run path where the flag is on and the skip is
     // clamped to nothing, which is indistinguishable from working unless the
-    // number is visible. `steps_executed + skipped == machine.total_cycles`.
+    // number is visible.
     if ctx.machine.idle_fast_forward_cycles_skipped > 0 {
         crate::log_ts::eventln!(
             "labwired-cli test: idle_ff skipped {} of {} device cycles ({} interpreted)",
@@ -1677,6 +1674,7 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
     // read below — they cannot disagree because there is nothing left to
     // disagree with. Do not reintroduce a second chain here.
     let verdict = crate::verdict::RunFacts {
+        model_inconclusive: false,
         stimuli_rejected: stimuli_rejected > 0,
         uart_injections_rejected: !uart_injection_errors.is_empty(),
         firmware_declared_failure,
@@ -1718,14 +1716,16 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
     );
 
     // Drain the deterministic logic-analyzer edge capture for THIS run and shape
-    // it into the shared per-channel series form. Reading from cursor 0 returns
-    // every retained edge; `dropped` (surfaced in the block) is non-zero only if
-    // the 64k ring overflowed, which the oracle treats as fail-loud. This is the
+    // it into the shared per-channel series form. The run loop has been draining the
+    // ring into `logic_accumulator`; `dropped` (surfaced in the block) is non-zero
+    // only if a channel overflowed its own budget (or the ring between drains), which the oracle treats as fail-loud. This is the
     // SAME `logic_read_edges` drain the wasm `read_logic_edges` accessor uses, so
     // the CLI `result.json` edges and the browser edges are edge-for-edge equal.
     let (logic_edges, gpio_pins) = if logic_capture_armed {
         let now_cycle = ctx.machine.logic_now_cycle();
-        let batch = ctx.machine.logic_read_edges(0);
+        let tail = ctx.machine.logic_read_edges(logic_accumulator.cursor());
+        logic_accumulator.absorb(tail);
+        let batch = logic_accumulator.finish();
         let mut result = labwired_core::logic_capture::build_logic_edges_result(
             &logic_watch_meta,
             &batch,
@@ -1737,7 +1737,7 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
         let states = ctx.machine.logic_read_states(0);
         let initial_states = ctx.machine.logic_initial_states().to_vec();
         labwired_core::logic_capture::attach_logic_states(&mut result, &initial_states, &states);
-        // Exact per-pad totals: the retained `transitions` are a 64k window.
+        // Exact per-pad totals include transitions evicted from the retained window.
         labwired_core::logic_capture::attach_logic_edge_counts(
             &mut result,
             ctx.machine.logic_channel_edge_counts(),
@@ -1828,7 +1828,7 @@ pub(crate) fn execute_test_loop<C: labwired_core::Cpu>(
         firmware_exit_code,
         ctx.resolved_limits.clone(),
         assertion_results,
-        ctx.firmware_bytes,
+        ctx.provenance_firmware_bytes,
         ctx.uart_tx,
         ctx.rtt_tx,
         // `None` when no RTT model was attached (the paths that never enable

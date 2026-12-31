@@ -58,7 +58,10 @@ use labwired_config::{
 };
 
 use super::declarative_display_gpio::{DisplayControlPin, DisplayGpioObserver, DisplaySpiHandle};
-use super::st7735_color::{DecodedPixel, St7735ColorDecoder};
+#[path = "declarative_display_color.rs"]
+mod color_codec;
+
+use self::color_codec::{DecodedPixel, SerialColorDecoder};
 use crate::peripherals::i2c::I2cDevice;
 use crate::peripherals::spi::SpiDevice;
 
@@ -148,7 +151,7 @@ impl DcWiring {
 }
 
 /// Where the next wire byte goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Framing {
     /// No command is open. A data byte here is a stray, which is what it is on
     /// silicon too.
@@ -160,7 +163,7 @@ enum Framing {
 }
 
 struct SerialColorState {
-    decoder: St7735ColorDecoder,
+    decoder: SerialColorDecoder,
     known: Vec<bool>,
     rejected_colmod: u64,
 }
@@ -169,6 +172,7 @@ struct SerialColorState {
 /// glass changed over time. `bytes` is the oriented framebuffer (same layout
 /// as the inspect payload); it is stored for the run and only serialised when
 /// the caller asked for artifact bytes.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct LoggedFrame {
     generation: u64,
     t_us: u64,
@@ -1121,7 +1125,7 @@ impl GenericDisplay {
         let plane_names = spec.ram.planes.clone();
         let plane_bytes = spec.ram.bytes as usize / plane_names.len().max(1);
         let serial_color = spec.serial_color.as_ref().map(|_| SerialColorState {
-            decoder: St7735ColorDecoder::default(),
+            decoder: SerialColorDecoder::default(),
             known: vec![false; width * height],
             rejected_colmod: 0,
         });
@@ -2394,6 +2398,14 @@ struct SerialColorSnapshot {
 // ─── I²C door (control-byte framing) ───────────────────────────────────────
 
 impl I2cDevice for GenericDisplay {
+    fn runtime_snapshot(&self) -> Option<Vec<u8>> {
+        self.capture_i2c_runtime_state()
+    }
+
+    fn restore_runtime_snapshot(&mut self, bytes: &[u8]) -> crate::SimResult<()> {
+        self.restore_i2c_runtime_state(bytes)
+    }
+
     fn address(&self) -> u8 {
         self.address
     }
@@ -2496,9 +2508,9 @@ impl SpiDevice for GenericDisplay {
     }
 
     /// What CS↓ does to a half-open stream is `cs_select:` in the descriptor,
-    /// not a house rule: the ST7789 treats CS as the transaction boundary,
-    /// while the ILI9341 lets a RAMWR pixel stream survive a deselect because a
-    /// driver that chunks a large blit releases CS between bursts.
+    /// not a house rule: `closes_stream` treats CS as the
+    /// transaction boundary, `keeps_stream` resumes the open command, which is
+    /// what the ST7789 and ILI9341 data sheets specify.
     fn cs_select(&mut self) {
         self.selected = true;
         if self.spec.cs_select == DisplayCsSelect::KeepsStream {
@@ -3557,9 +3569,9 @@ mod tests {
     }
 
     #[test]
-    fn display_command_default_cs_boundary_still_discards_incomplete_parameters() {
+    fn display_command_closing_cs_boundary_discards_incomplete_parameters() {
         let mut display = long_parameter_display(128).unwrap();
-        assert_eq!(display.spec.cs_select, DisplayCsSelect::ClosesStream);
+        display.spec.cs_select = DisplayCsSelect::ClosesStream;
         display.command_byte(0x2d);
         for _ in 0..127 {
             display.data_byte(0xa5);
@@ -3783,8 +3795,26 @@ mod tests {
         );
     }
 
+    /// ST7789V section 8.6: a sketch that raises CS after the opcode and after
+    /// every byte still paints. The closing variant is the failing control.
+    #[test]
+    fn st7789_paints_when_cs_toggles_between_every_byte() {
+        let yaml = labwired_config::embedded_device_yaml("st7789-170x320").expect("embedded");
+        let painted = |yaml: &str| {
+            let descriptor = DeviceDescriptor::from_yaml(yaml).unwrap();
+            let mut panel = GenericDisplay::from_descriptor(&descriptor).unwrap();
+            serial_command(&mut panel, 0x2a, &[0, 0, 0, 1]);
+            serial_command(&mut panel, 0x2b, &[0, 0, 0, 0]);
+            serial_command(&mut panel, 0x2c, &[0xf8, 0x00, 0x07, 0xe0]);
+            panel.framebuffer()[..4].to_vec()
+        };
+        assert_eq!(painted(yaml), [0xf8, 0x00, 0x07, 0xe0]);
+        let closing = yaml.replace("cs_select: keeps_stream", "cs_select: closes_stream");
+        assert_eq!(painted(&closing), [0; 4], "failing control");
+    }
+
     /// The negative control for `cs_select`. The ILI9341 declares
-    /// `keeps_stream`; flipping it to the ST7789's `closes_stream` must DROP
+    /// `keeps_stream`; flipping it to `closes_stream` must DROP
     /// the pixels a chunked blit sends after releasing CS.
     #[test]
     fn cs_select_closes_stream_drops_a_resumed_blit() {
@@ -4391,3 +4421,6 @@ mod tests {
         assert_eq!((panel.col_end, panel.row_end), (479, 319));
     }
 }
+
+#[path = "declarative_display_snapshot.rs"]
+mod runtime_snapshot;

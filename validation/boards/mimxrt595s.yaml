@@ -26,3 +26,4 @@ models:
 - crates/firmware-mimxrt595-evk-zephyr
 - configs/chips/mimxrt595s.yaml
 - configs/systems/mimxrt595-evk.yaml
+- crates/core/src/peripherals/nxp_lpadc.rs

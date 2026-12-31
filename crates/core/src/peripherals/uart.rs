@@ -941,6 +941,111 @@ const SCIFA_MASK: [u16; SCIFA_REGS] = [
 /// Reset values: BRR 0xFF and FTCR 0x1F1F (Renode defaults).
 const SCIFA_RESET: [u16; SCIFA_REGS] = [0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1F1F];
 
+// EFR32 Series-2 USART registers outside the console path. Offsets, masks and
+// reset values from `USART_TypeDef` and the `_USART_*` defines in
+// efr32mg24_usart.h (simplicity_sdk sisdk-2025.6); efr32mg26_usart.h agrees.
+const EFR32S2_USART_EN: u64 = 0x04;
+const EFR32S2_USART_EN_MASK: u32 = 0x0000_0001;
+const EFR32S2_USART_CTRL: u64 = 0x08;
+const EFR32S2_USART_CTRL_MASK: u32 = 0xF3FF_FF7F;
+/// `USART_CTRL_LOOPBK`: the receiver input is the USART's own TX output.
+const EFR32S2_USART_CTRL_LOOPBK: u32 = 1 << 1;
+const EFR32S2_USART_FRAME: u64 = 0x0C;
+const EFR32S2_USART_FRAME_MASK: u32 = 0x0000_330F;
+const EFR32S2_USART_FRAME_RESET: u32 = 0x0000_1005;
+const EFR32S2_USART_CMD: u64 = 0x14;
+const EFR32S2_USART_CLKDIV: u64 = 0x1C;
+const EFR32S2_USART_CLKDIV_MASK: u32 = 0x807F_FFF8;
+/// `TXDATAX` (+0x38) and `TXDATA` (+0x3C) both load the TX buffer; bits 7:0
+/// are the character in either. emlib `USART_Tx` writes `TXDATA`.
+const EFR32S2_USART_TXDATAX: u64 = 0x38;
+const EFR32S2_USART_TXDATA: u64 = 0x3C;
+const EFR32S2_USART_CMD_RXEN: u32 = 1 << 0;
+const EFR32S2_USART_CMD_RXDIS: u32 = 1 << 1;
+const EFR32S2_USART_CMD_TXEN: u32 = 1 << 2;
+const EFR32S2_USART_CMD_TXDIS: u32 = 1 << 3;
+const EFR32S2_USART_CMD_CLEARRX: u32 = 1 << 11;
+const EFR32S2_USART_STATUS_RXENS: u32 = 1 << 0;
+const EFR32S2_USART_STATUS_TXENS: u32 = 1 << 1;
+
+/// EFR32 Series-2 USART state that the shared UART register map does not
+/// hold. Configuration registers read back what firmware wrote (masked);
+/// `CMD` sets and clears the two enable-status bits; `CTRL.LOOPBK` with the
+/// receiver enabled copies each transmitted character into RX.
+///
+/// Not modelled: frame format, parity, baud timing from `CLKDIV`, the
+/// interrupt flags, and `EN` as a module reset. Transmission is NOT gated by
+/// `STATUS.TXENS`, because existing smoke ELFs write the TX register without
+/// `CMD.TXEN`; a byte written while the transmitter is disabled still reaches
+/// the console.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+struct Efr32s2UsartRegs {
+    en: u32,
+    ctrl: u32,
+    frame: u32,
+    clkdiv: u32,
+    rxens: bool,
+    txens: bool,
+}
+
+impl Default for Efr32s2UsartRegs {
+    fn default() -> Self {
+        Self {
+            en: 0,
+            ctrl: 0,
+            frame: EFR32S2_USART_FRAME_RESET,
+            clkdiv: 0,
+            rxens: false,
+            txens: false,
+        }
+    }
+}
+
+impl Efr32s2UsartRegs {
+    /// The stored register at word offset `reg` and its writable mask.
+    fn word_mut(&mut self, reg: u64) -> Option<(&mut u32, u32)> {
+        match reg {
+            EFR32S2_USART_EN => Some((&mut self.en, EFR32S2_USART_EN_MASK)),
+            EFR32S2_USART_CTRL => Some((&mut self.ctrl, EFR32S2_USART_CTRL_MASK)),
+            EFR32S2_USART_FRAME => Some((&mut self.frame, EFR32S2_USART_FRAME_MASK)),
+            EFR32S2_USART_CLKDIV => Some((&mut self.clkdiv, EFR32S2_USART_CLKDIV_MASK)),
+            _ => None,
+        }
+    }
+
+    fn word(&self, reg: u64) -> Option<u32> {
+        match reg {
+            EFR32S2_USART_EN => Some(self.en),
+            EFR32S2_USART_CTRL => Some(self.ctrl),
+            EFR32S2_USART_FRAME => Some(self.frame),
+            EFR32S2_USART_CLKDIV => Some(self.clkdiv),
+            _ => None,
+        }
+    }
+
+    /// Apply the command bits carried by one byte lane of `CMD`. A disable
+    /// bit is applied after its enable bit in the same write.
+    fn command(&mut self, bits: u32) {
+        if bits & EFR32S2_USART_CMD_RXEN != 0 {
+            self.rxens = true;
+        }
+        if bits & EFR32S2_USART_CMD_RXDIS != 0 {
+            self.rxens = false;
+        }
+        if bits & EFR32S2_USART_CMD_TXEN != 0 {
+            self.txens = true;
+        }
+        if bits & EFR32S2_USART_CMD_TXDIS != 0 {
+            self.txens = false;
+        }
+    }
+
+    fn status_bits(&self) -> u32 {
+        (u32::from(self.rxens) * EFR32S2_USART_STATUS_RXENS)
+            | (u32::from(self.txens) * EFR32S2_USART_STATUS_TXENS)
+    }
+}
+
 /// Minimal UART mock with selectable register layout.
 #[derive(serde::Serialize)]
 pub struct Uart {
@@ -1189,6 +1294,10 @@ pub struct Uart {
     /// back past. See [`Uart::wire_flush`].
     #[serde(skip)]
     wave_cursor: u64,
+    /// Cycle the first of [`Self::wire_chars`] was written: a start bit cannot
+    /// precede the write that caused it.
+    #[serde(skip)]
+    wire_start: u64,
     /// Characters a PEER really drove into this UART's RX path since the last
     /// narration flush — the RX twin of [`Self::wire_chars`].
     ///
@@ -1207,6 +1316,9 @@ pub struct Uart {
     /// over the cycles it really occupied.
     #[serde(skip)]
     wave_cursor_rx: u64,
+    /// [`Self::wire_start`] for the RX line.
+    #[serde(skip)]
+    wire_start_rx: u64,
     /// Timed mode: this USART is one end of a timed network link (see
     /// `uart/timed.rs`). `None` for every other use, which keeps the
     /// instant-TX, unbounded-RX behaviour those rely on.
@@ -1258,6 +1370,8 @@ pub struct Uart {
     /// SCIFA layout: 16-bit registers as firmware wrote them, indexed by
     /// offset / 2 (see [`SCIFA_MASK`]).
     scifa_regs: [u16; SCIFA_REGS],
+    /// EFR32 Series-2 layout: the registers listed in [`Efr32s2UsartRegs`].
+    efr32s2: Efr32s2UsartRegs,
 }
 
 impl core::fmt::Debug for Uart {
@@ -1349,8 +1463,10 @@ impl Uart {
             lines: Some(Arc::new(PadLines::new(UART_LINES, &[true, true]))),
             wire_chars: Vec::new(),
             wave_cursor: 0,
+            wire_start: 0,
             wire_rx_chars: Vec::new(),
             wave_cursor_rx: 0,
+            wire_start_rx: 0,
             timed: None,
             rs485: None,
             tiol112: None,
@@ -1368,6 +1484,7 @@ impl Uart {
             npcx_fifo_ctl: [0, NPCX_UFRCTL_RESET],
             npcx_mode: 0,
             scifa_regs: SCIFA_RESET,
+            efr32s2: Efr32s2UsartRegs::default(),
         }
     }
 
@@ -1750,6 +1867,58 @@ impl Uart {
     /// FT9001 register write other than DRL. Returns false for DRL (and on
     /// other layouts) so the shared TX path transmits it. RXFCLR empties the
     /// RX FIFO; FSR is read-only and FSR2's error flags never set here.
+    /// EFR32 Series-2 configuration-register byte, or `None` outside them
+    /// (or on other layouts). `STATUS` is composed in [`Uart::status_word`].
+    fn efr32s2_usart_byte(&self, offset: u64) -> Option<u8> {
+        if !matches!(self.layout, UartRegisterLayout::Efr32s2) {
+            return None;
+        }
+        let word = self.efr32s2.word(offset & !3)?;
+        Some((word >> ((offset % 4) * 8)) as u8)
+    }
+
+    /// EFR32 Series-2 byte write to `EN`, `CTRL`, `FRAME`, `CMD`, `CLKDIV`,
+    /// `TXDATAX` or `TXDATA`. Returns `false` for every other offset or
+    /// layout, so the shared path handles it.
+    fn efr32s2_usart_write(&mut self, offset: u64, value: u8) -> bool {
+        if !matches!(self.layout, UartRegisterLayout::Efr32s2) {
+            return false;
+        }
+        let reg = offset & !3;
+        let shift = (offset % 4) * 8;
+        if let Some((word, mask)) = self.efr32s2.word_mut(reg) {
+            let lane = 0xFFu32 << shift;
+            *word = (*word & !lane) | ((u32::from(value) << shift) & lane & mask);
+            return true;
+        }
+        if reg == EFR32S2_USART_CMD {
+            let bits = u32::from(value) << shift;
+            self.efr32s2.command(bits);
+            if bits & EFR32S2_USART_CMD_CLEARRX != 0 {
+                if let Ok(mut guard) = self.rx_buf.lock() {
+                    guard.clear();
+                }
+            }
+            return true;
+        }
+        if reg == EFR32S2_USART_TXDATAX || reg == EFR32S2_USART_TXDATA {
+            // The character is bits 7:0. TXDATAX bits 15:11 are per-frame
+            // control flags, and TXDATA has no bits above 7: the other lanes
+            // transmit nothing.
+            if shift == 0 {
+                self.push_tx(value);
+                if self.efr32s2.ctrl & EFR32S2_USART_CTRL_LOOPBK != 0 && self.efr32s2.rxens {
+                    if let Ok(mut guard) = self.rx_buf.lock() {
+                        guard.push_back(value);
+                    }
+                    self.record_trace("rx", value);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     fn ft9001_write(&mut self, offset: u64, value: u8) -> bool {
         if !matches!(self.layout, UartRegisterLayout::Ft9001) || offset == FT9001_DRL {
             return false;
@@ -2558,6 +2727,9 @@ impl Uart {
                 }
             }
         }
+        if matches!(self.layout, UartRegisterLayout::Efr32s2) {
+            v |= self.efr32s2.status_bits();
+        }
         if matches!(self.layout, UartRegisterLayout::Stm32V2) {
             let fifo = self.cr1 & (1 << 29) != 0;
             let rx_len = self.rx_buf.lock().map(|g| g.len()).unwrap_or(0) as u32;
@@ -2777,6 +2949,11 @@ impl Uart {
         }
     }
 
+    /// The present cycle.
+    fn wire_now(&self) -> u64 {
+        self.stream_clock.as_ref().map_or(0, crate::CycleClock::now)
+    }
+
     /// Queue a transmitted character for narration. Buffered, not published —
     /// see [`Uart::wire_flush`]. No routed pads or no programmed baud rate ⇒
     /// nothing to narrate, and the call costs one branch.
@@ -2788,6 +2965,9 @@ impl Uart {
             return;
         }
         if self.lines.is_some() && self.bit_time_cycles().is_some() {
+            if self.wire_chars.is_empty() {
+                self.wire_start = self.wave_cursor.max(self.wire_now());
+            }
             self.wire_chars.push(byte);
         }
     }
@@ -2806,6 +2986,9 @@ impl Uart {
         if self.lines.is_some() && self.bit_time_cycles().is_some() {
             if self.wire_rx_chars.len() >= WIRE_BURST_CAP {
                 return;
+            }
+            if self.wire_rx_chars.is_empty() {
+                self.wire_start_rx = self.wave_cursor_rx.max(self.wire_now());
             }
             self.wire_rx_chars.push(byte);
         }
@@ -2837,13 +3020,20 @@ impl Uart {
     fn wire_flush(&mut self, force: bool) {
         if !self.wire_chars.is_empty() {
             let chars = std::mem::take(&mut self.wire_chars);
-            let (held, cursor) = self.narrate_line(LINE_TX, chars, self.wave_cursor, force);
+            let (held, cursor) =
+                self.narrate_line(LINE_TX, chars, self.wire_start, self.wave_cursor, force);
             self.wire_chars = held;
             self.wave_cursor = cursor;
         }
         if !self.wire_rx_chars.is_empty() {
             let chars = std::mem::take(&mut self.wire_rx_chars);
-            let (held, cursor) = self.narrate_line(LINE_RX, chars, self.wave_cursor_rx, force);
+            let (held, cursor) = self.narrate_line(
+                LINE_RX,
+                chars,
+                self.wire_start_rx,
+                self.wave_cursor_rx,
+                force,
+            );
             self.wire_rx_chars = held;
             self.wave_cursor_rx = cursor;
         }
@@ -2860,6 +3050,7 @@ impl Uart {
         &self,
         line: usize,
         chars: Vec<u8>,
+        start: u64,
         cursor: u64,
         force: bool,
     ) -> (Vec<u8>, u64) {
@@ -2876,7 +3067,7 @@ impl Uart {
         // wakeup for the whole wire time of a burst — allocates nothing.
         let now = clock.now();
         let duration = chars.len() as u64 * UartFraming::default().frame_bits() * bit_time;
-        if !force && now < cursor.saturating_add(duration) {
+        if !force && now < start.saturating_add(duration) {
             return (chars, cursor);
         }
         let mut narrator = UartNarrator::with_lines(
@@ -2887,7 +3078,10 @@ impl Uart {
         for &byte in &chars {
             narrator.frame(byte, UartFraming::default());
         }
-        if let NarrationFit::LevelsOnly { .. } = narrator.emit_between(&lines, cursor, now) {
+        // A forced burst has not had its wire time since `start`. Reaching back
+        // over the idle wire before it keeps the programmed rate.
+        let floor = if force { cursor } else { start };
+        if let NarrationFit::LevelsOnly { .. } = narrator.emit_between(&lines, floor, now) {
             // Not enough cycles exist to hold even one per transition, so
             // nothing was drawn. Keep the characters and the cursor: `now` only
             // grows, so a later wakeup will have the room. Clearing here would
@@ -3104,6 +3298,14 @@ impl UartStreamHost for Uart {
         self.attach_stream(dev);
     }
 
+    fn try_set_rs485_gate(
+        &mut self,
+        gate: crate::peripherals::rs485::Rs485Gate,
+    ) -> Result<(), String> {
+        self.set_rs485_gate(gate);
+        Ok(())
+    }
+
     fn detach_console_sink(&mut self) {
         self.set_sink(None, false);
     }
@@ -3194,6 +3396,9 @@ impl crate::Peripheral for Uart {
                 return Ok(guard.pop_front().unwrap_or(0x00));
             }
             return Ok(0x00);
+        }
+        if let Some(b) = self.efr32s2_usart_byte(offset) {
+            return Ok(b);
         }
         if let Some(b) = self.ft9001_ctrl_byte(offset) {
             return Ok(b);
@@ -3308,6 +3513,9 @@ impl crate::Peripheral for Uart {
             return Ok(());
         }
         if self.pl011_control_write(offset, value) {
+            return Ok(());
+        }
+        if self.efr32s2_usart_write(offset, value) {
             return Ok(());
         }
         if matches!(self.layout, UartRegisterLayout::Avr) {
@@ -3551,6 +3759,13 @@ impl crate::Peripheral for Uart {
         }
     }
 
+    fn unpublished_pad_edges_from(&self) -> Option<u64> {
+        self.lines.as_ref().filter(|lines| lines.watched())?;
+        let tx = (!self.wire_chars.is_empty()).then_some(self.wire_start);
+        let rx = (!self.wire_rx_chars.is_empty()).then_some(self.wire_start_rx);
+        tx.into_iter().chain(rx).min()
+    }
+
     /// Opt in to interval-paced RX-stream service. See `on_event` and the
     /// field docs on `stream_clock`; without this the model keeps waking (and
     /// pacing) once per cycle.
@@ -3571,6 +3786,13 @@ impl crate::Peripheral for Uart {
     fn attach_bus_trace(&mut self, name: &str, trace: &crate::bus::bus_trace::BusTrace) {
         self.trace = trace.clone();
         self.trace_name = name.to_string();
+    }
+
+    fn replaces_scheduled_wake(&self) -> bool {
+        // A DMA request can preempt the slower narration flush on every
+        // byte. Retire that stale generation immediately. SCI_B has an
+        // independent edge timer, and timed transfers own their scheduling.
+        self.sci_b_irq.is_none() && self.timed.is_none()
     }
 
     /// Hand the bus a single self-perpetuating WAKE event when the UART has
@@ -3892,6 +4114,35 @@ mod tests {
                 0xC0,
                 "disabling must reset timed TDR for {layout:?}"
             );
+        }
+    }
+
+    /// TXE stays set while TXEIE is toggled, so the second enable is a new
+    /// interrupt even when no service pass ran in between.
+    #[test]
+    fn timed_uart_re_enabled_interrupt_source_is_a_new_edge() {
+        use crate::network::timed_uart::TimedUartNet;
+        for (layout, cr1, ue) in [
+            (UartRegisterLayout::Stm32F1, 12, 1 << 13),
+            (UartRegisterLayout::Stm32V2, 0, 1),
+        ] {
+            let net = TimedUartNet::new();
+            let (_, port, _) = net.add_link(
+                ("a", "uart", 16_000_000),
+                ("b", "uart", 16_000_000),
+                0,
+                0,
+                7,
+            );
+            let mut uart = Uart::new_with_layout(layout);
+            uart.attach_timed_port(port).unwrap();
+            let (te, txeie) = (1 << 3, 1 << 7);
+            uart.write_u32(cr1, ue | te | txeie).unwrap();
+            assert!(uart.timed_service(1), "first enable, {layout:?}");
+            assert!(!uart.timed_service(2), "held level is no edge, {layout:?}");
+            uart.write_u32(cr1, ue | te).unwrap();
+            uart.write_u32(cr1, ue | te | txeie).unwrap();
+            assert!(uart.timed_service(3), "second enable, {layout:?}");
         }
     }
 
@@ -4435,15 +4686,71 @@ mod tests {
             sink.lock().unwrap().is_empty(),
             "the Series-1 TX offset must not transmit on a Series-2 map"
         );
-        // Series-2 TXDATA @ 0x38 transmits.
+        // Series-2 TXDATAX @ 0x38 and TXDATA @ 0x3C both transmit bits 7:0.
         uart.write(0x38, b'K').unwrap();
-        assert_eq!(sink.lock().unwrap().clone(), vec![b'K']);
+        uart.write_u32(0x3C, u32::from(b'L')).unwrap();
+        assert_eq!(sink.lock().unwrap().clone(), vec![b'K', b'L']);
         // RXDATAV (STATUS bit 7) sets while a byte is pending; RXDATA @ 0x24
         // pops it and the flag clears.
         uart.rx_buffer().lock().unwrap().push_back(b'Z');
         assert_eq!(uart.read_u32(0x18).unwrap() & (1 << 7), 1 << 7);
         assert_eq!(uart.read(0x24).unwrap(), b'Z');
         assert_eq!(uart.read_u32(0x18).unwrap() & (1 << 7), 0);
+    }
+
+    /// efr32mg24_usart.h: EN/CTRL/FRAME/CLKDIV read back masked, FRAME
+    /// resets to 0x1005, and CMD drives STATUS.RXENS/TXENS (bits 0/1).
+    #[test]
+    fn test_uart_efr32s2_config_readback_and_enable_status() {
+        let mut uart = Uart::new_with_layout(UartRegisterLayout::Efr32s2);
+        assert_eq!(uart.read_u32(0x0C).unwrap(), 0x1005, "FRAME reset");
+        uart.write_u32(0x04, 0xFFFF_FFFF).unwrap();
+        uart.write_u32(0x08, 0xFFFF_FFFF).unwrap();
+        uart.write_u32(0x0C, 0xFFFF_FFFF).unwrap();
+        uart.write_u32(0x1C, 0xFFFF_FFFF).unwrap();
+        assert_eq!(uart.read_u32(0x04).unwrap(), 0x0000_0001, "EN mask");
+        assert_eq!(uart.read_u32(0x08).unwrap(), 0xF3FF_FF7F, "CTRL mask");
+        assert_eq!(uart.read_u32(0x0C).unwrap(), 0x0000_330F, "FRAME mask");
+        assert_eq!(uart.read_u32(0x1C).unwrap(), 0x807F_FFF8, "CLKDIV mask");
+
+        assert_eq!(uart.read_u32(0x18).unwrap() & 0b11, 0, "both disabled");
+        uart.write_u32(0x14, 1 << 2).unwrap(); // TXEN
+        assert_eq!(uart.read_u32(0x18).unwrap() & 0b11, 0b10);
+        uart.write_u32(0x14, 1 << 0).unwrap(); // RXEN
+        assert_eq!(uart.read_u32(0x18).unwrap() & 0b11, 0b11);
+        uart.write_u32(0x14, (1 << 2) | (1 << 3)).unwrap(); // TXEN|TXDIS
+        assert_eq!(uart.read_u32(0x18).unwrap() & 0b11, 0b01, "disable wins");
+        assert_eq!(uart.read_u32(0x14).unwrap(), 0, "CMD is write-only");
+        assert_eq!(uart.read_u32(0x18).unwrap() & 0x2040, 0x2040, "TXBL|TXIDLE");
+    }
+
+    /// CTRL.LOOPBK with the receiver enabled returns each transmitted
+    /// character through RXDATA; without RXEN, or without LOOPBK, RX stays
+    /// empty. CMD.CLEARRX (bit 11, second byte lane) empties RX.
+    #[test]
+    fn test_uart_efr32s2_loopback_and_clearrx() {
+        let mut uart = Uart::new_with_layout(UartRegisterLayout::Efr32s2);
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        uart.set_sink(Some(sink.clone()), false);
+
+        uart.write_u32(0x08, 1 << 1).unwrap(); // LOOPBK, receiver disabled
+        uart.write_u32(0x3C, u32::from(b'a')).unwrap();
+        assert_eq!(uart.read_u32(0x18).unwrap() & (1 << 7), 0);
+
+        uart.write_u32(0x14, 1 << 0).unwrap(); // RXEN
+        uart.write_u32(0x3C, u32::from(b'b')).unwrap();
+        assert_eq!(uart.read_u32(0x18).unwrap() & (1 << 7), 1 << 7, "RXDATAV");
+        assert_eq!(uart.read_u32(0x24).unwrap() & 0xFF, u32::from(b'b'));
+        assert_eq!(uart.read_u32(0x18).unwrap() & (1 << 7), 0);
+
+        uart.write_u32(0x38, u32::from(b'c')).unwrap();
+        uart.write_u32(0x14, 1 << 11).unwrap(); // CLEARRX
+        assert_eq!(uart.read_u32(0x18).unwrap() & (1 << 7), 0, "CLEARRX");
+
+        uart.write_u32(0x08, 0).unwrap(); // LOOPBK off
+        uart.write_u32(0x3C, u32::from(b'd')).unwrap();
+        assert_eq!(uart.read_u32(0x18).unwrap() & (1 << 7), 0);
+        assert_eq!(sink.lock().unwrap().clone(), b"abcd".to_vec(), "TX pin");
     }
 
     /// Empty-flag families (PL011 FR.RXFE, Cadence SR.RxEMPTY, OpenTitan

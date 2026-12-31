@@ -32,6 +32,28 @@ use std::sync::{Arc, Mutex};
 /// S3's simulated wall clock ran exactly three times too fast.
 pub const ESP32S3_CPU_CLOCK_HZ: u32 = 240_000_000;
 
+/// APB clock of the ESP32-S3 model, in Hz.
+///
+/// Matches `timer_group::APB_CLOCK_HZ` (80 MHz). Both TIMG0/TIMG1
+/// (`cpu_clock_hz / 80 MHz` integer ratio) and SYSTIMER (16 MHz counter,
+/// an exact divisor of 80 MHz) stay in exact lockstep with `bus.cpu_hz`
+/// when `cpu_clock_hz` is a positive multiple of 80 MHz (80 / 160 / 240 MHz
+/// on real ESP32-S3 silicon).
+pub const ESP32S3_APB_CLOCK_HZ: u32 = 80_000_000;
+
+/// Validate a CPU clock override for ESP32-S3 (positive multiple of 80 MHz,
+/// `<= u32::MAX`) so SYSTIMER, TIMG0/TIMG1, and `bus.cpu_hz` stay aligned.
+pub fn validate_esp32s3_cpu_hz(hz: u64) -> anyhow::Result<u32> {
+    let apb = u64::from(ESP32S3_APB_CLOCK_HZ);
+    if hz < apb || hz > u64::from(u32::MAX) || hz % apb != 0 {
+        anyhow::bail!(
+            "unsupported ESP32-S3 cpu_hz {hz} Hz: must be a positive multiple of {apb} Hz (<= {} Hz) so SYSTIMER, TIMG0/TIMG1, and bus clocks stay aligned",
+            u32::MAX
+        );
+    }
+    Ok(hz as u32)
+}
+
 #[derive(Debug, Clone)]
 pub struct Esp32s3Opts {
     pub iram_size: u32,
@@ -111,14 +133,119 @@ impl Esp32s3Opts {
     /// (see `ChipDescriptor::cpu_hz`); that is not a clock, so it falls back to
     /// [`ESP32S3_CPU_CLOCK_HZ`] rather than dividing by zero downstream.
     pub fn for_chip(chip: &labwired_config::ChipDescriptor) -> Self {
-        let cpu_clock_hz = u32::try_from(chip.cpu_hz)
-            .ok()
-            .filter(|hz| *hz > 0)
-            .unwrap_or(ESP32S3_CPU_CLOCK_HZ);
+        let cpu_clock_hz = validate_esp32s3_cpu_hz(chip.cpu_hz).unwrap_or(ESP32S3_CPU_CLOCK_HZ);
         Self {
             cpu_clock_hz,
             ..Self::default()
         }
+    }
+
+    /// Apply a system manifest's `cpu_hz:` override, when within the supported
+    /// ESP32-S3 range (positive multiple of [`ESP32S3_APB_CLOCK_HZ`], `<= u32::MAX`).
+    ///
+    /// Mirrors [`crate::bus::SystemBus::from_config`], where `manifest.cpu_hz`
+    /// beats `chip.cpu_hz`, so the SYSTIMER, TIMG0/TIMG1, and `bus.cpu_hz`
+    /// stay in lockstep on boards that run slower than the chip's nominal
+    /// rating. Out-of-range or non-multiple values are left unapplied here and
+    /// rejected fail-closed by [`crate::system::xtensa::attach_esp32_external_devices`].
+    pub fn with_manifest_cpu_hz(mut self, manifest: &labwired_config::SystemManifest) -> Self {
+        if let Some(hz) = manifest
+            .cpu_hz
+            .and_then(|hz| validate_esp32s3_cpu_hz(hz).ok())
+        {
+            self.cpu_clock_hz = hz;
+        }
+        self
+    }
+
+    /// Resolved valid core clock used for `bus.cpu_hz`, SYSTIMER, and TIMG0/TIMG1.
+    pub fn resolved_cpu_clock_hz(&self) -> u32 {
+        validate_esp32s3_cpu_hz(u64::from(self.cpu_clock_hz)).unwrap_or(ESP32S3_CPU_CLOCK_HZ)
+    }
+
+    /// Fallible counterpart to [`Self::for_chip`] that rejects unsupported
+    /// non-zero `chip.cpu_hz` values instead of silently substituting 240 MHz,
+    /// while still falling back to [`ESP32S3_CPU_CLOCK_HZ`] when `chip.cpu_hz == 0`
+    /// (legacy descriptor without a declared clock).
+    pub fn try_for_chip(chip: &labwired_config::ChipDescriptor) -> anyhow::Result<Self> {
+        let cpu_clock_hz = if chip.cpu_hz == 0 {
+            ESP32S3_CPU_CLOCK_HZ
+        } else {
+            validate_esp32s3_cpu_hz(chip.cpu_hz)?
+        };
+        Ok(Self {
+            cpu_clock_hz,
+            ..Self::default()
+        })
+    }
+
+    /// Fallible counterpart to [`Self::for_system`]: resolves `manifest.cpu_hz`
+    /// → `chip.cpu_hz` → [`ESP32S3_CPU_CLOCK_HZ`] and rejects unsupported
+    /// non-zero clocks fail-closed.
+    pub fn try_for_system(
+        chip: &labwired_config::ChipDescriptor,
+        manifest: &labwired_config::SystemManifest,
+    ) -> anyhow::Result<Self> {
+        Self::default().try_with_system(Some(chip), manifest)
+    }
+
+    /// Apply module settings after selecting the boot path's default flash capacity.
+    /// Legacy ELF and ROM callers deliberately use different defaults.
+    pub fn try_with_system(
+        mut self,
+        chip: Option<&labwired_config::ChipDescriptor>,
+        manifest: &labwired_config::SystemManifest,
+    ) -> anyhow::Result<Self> {
+        if let Some(hz) = manifest
+            .cpu_hz
+            .or_else(|| chip.map(|c| c.cpu_hz).filter(|&hz| hz != 0))
+        {
+            self.cpu_clock_hz = validate_esp32s3_cpu_hz(hz)?;
+        }
+        self.apply_memory_overrides(manifest)?;
+        Ok(self)
+    }
+
+    fn apply_memory_overrides(
+        &mut self,
+        manifest: &labwired_config::SystemManifest,
+    ) -> anyhow::Result<()> {
+        if let Some(size) = manifest.memory_overrides.get("flash_size") {
+            let bytes = labwired_config::parse_size(size)?;
+            // RDID has a 4 MiB floor and XIP windows span 32 MiB.
+            anyhow::ensure!(
+                bytes.is_power_of_two() && (4 << 20..=32 << 20).contains(&bytes),
+                "unsupported ESP32-S3 flash_size: {size}"
+            );
+            if let Some(image) = &self.flash_image {
+                anyhow::ensure!(
+                    image.len() <= bytes as usize,
+                    "image exceeds flash_size: {size}"
+                );
+            }
+            self.flash_size = bytes as u32;
+        }
+        if let Some(size) = manifest.memory_overrides.get("psram_size") {
+            let bytes = labwired_config::parse_size(size)?;
+            anyhow::ensure!(
+                bytes == 0
+                    || bytes == crate::peripherals::esp32s3::psram_opi::PSRAM_SIZE_BYTES as u64,
+                "unsupported ESP32-S3 psram_size: {size}"
+            );
+            self.psram_size = bytes as u32;
+        }
+        Ok(())
+    }
+
+    /// Defaults with the core clock resolved from `manifest.cpu_hz` →
+    /// `chip.cpu_hz` → [`ESP32S3_CPU_CLOCK_HZ`].
+    pub fn for_system(
+        chip: &labwired_config::ChipDescriptor,
+        manifest: &labwired_config::SystemManifest,
+    ) -> Self {
+        let mut opts = Self::for_chip(chip).with_manifest_cpu_hz(manifest);
+        let _ = opts.apply_memory_overrides(manifest);
+        opts
     }
 }
 
@@ -348,7 +475,7 @@ fn configure_esp32s3_memmap(bus: &mut SystemBus, opts: &Esp32s3Opts) -> Esp32s3M
         (shared_flash_backing.clone(), shared_flash_backing.clone())
     } else {
         // Fast-boot: legacy per-window static identity mapping over separate
-        // 4 MiB backings (see Esp32s3Wiring docs).
+        // backings of the configured size (see Esp32s3Wiring docs).
         let icache_backing = Arc::new(Mutex::new(vec![0u8; opts.flash_size as usize]));
         let dcache_backing = Arc::new(Mutex::new(vec![0u8; opts.flash_size as usize]));
         let mut icache = FlashXipPeripheral::new_shared(icache_backing.clone(), 0x4200_0000);
@@ -469,6 +596,13 @@ pub fn configure_xtensa_esp32s3(bus: &mut SystemBus, opts: &Esp32s3Opts) -> Esp3
     // single-bit reads of a synthetic peripheral byte instead of going
     // through our FlashXipPeripheral. ESP32-S3 has no bit-band hardware.
     bus.bit_band_enabled = false;
+    // Programmatic S3 builders construct `SystemBus::new()` instead of
+    // `SystemBus::from_config`, so publish the resolved core clock on the bus
+    // before registering peripherals or attaching external devices. Without
+    // this, `bus.cpu_hz` stays `0` and every self-timed external device
+    // (`param_cpu_hz`, LED strips, servos, motors) falls back to its legacy
+    // default (e.g. 80 MHz instead of 240 MHz — a 3x timing error).
+    bus.cpu_hz = u64::from(opts.resolved_cpu_clock_hz());
 
     let Esp32s3MemMap {
         boot_mode,
@@ -732,12 +866,13 @@ pub(crate) fn register_esp32s3_peripherals(bus: &mut SystemBus, opts: &Esp32s3Op
         }
         let mut config: HashMap<String, serde_yaml::Value> = HashMap::new();
         match id {
-            // systimer ticks at the configured CPU clock (not the timer-group's
-            // fixed 240 MHz), so thread opts.cpu_clock_hz through as config.
-            "systimer" => {
+            // systimer and both timer groups derive their tick dividers from
+            // the configured CPU clock, so thread opts.resolved_cpu_clock_hz()
+            // through to all three.
+            "systimer" | "timg0_s3" | "timg1_s3" => {
                 config.insert(
                     "cpu_clock_hz".to_string(),
-                    serde_yaml::Value::Number((opts.cpu_clock_hz as u64).into()),
+                    serde_yaml::Value::Number(u64::from(opts.resolved_cpu_clock_hz()).into()),
                 );
             }
             // uart0 echoes TX to the host console; uart1/2 are capture-only.
@@ -776,10 +911,9 @@ pub(crate) fn register_esp32s3_peripherals(bus: &mut SystemBus, opts: &Esp32s3Op
     // ⚠️ This call was MISSING, and the S3 waveform gate did not notice because
     // it builds its own bus and calls the wiring by hand. So the narration was
     // green in test and dark on every real S3 lab — the "verified ≠ deployed"
-    // hole, in the one place it is hardest to see. `from_config` calls it too,
-    // but that path finds no `Esp32s3Gpio` either, because esp32s3.yaml still
-    // declares `gpio` as `type: "declarative"` rather than the `esp32s3_gpio`
-    // factory type; this programmatic path is what real S3 labs are built from.
+    // hole, in the one place it is hardest to see. `from_config` calls it too
+    // (the S3 chip YAMLs declare `gpio` as `esp32s3_gpio`); this programmatic
+    // path is what real S3 labs are built from.
     //
     // Must come AFTER both the gpio and i2c0 registrations above: pad_lines_arc
     // CREATES the wire cell, and a controller owning a cell no route reaches
@@ -788,12 +922,11 @@ pub(crate) fn register_esp32s3_peripherals(bus: &mut SystemBus, opts: &Esp32s3Op
     // Same for GP-SPI2 (SCK/MOSI/CS, matrix signals 101/103/110) and each
     // UART's TX (12/15/18).
     //
-    // ⚠️ These calls live HERE, not only in `from_config`, for the reason the
-    // I²C comment above records: `esp32s3.yaml` is an address-map stub — `uart0`
-    // is the vendor-neutral `uart` type, `gpio` is `declarative`, and there is no
-    // `spi2` entry at all — so `from_config` finds no S3 model to route and this
-    // programmatic builder is what every real S3 lab is built from. Gating on
-    // `from_config` alone would be green in test and dark in production.
+    // ⚠️ These calls live HERE, not only in `from_config`, because this builder
+    // is what process labs and the host-owned S3 flows construct; `from_config`
+    // is a second entry point, not the only one. The chip YAMLs declare
+    // `esp32s3_uart` as well, so both paths publish the same TX wire, but a gate
+    // that probed only `from_config` would leave this path uncovered.
     bus.wire_esp32s3_spi_pads();
     bus.wire_esp32s3_uart_pads();
     bus.wire_esp32s3_ledc_pads();

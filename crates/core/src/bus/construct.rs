@@ -69,6 +69,7 @@ impl SystemBus {
                     clock_gate: None,
                 },
             ],
+            lab_nrf_air: None,
             debug_schemas: std::collections::BTreeMap::new(),
             nvic: None,
             observers: Vec::new(),
@@ -80,6 +81,7 @@ impl SystemBus {
             riscv_clint: None,
             riscv_plic: None,
             riscv_pfic: false,
+            c6_flash_size: None,
             native_code_identity: next_native_code_identity(),
             bit_band_enabled: true,
             armv6m: false,
@@ -94,6 +96,7 @@ impl SystemBus {
             rtc_io_link: None,
             pad_claim_links: Default::default(),
             pin_port_ids: Vec::new(),
+            shared_pads: Default::default(),
             rcc_idx: None,
             clock_gating_bypass: false,
             fault_unclocked: std::collections::HashMap::new(),
@@ -138,6 +141,8 @@ impl SystemBus {
             mem_aliases: Vec::new(),
             resident_tick_interval_override: None,
             gpio_devices: Vec::new(),
+            gpio_devices_borrowed: false,
+            physical_pad_watchers_dirty: false,
             device_pin_pads: Vec::new(),
             device_output_observers: Vec::new(),
             device_open_drain_nets: Default::default(),
@@ -146,6 +151,7 @@ impl SystemBus {
             live_numeric: None,
             ina219_senses: Vec::new(),
             motor_cycle_anchor: 0,
+            servo_sample_due: u64::MAX,
             external_mechanical_frontier: None,
             external_mechanical_inputs: Vec::new(),
             analog_inputs: Vec::new(),
@@ -163,6 +169,7 @@ impl SystemBus {
             esp32c3_pms_armed: false,
             flash_models_ops: false,
             gpio_edge_observers: false,
+            sole_gpio_edge_observer: None,
             timer_capture_wired: false,
             wire_inputs_live: false,
             pad_watch_live: false,
@@ -206,6 +213,7 @@ impl SystemBus {
             ram: LinearMemory::new(0, 0),
             extra_mem: Vec::new(),
             peripherals: Vec::new(),
+            lab_nrf_air: None,
             debug_schemas: std::collections::BTreeMap::new(),
             nvic: None,
             observers: Vec::new(),
@@ -215,6 +223,7 @@ impl SystemBus {
             riscv_clint: None,
             riscv_plic: None,
             riscv_pfic: false,
+            c6_flash_size: None,
             native_code_identity: next_native_code_identity(),
             bit_band_enabled: false,
             armv6m: false,
@@ -229,6 +238,7 @@ impl SystemBus {
             rtc_io_link: None,
             pad_claim_links: Default::default(),
             pin_port_ids: Vec::new(),
+            shared_pads: Default::default(),
             rcc_idx: None,
             clock_gating_bypass: false,
             fault_unclocked: std::collections::HashMap::new(),
@@ -273,6 +283,8 @@ impl SystemBus {
             mem_aliases: Vec::new(),
             resident_tick_interval_override: None,
             gpio_devices: Vec::new(),
+            gpio_devices_borrowed: false,
+            physical_pad_watchers_dirty: false,
             device_pin_pads: Vec::new(),
             device_output_observers: Vec::new(),
             device_open_drain_nets: Default::default(),
@@ -281,6 +293,7 @@ impl SystemBus {
             live_numeric: None,
             ina219_senses: Vec::new(),
             motor_cycle_anchor: 0,
+            servo_sample_due: u64::MAX,
             external_mechanical_frontier: None,
             external_mechanical_inputs: Vec::new(),
             analog_inputs: Vec::new(),
@@ -298,6 +311,7 @@ impl SystemBus {
             esp32c3_pms_armed: false,
             flash_models_ops: false,
             gpio_edge_observers: false,
+            sole_gpio_edge_observer: None,
             timer_capture_wired: false,
             wire_inputs_live: false,
             pad_watch_live: false,
@@ -584,8 +598,10 @@ impl SystemBus {
     fn try_set_esp32_uart_sink(
         any: &mut dyn std::any::Any,
         sink: Option<Arc<Mutex<Vec<u8>>>>,
+        echo_stdout: bool,
     ) -> bool {
         if let Some(uart) = any.downcast_mut::<crate::peripherals::esp32::uart::Esp32Uart>() {
+            uart.set_console_echo(echo_stdout);
             uart.set_sink(sink);
             return true;
         }
@@ -640,8 +656,8 @@ impl SystemBus {
                 uart.set_sink(Some(sink.clone()), echo_stdout);
                 continue;
             }
-            // Real ESP32-classic UART (echo is fixed at construction time).
-            if Self::try_set_esp32_uart_sink(any, Some(sink.clone())) {
+            // Classic ESP32 and ESP8266 UART.
+            if Self::try_set_esp32_uart_sink(any, Some(sink.clone()), echo_stdout) {
                 continue;
             }
             // nRF52 UARTE console (EasyDMA): captured/echoed the same way.
@@ -994,6 +1010,72 @@ impl SystemBus {
         }
     }
 
+    /// Attach the run's console capture by the rule the single-chip
+    /// `labwired test` run applies for `path`. The CLI and a world node both
+    /// call this, so a node captures exactly what the same firmware captures
+    /// alone. Returns the fallbacks taken, for the caller to log.
+    ///
+    /// * [`ConsoleBootPath::Elf`]: the declared UART (else every UART), plus
+    ///   Arduino USB-CDC `Serial` on USB-Serial-JTAG; undeclared folds UART0
+    ///   and USB-Serial-JTAG through one merge so ROM-mirrored text prints once.
+    /// * [`ConsoleBootPath::RomBoot`]: a declared UART stays UART-only (a
+    ///   bridge-chip board must not mix CDC in); USB-Serial-JTAG is tapped when
+    ///   declared, and merged with UART0 when undeclared.
+    ///
+    /// [`ConsoleBootPath::Elf`]: crate::console::ConsoleBootPath::Elf
+    /// [`ConsoleBootPath::RomBoot`]: crate::console::ConsoleBootPath::RomBoot
+    pub fn attach_run_console(
+        &mut self,
+        console: &crate::console::HostConsole,
+        path: crate::console::ConsoleBootPath,
+        sink: Arc<Mutex<Vec<u8>>>,
+        echo_stdout: bool,
+    ) -> Vec<String> {
+        use crate::console::{ConsoleBootPath, HostConsole, USB_SERIAL_JTAG};
+        let mut notes = Vec::new();
+        let named_or_all = |bus: &mut Self, name: &str, notes: &mut Vec<String>| {
+            if !bus.attach_uart_tx_sink_named(name, sink.clone(), echo_stdout) {
+                notes.push(format!(
+                    "debug_uart '{name}' did not resolve to a UART peripheral; falling back to all UARTs"
+                ));
+                bus.attach_uart_tx_sink(sink.clone(), echo_stdout);
+            }
+        };
+        let undeclared = matches!(console, HostConsole::Undeclared);
+        match path {
+            ConsoleBootPath::Elf => {
+                match console {
+                    HostConsole::Undeclared => self.attach_uart_tx_sink(sink.clone(), echo_stdout),
+                    named => named_or_all(self, named.label(), &mut notes),
+                }
+                let merged = undeclared && self.attach_merged_esp_console(sink.clone());
+                if !merged {
+                    self.attach_usb_serial_jtag_sink_echo(sink, echo_stdout);
+                }
+            }
+            ConsoleBootPath::RomBoot => {
+                match console {
+                    HostConsole::UsbSerialJtag => {}
+                    HostConsole::Uart(name) => named_or_all(self, name, &mut notes),
+                    HostConsole::Undeclared => self.attach_uart_tx_sink(sink.clone(), echo_stdout),
+                }
+                let merged = undeclared && self.attach_merged_esp_console(sink.clone());
+                let usj = matches!(console, HostConsole::UsbSerialJtag);
+                let tapped = (usj || undeclared)
+                    && !merged
+                    && self.attach_usb_serial_jtag_sink(sink.clone());
+                if usj && !tapped {
+                    notes.push(format!(
+                        "debug_uart '{USB_SERIAL_JTAG}' was declared but this machine has no \
+                         USB-Serial-JTAG block; falling back to all UARTs"
+                    ));
+                    self.attach_uart_tx_sink(sink, echo_stdout);
+                }
+            }
+        }
+        notes
+    }
+
     /// Fold UART0 and the USB-Serial-JTAG block into ONE console stream in
     /// `sink`, writing the bytes the ESP mask ROM mirrors onto both consoles
     /// once (see [`crate::console::ConsoleMerge`]). For run paths that show
@@ -1007,6 +1089,13 @@ impl SystemBus {
         ) else {
             return false;
         };
+        // A linked UART0 carries protocol octets: merging it would put them in
+        // the console and could suppress matching USB console bytes. Refuse
+        // before touching either block, so the caller taps USB-Serial-JTAG
+        // alone.
+        if self.hosts_link_peer(uart0) {
+            return false;
+        }
         let merge = ConsoleMerge::new(sink);
         // USB-Serial-JTAG first: if it cannot merge, UART0 is left untouched.
         self.peripherals[jtag]
@@ -1015,6 +1104,16 @@ impl SystemBus {
             && self.peripherals[uart0]
                 .dev
                 .set_console_merge(merge, MERGE_UART0)
+    }
+
+    /// True when peripheral `idx` is a UART hosting an inter-chip link (a
+    /// protocol peer). Every console-capture path asks here, so none of them
+    /// can put link octets into a console.
+    fn hosts_link_peer(&mut self, idx: usize) -> bool {
+        self.peripherals[idx]
+            .dev
+            .as_uart_stream_host()
+            .is_some_and(|u| u.hosts_protocol_peer())
     }
 
     /// Route the ESP32-C3/S3 USB-Serial-JTAG block's TX into `sink`.
@@ -1076,7 +1175,7 @@ impl SystemBus {
                 any.downcast_mut::<crate::peripherals::imxrt::lpuart::ImxrtLpuart>()
             {
                 uart.set_sink(None, false);
-            } else if Self::try_set_esp32_uart_sink(any, None) {
+            } else if Self::try_set_esp32_uart_sink(any, None, false) {
                 // YAML `type: esp32_uart` installs this model (classic ESP32).
             } else if let Some(uart) = any.downcast_mut::<crate::peripherals::esp_uart::EspUart>() {
                 uart.set_sink(None);
@@ -1092,6 +1191,16 @@ impl SystemBus {
         // (and the chip yaml) call it `uart0`. Without the alias, the S3 flash
         // boot path refused `debug_uart: uart0` although the UART is there.
         let index = self.uart_index_by_name(name);
+        // A UART hosting an inter-chip link carries protocol octets, not
+        // console text, even when the board names it as its console. The name
+        // resolved, so report it as found and capture nothing; the
+        // concrete-model arms below would otherwise re-attach the sink.
+        if index.is_some_and(|i| self.hosts_link_peer(i)) {
+            tracing::warn!(
+                "debug_uart '{name}' hosts an inter-chip link; its bytes stay off the console"
+            );
+            return true;
+        }
         if let Some(p) = index.map(|i| &mut self.peripherals[i]) {
             if p.dev.as_uart_stream_host().is_some_and(|u| {
                 !u.hosts_protocol_peer() && u.attach_console_sink(Some(sink.clone()), echo_stdout)
@@ -1119,7 +1228,7 @@ impl SystemBus {
             // whose YAML overlay replaced programmatic UART0 with Esp32Uart
             // was reported as "no such UART". Shared helper so this arm does
             // not add a second `downcast_mut` token.
-            if Self::try_set_esp32_uart_sink(any, Some(sink.clone())) {
+            if Self::try_set_esp32_uart_sink(any, Some(sink.clone()), echo_stdout) {
                 return true;
             }
             if let Some(uart) = any.downcast_mut::<crate::peripherals::esp_uart::EspUart>() {
@@ -1227,11 +1336,13 @@ impl SystemBus {
         Ok(delivered)
     }
 
-    /// Reconcile legacy RXDRDY after a host has filled shared nRF52 RX queues.
-    /// No guest register access or periodic polling is needed to wake the IRQ.
-    pub fn reconcile_nrf52_uart_rx(&self) {
+    /// Reconcile queue-fed RX interrupt levels after a host has filled shared
+    /// UART RX queues. No guest register access or polling is needed to wake
+    /// the IRQ.
+    pub fn reconcile_rx_irq_levels(&self) {
         for (index, peripheral) in self.peripherals.iter().enumerate() {
-            if peripheral.dev.host_uart_rx_affects_irq() {
+            if peripheral.dev.host_uart_rx_affects_irq() || peripheral.dev.reads_can_deassert_irq()
+            {
                 self.reconcile_irq_levels_after_write(index);
             }
         }
@@ -1390,7 +1501,10 @@ impl SystemBus {
     pub fn atomic_alias_redirect(&self, addr: u64) -> Option<(u64, AtomicAliasOp)> {
         const PERIPHERAL_WINDOW: std::ops::Range<u64> = 0x4000_0000..0x5050_0000;
         const XIP_SSI_WINDOW: std::ops::Range<u64> = 0x1800_0000..0x1800_4000;
-        if !PERIPHERAL_WINDOW.contains(&addr) && !XIP_SSI_WINDOW.contains(&addr) {
+        // Series-2 radio blocks have the same SET/CLR/TGL layout in both views.
+        let radio = matches!(self.atomic_register_aliases, AtomicAliasFlavour::Efr32s2)
+            && matches!(addr, 0xa800_4000..=0xa802_3fff | 0xb800_4000..=0xb802_3fff | 0xaa00_0000..=0xaa00_3fff | 0xba00_0000..=0xba00_3fff);
+        if !radio && !PERIPHERAL_WINDOW.contains(&addr) && !XIP_SSI_WINDOW.contains(&addr) {
             return None;
         }
         let op = self
@@ -1405,10 +1519,13 @@ impl SystemBus {
     /// candidate vector table (flash base vs. post-stage-2 offset) is the real
     /// one, so a second-stage bootloader (RP2040 boot2) can be skipped.
     pub fn vector_pair_valid(&self, addr: u64) -> bool {
-        let (Some(sp), Some(pc)) = (
-            self.read_u32(addr).ok(),
-            self.read_u32(addr.wrapping_add(4)).ok(),
-        ) else {
+        // A probe: a missing table is an answer, not a fidelity gap.
+        let (Some(sp), Some(pc)) = crate::fidelity::unrecorded(|| {
+            (
+                self.read_u32(addr).ok(),
+                self.read_u32(addr.wrapping_add(4)).ok(),
+            )
+        }) else {
             return false;
         };
         let pc = pc & !1; // strip the Thumb bit

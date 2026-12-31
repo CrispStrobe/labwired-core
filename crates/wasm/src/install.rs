@@ -290,11 +290,6 @@ impl WasmSimulator {
             labwired_core::boot::esp_partition_table::seed_rom_flashchip(&mut machine.bus, addr);
         }
         push_named(&mut thunks, "esp_chip_info", rom_thunks::esp_chip_info_stub);
-        push_named(
-            &mut thunks,
-            "__getreent",
-            rom_thunks::getreent_dram_fake_ptr,
-        );
         // esp_timer_impl_get_counter_reg is NOT thunked: TIMG0 models the LACT
         // timer it reads. The thunk it replaces returned 32 bits through a2 and
         // left a3 — the HIGH word — undefined, and `esp_timer_get_time` computes
@@ -404,6 +399,7 @@ impl WasmSimulator {
         machine
             .apply_runtime_snapshot(&snap)
             .map_err(|e| JsValue::from_str(&format!("snapshot apply: {e}")))?;
+        self.firmware_exit_code = None;
         Ok(())
     }
 
@@ -413,6 +409,11 @@ impl WasmSimulator {
     /// `WasmSimulator` with the same firmware + bus topology.
     #[wasm_bindgen]
     pub fn take_runtime_snapshot(&self) -> Result<Vec<u8>, JsValue> {
+        if self.firmware_exit_code.is_some() {
+            return Err(JsValue::from_str(
+                "binary runtime snapshots cannot represent firmware exit",
+            ));
+        }
         if let Some(reason) = self.runtime_snapshot_refusal() {
             return Err(JsValue::from_str(reason));
         }

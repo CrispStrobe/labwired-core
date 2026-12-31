@@ -147,6 +147,40 @@ def test_cortex_m_perf_suites_run_on_prs_and_fail_on_any_red_suite():
     assert "|| true" not in run and "continue-on-error" not in job
 
 
+def test_cortex_m_pr_and_direct_entry_points_collect_each_control_once(monkeypatch):
+    import runpy
+    import types
+    import unittest
+
+    def identities(suite):
+        for case in suite:
+            if isinstance(case, unittest.TestSuite):
+                yield from identities(case)
+            else:
+                yield case.id().split(".", 1)[1]
+
+    job = core_workflow_jobs()["pr-cortex-m-perf-suites"]
+    run = next(step["run"] for step in job["steps"] if "-m unittest" in step.get("run", ""))
+    command = next(line.split() for line in run.splitlines() if "-m unittest" in line)
+    modules = [word for word in command if word.startswith("test_")]
+    loader = unittest.TestLoader()
+    pr = list(identities(loader.loadTestsFromNames(modules)))
+
+    # Collect the direct Core Identity invocation without executing its cases.
+    calls = []
+    monkeypatch.setattr(unittest, "main", lambda: calls.append(True))
+    script = Path(__file__).with_name("test_cortex_m_perf_evidence.py")
+    namespace = runpy.run_path(str(script), run_name="__main__")
+    direct = list(identities(loader.loadTestsFromModule(types.SimpleNamespace(**namespace))))
+    assert calls == [True]
+    assert not loader.errors
+    assert {name.split(".")[0] for name in pr} >= {
+        "PerformanceControls", "CollectorOwnershipControls", "DiagnosticsControls", "RawProfileControls"
+    }
+    assert len(pr) == len(set(pr))
+    assert sorted(pr) == sorted(direct)
+
+
 def test_ci_scripts_also_run_on_python_313_with_the_same_files():
     jobs = core_workflow_jobs()
     leg = jobs["pr-ci-scripts-py313"]
@@ -163,8 +197,44 @@ def test_ci_scripts_also_run_on_python_313_with_the_same_files():
                 if step.get("name") == "Perf gate — every chip covered or waived")
     mine = next(step["run"] for step in leg["steps"] if step.get("name") == "CI-script tests on Python 3.13")
     # Same test files and commands as the 3.12 gate, so the legs cannot drift.
+    assert "test_prepare_rv1103_modules.py" in files(gate)
     assert files(gate) and files(gate) == files(mine)
     assert "|| true" not in mine and "continue-on-error" not in leg
+
+
+@pytest.mark.parametrize("job, changed, expected", [
+    ("pr-ci-scripts-py313", "scripts/prepare-rv1103-modules.py", "run=true"),
+    ("pr-ci-scripts-py313", "validation/test_registry_dir.py", "run=true"),
+    ("pr-ci-scripts-py313", "examples/nrf52840-secure-boot-lab/test_make_packages.py", "run=true"),
+    ("pr-ci-scripts-py313", "docs/README.md", "run=false"),
+    ("pr-cortex-m-perf-suites", "scripts/perf/board_perf.py", "run=true"),
+    ("pr-cortex-m-perf-suites", "docs/README.md", "run=false"),
+    ("lab-smoke-from-source", "crates/core/src/lib.rs", "run=true"),
+    ("lab-smoke-from-source", "docs/README.md", "run=false"),
+    ("xiao-source-guest", "examples/stm32l475vet6-smoke/io-smoke.yaml", "run=true"),
+    ("xiao-source-guest", "docs/README.md", "run=false"),
+])
+def test_scope_handles_large_diffs_and_git_failure(tmp_path, job, changed, expected):
+    steps = core_workflow_jobs()[job]["steps"]
+    scope = next(step["run"] for step in steps if step.get("id") == "scope")
+    output = tmp_path / "output"
+    # Match the first line with more than a pipe buffer still to write.
+    fake_git = """
+    git() {
+        if [ "$BASE" = missing ]; then return 42; fi
+        printf '%s\\n' "$CHANGED"
+        printf 'docs/page-%06d.md\\n' {1..20000}
+    }
+    """
+    cmd = ["bash", "-eo", "pipefail", "-c", fake_git + scope]
+    env = dict(os.environ, GITHUB_OUTPUT=str(output), CHANGED=changed,
+               EVENT="pull_request", BASE="base", BASE_SHA="base")
+    subprocess.run(cmd, env=env, check=True, capture_output=True)
+    assert output.read_text().splitlines() == [expected]
+    output.unlink()
+    result = subprocess.run(cmd, env=dict(env, BASE="missing", BASE_SHA="missing"), capture_output=True)
+    assert result.returncode == 42
+    assert not output.exists()
 
 
 def test_workspace_cross_compiler_does_not_pull_unused_cxx_archives():
@@ -459,7 +529,9 @@ with open(os.environ["FAKE_LIST_CALLS"], "a") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\n")
 count = int(os.environ["FAKE_IGNORED"] if "--ignored" in sys.argv else os.environ["FAKE_DECLARED"])
 for index in range(count):
-    print(f"fixture_{index}: test")
+    name = f"fixture_{index}"
+    if "--exact" not in sys.argv or name in sys.argv:
+        print(f"{name}: test")
 ''')
     exe.chmod(0o700)
     cargo = bin_dir / "cargo"
@@ -531,6 +603,21 @@ def test_nonvacuous_success_preserves_enumeration_roster_and_final_argv(nonvacuo
     assert result.stderr == "original cargo stderr\n"
 
 
+def test_nonvacuous_exact_filter_rejects_a_prefix_only_match(nonvacuous_fixture):
+    result, calls, lists, _, _ = nonvacuous_fixture(harness=("--exact", "fixture_0_missing"))
+    assert result.returncode == 1
+    assert len(calls) == 1
+    assert all("--exact" in args for args in lists)
+    assert "contain ZERO tests" in result.stderr
+
+
+def test_nonvacuous_exact_filter_accepts_the_named_test(nonvacuous_fixture):
+    result, calls, _, _, _ = nonvacuous_fixture(harness=("--exact", "fixture_0"))
+    assert result.returncode == 0
+    assert len(calls) == 2
+    assert "1 declared, 1 executed" in result.stdout
+
+
 @pytest.mark.parametrize("declared,ignored,phrase", [(0, 0, "contain ZERO tests"), (2, 2, "EXECUTE NONE")])
 def test_nonvacuous_empty_and_allignored_still_reject_before_execution(nonvacuous_fixture, declared, ignored, phrase):
     result, calls, lists, artifacts, _ = nonvacuous_fixture(declared=declared, ignored=ignored)
@@ -592,3 +679,96 @@ def test_nonvacuous_original_internal_compiler_error_is_also_retained(nonvacuous
     result, calls, lists, artifacts, _ = nonvacuous_fixture(messages=messages, compile_status=101)
     assert result.returncode == 101 and result.stderr == "original cargo stderr\n" + rendered
     assert len(calls) == 1 and lists == [] and artifacts == []
+
+
+def test_expensive_pr_workers_wait_for_source_gate():
+    jobs = core_workflow_jobs()
+    for worker in ("pr-default-members-lib", "pr-core-feature-off-tests",
+                   "pr-workspace-tests", "pr-scheduler-observable", "xiao-source-guest"):
+        assert jobs[worker]["needs"] == "pr-gate"
+        assert "always()" not in jobs[worker]["if"]
+    for aggregate in ("pr-core-feature-off", "pr-workspace-tests-aggregate"):
+        assert "always()" in jobs[aggregate]["if"]
+
+
+def test_owned_sync_runs_workspace_and_aggregate_together():
+    jobs = core_workflow_jobs()
+    shards = " ".join(jobs["pr-workspace-tests"]["if"].split())
+    verdict = " ".join(jobs["pr-workspace-tests-aggregate"]["if"].split())
+    assert verdict == f"always() && ({shards})"
+    assert "github.repository == 'CrispStrobe/labwired-core'" in shards
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in shards
+    assert "!github.event.pull_request.draft" in shards
+    for prefix in ("merge/upstream-", "up/"):
+        assert f"startsWith(github.head_ref, '{prefix}')" in shards
+    for label in ("ci:full", "ci:workspace"):
+        assert f"contains(github.event.pull_request.labels.*.name, '{label}')" in shards
+        assert f"github.event.label.name == '{label}'" in shards
+    assert "github.event.action != 'labeled'" in shards
+    assert "github.event_name == 'workflow_dispatch' && inputs.run_workspace_shards == true" in shards
+
+
+def test_fork_events_preserve_checks_without_inherited_timers():
+    directory = Path(__file__).resolve().parents[2] / ".github/workflows"
+    for path in directory.iterdir():
+        if path.suffix not in {".yaml", ".yml"}:
+            continue
+        workflow = yaml.safe_load(path.read_text())
+        # PyYAML resolves an unquoted on key as True.
+        events = workflow.get("on", workflow.get(True))
+        assert events and "schedule" not in events, path.name
+        if path.stem in {"core-ci", "core-perf"}:
+            assert {"push", "pull_request", "workflow_dispatch"} <= set(events)
+            assert "main" in events["push"]["branches"]
+            assert "ready_for_review" in events["pull_request"]["types"]
+        if path.stem in {"core-nightly", "core-upstream-nightly", "core-board-ci",
+                         "core-coverage-matrix-smoke", "core-arduino-matrix-smoke",
+                         "core-onboarding-smoke", "core-coverage-weekly"}:
+            assert "workflow_dispatch" in events, path.name
+
+
+def test_fork_manual_lab_smoke_runs_without_pr_history():
+    path = Path(__file__).resolve().parents[2] / ".github/workflows/core-nightly.yml"
+    workflow = yaml.safe_load(path.read_text())
+    assert set(workflow.get("on", workflow.get(True))) == {"workflow_dispatch"}
+    steps = workflow["jobs"]["lab-smoke-from-source"]["steps"]
+    checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+    assert int(checkout.get("with", {}).get("fetch-depth", 1)) == 1
+    assert all("if" not in step for step in steps)
+    assert [step["run"] for step in steps if "run" in step] == [
+        "cargo build -p labwired-cli --features event-scheduler",
+        "scripts/ci/lab-smoke-from-source.sh target/debug/labwired",
+    ]
+
+
+def test_upstream_publication_is_separate_from_fork_validation():
+    directory = Path(__file__).resolve().parents[2] / ".github/workflows"
+    upstream = "github.repository == 'w1ne/labwired-core'"
+
+    def jobs(name):
+        return yaml.safe_load((directory / f"{name}.yml").read_text())["jobs"]
+
+    docs = {s.get("name"): s for s in jobs("deploy-docs")["deploy"]["steps"]}
+    for name in ("Prune superseded github-pages artifacts", "Build and Deploy"):
+        assert docs[name]["if"] == upstream
+    assert docs["Build docs on forks"]["if"] == upstream.replace("==", "!=")
+    assert docs["Build docs on forks"]["run"] == "mkdocs build"
+    catalog = {s.get("name"): s for s in jobs("publish-model-catalog")["publish"]["steps"]}
+    assert catalog["Replace model-catalog branch contents"]["if"] == upstream
+    assert "if" not in catalog["Build model catalog bundle"]
+    for name in ("core-python-release", "publish-mcp-registry"):
+        assert jobs(name)["publish"]["if"].startswith(upstream + " && ")
+
+
+def test_imported_nightly_inherits_upstream_schedule_guard():
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/core-upstream-nightly.yml").read_text())
+    jobs = workflow["jobs"]
+    guard = "github.event_name != 'schedule' || github.repository == 'w1ne/labwired-core'"
+    assert guard in jobs["release-runner-contract"]["if"]
+    assert guard in jobs["pr-core-feature-off"]["if"]
+    for name, job in jobs.items():
+        if name not in {"release-runner-contract", "pr-core-feature-off", "report"}:
+            assert job["needs"] == "release-runner-contract"
+            assert "always()" not in job["if"]
+            assert "workflow_dispatch" in job["if"]

@@ -8,7 +8,12 @@ const RCC_APB1HENR: u64 = 0x0A0;
 const FDCAN_BASE: u64 = 0x4000_A400;
 const FDCAN_RAM: u64 = 0x800;
 const FDCAN_CCCR: u64 = 0x018;
+const FDCAN_DBTP: u64 = 0x00C;
 const FDCAN_TXBAR: u64 = 0x0CC;
+const FDCAN_TXBRP: u64 = 0x0C8;
+const FDCAN_TXBTO: u64 = 0x0D4;
+const CCCR_FDOE: u32 = 1 << 8;
+const CCCR_BRSE: u32 = 1 << 9;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -200,6 +205,13 @@ fn from_manifest_wires_can_bus_to_each_named_fdcan_and_configures_cortex_m() {
             "{id} gets the normal Cortex-M system wiring"
         );
     }
+
+    let mut link = can_bus(&["tester", "ecu"], Some("fdcan1"));
+    link.config.insert("timed".into(), false.into());
+    let functional = World::from_manifest(environment(link.clone()), &repo_root()).unwrap();
+    assert!(!functional.can_bus_reports()[0].timed);
+    link.config.insert("timed".into(), "false".into());
+    assert!(environment(link).validate().is_err());
 }
 
 #[test]
@@ -258,6 +270,14 @@ external_devices:
 
     let serialized = serde_yaml::to_string(&manifest).unwrap();
     let parsed: EnvironmentManifest = serde_yaml::from_str(&serialized).unwrap();
+    let mut required = parsed.clone();
+    required.interconnects[0]
+        .config
+        .insert("timed".into(), true.into());
+    let err = World::from_manifest(required, &repo_root())
+        .err()
+        .expect("SPI endpoint has no timed controller");
+    assert!(err.to_string().contains("timed delivery requires"));
     let world = World::from_manifest(parsed, &repo_root())
         .expect("mixed MCU and nested SPI CAN endpoints should build");
     assert_eq!(world.interconnects.len(), 1);
@@ -297,6 +317,106 @@ fn manifest_can_bus_routes_a_known_fdcan_frame_without_sender_echo() {
         vec![(0x321, 0xA5)],
         "the distinct manifest-connected node receives exactly one frame"
     );
+}
+
+#[test]
+fn classic_fdcan_large_dlc_reports_and_delivers_only_eight_bytes() {
+    let mut world = World::from_manifest(
+        quiet_can_environment(can_bus(&["tester", "ecu"], Some("fdcan1"))),
+        &repo_root(),
+    )
+    .unwrap();
+    for id in ["tester", "ecu"] {
+        start_fdcan(world.machines.get_mut(id).unwrap().as_mut());
+    }
+    let sender = world.machines.get_mut("tester").unwrap().as_mut();
+    write_u32(sender, FDCAN_BASE + FDCAN_RAM + 0x278, 0x321 << 18);
+    write_u32(sender, FDCAN_BASE + FDCAN_RAM + 0x27C, 15 << 16);
+    write_u32(sender, FDCAN_BASE + FDCAN_RAM + 0x280, 0x0403_0201);
+    write_u32(sender, FDCAN_BASE + FDCAN_RAM + 0x284, 0x0807_0605);
+    write_u32(sender, FDCAN_BASE + FDCAN_TXBAR, 1);
+    run_world(&mut world);
+    let bus = &world.can_bus_reports()[0];
+    let frame = &bus.frames[0];
+    assert_eq!(
+        frame.result,
+        labwired_core::network::timed_can::CanTxOutcome::Ok
+    );
+    assert!(!frame.fd);
+    assert_eq!(frame.dlc, 8);
+    assert_eq!(frame.data, "0102030405060708");
+    assert_eq!(received(&world, "ecu"), vec![(0x321, 1)]);
+}
+
+#[test]
+fn real_fdcan_configuration_never_certifies_unsupported_fd_requests() {
+    // Exercise sender and receiver FDOE, BRSE, and both matching and
+    // mismatching data-phase timing through the real H563 register path.
+    for (sender_mode, receiver_mode, sender_dbtp, receiver_dbtp, brs) in [
+        (0, CCCR_FDOE, 0x0a33, 0x0a33, false),
+        (CCCR_FDOE, 0, 0x0a33, 0x0a33, false),
+        (CCCR_FDOE, CCCR_FDOE, 0x0a33, 0x0a33, false),
+        (CCCR_FDOE, CCCR_FDOE, 0x0a33, 0x0a33, true),
+        (
+            CCCR_FDOE | CCCR_BRSE,
+            CCCR_FDOE | CCCR_BRSE,
+            0x0a33,
+            0x0522,
+            true,
+        ),
+        (
+            CCCR_FDOE | CCCR_BRSE,
+            CCCR_FDOE | CCCR_BRSE,
+            0x0a33,
+            0x0a33,
+            true,
+        ),
+    ] {
+        let mut world = World::from_manifest(
+            quiet_can_environment(can_bus(&["tester", "ecu"], Some("fdcan1"))),
+            &repo_root(),
+        )
+        .unwrap();
+        for (id, mode, dbtp) in [
+            ("tester", sender_mode, sender_dbtp),
+            ("ecu", receiver_mode, receiver_dbtp),
+        ] {
+            let m = world.machines.get_mut(id).unwrap().as_mut();
+            write_u32(m, RCC_BASE + RCC_APB1HENR, 1 << 9);
+            write_u32(m, FDCAN_BASE + FDCAN_CCCR, 3);
+            write_u32(m, FDCAN_BASE + FDCAN_DBTP, dbtp);
+            assert_eq!(read_u32(m, FDCAN_BASE + FDCAN_DBTP), dbtp);
+            write_u32(m, FDCAN_BASE + FDCAN_CCCR, mode);
+            assert_eq!(
+                read_u32(m, FDCAN_BASE + FDCAN_CCCR) & (CCCR_FDOE | CCCR_BRSE),
+                mode
+            );
+        }
+        let sender = world.machines.get_mut("tester").unwrap().as_mut();
+        write_u32(sender, FDCAN_BASE + FDCAN_RAM + 0x278, 0x321 << 18);
+        write_u32(
+            sender,
+            FDCAN_BASE + FDCAN_RAM + 0x27C,
+            (1 << 16) | (1 << 21) | (u32::from(brs) << 20),
+        );
+        write_u32(sender, FDCAN_BASE + FDCAN_RAM + 0x280, 0xA5);
+        write_u32(sender, FDCAN_BASE + FDCAN_TXBAR, 1);
+        run_world(&mut world);
+
+        let bus = &world.can_bus_reports()[0];
+        assert!(bus.halted_on_unsupported_fd);
+        assert_eq!(bus.totals.ok, 0);
+        assert_eq!(bus.totals.unsupported, 1);
+        assert_eq!(
+            bus.frames[0].result,
+            labwired_core::network::timed_can::CanTxOutcome::Unsupported
+        );
+        assert_eq!(bus.frames[0].brs, brs);
+        assert!(received(&world, "ecu").is_empty());
+        let sender = world.machines.get("tester").unwrap();
+        assert_eq!(read_u32(sender.as_ref(), FDCAN_BASE + FDCAN_TXBRP) & 1, 1);
+        assert_eq!(read_u32(sender.as_ref(), FDCAN_BASE + FDCAN_TXBTO) & 1, 0);
+    }
 }
 
 #[test]
@@ -462,6 +582,48 @@ fn uart_cross_link_requires_exactly_two_unique_known_nodes() {
     );
 }
 
+/// A one-wire link carries bytes one way only. `uart_wires()` endpoints are the
+/// same medium the nodes' UARTs are attached to, so this checks the world as
+/// built from the manifest, not a hand-wired bus.
+#[test]
+fn uart_cross_link_direction_carries_only_the_wired_direction() {
+    let link = |direction: Option<&str>| {
+        let mut config = HashMap::from([
+            ("node_a_uart".to_string(), serde_yaml::Value::from("uart1")),
+            ("node_b_uart".to_string(), serde_yaml::Value::from("uart1")),
+        ]);
+        if let Some(direction) = direction {
+            config.insert("direction".to_string(), serde_yaml::Value::from(direction));
+        }
+        interconnect("uart_cross_link", &["tester", "ecu"], config)
+    };
+    use labwired_core::peripherals::uart::UartStreamDevice;
+    let exchange = |world: &World| {
+        let id = world.uart_links()[0].id;
+        let (mut a, mut b) = (
+            world.uart_wires().endpoint(id, 0),
+            world.uart_wires().endpoint(id, 1),
+        );
+        a.on_tx_byte(b'A');
+        b.on_tx_byte(b'B');
+        (b.poll(0), a.poll(0))
+    };
+
+    let both = World::from_manifest(quiet_can_environment(link(None)), &repo_root()).unwrap();
+    assert_eq!(exchange(&both), (Some(b'A'), Some(b'B')));
+
+    let a_to_b =
+        World::from_manifest(quiet_can_environment(link(Some("a_to_b"))), &repo_root()).unwrap();
+    assert_eq!(exchange(&a_to_b), (Some(b'A'), None), "b has no TX wire");
+
+    let b_to_a =
+        World::from_manifest(quiet_can_environment(link(Some("b_to_a"))), &repo_root()).unwrap();
+    assert_eq!(exchange(&b_to_a), (None, Some(b'B')), "a has no TX wire");
+
+    let bad = world_error(quiet_can_environment(link(Some("sideways"))));
+    assert!(bad.contains("direction must be one of"), "{bad}");
+}
+
 #[test]
 fn world_rejects_unknown_interconnect_config_before_topology_build() {
     let mut config = HashMap::new();
@@ -501,4 +663,180 @@ fn egress_requires_exactly_one_known_node() {
         extra_member.contains("egress: requires exactly one node"),
         "{extra_member}"
     );
+}
+
+/// Build the vendor driver locally. The functional interconnect carries FD
+/// payloads without implying that the timed bus models the data phase.
+#[test]
+#[ignore = "make -C examples/h7-fdcan with STM32CubeH7 installed"]
+fn h7_fdcan_hal_round_trip() {
+    use labwired_core::bus::bus_trace::{BusDir, BusPayload};
+    let root = repo_root();
+    let env = EnvironmentManifest::from_file(root.join("examples/h7-fdcan/world.yaml")).unwrap();
+    let mut world = World::from_manifest(env, &root).unwrap();
+    assert!(!world.can_bus_reports()[0].timed);
+    let now = std::time::Instant::now();
+    let mut results = labwired_core::world::StepResults::new();
+    for _ in 0..200_000 {
+        world.step_all_into(&mut results);
+        if let Some((id, err)) = results.first_error() {
+            panic!("{id}: {err:?}")
+        }
+    }
+    let elapsed = now.elapsed();
+    let mut count = 0;
+    for (node, peer) in [("h753", "h743"), ("h743", "h753")] {
+        let machine = &world.machines[node];
+        let events = machine.bus_trace_snapshot();
+        let log: String = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                BusPayload::Uart {
+                    direction: BusDir::Tx,
+                    byte,
+                } => Some(*byte as char),
+                _ => None,
+            })
+            .collect();
+        eprintln!(
+            "{node} pc={:x} events={} {log:?}",
+            machine.get_pc(),
+            events.len()
+        );
+        let frames = |id: &str, dir: BusDir| {
+            world.machines[id]
+                .bus_trace_snapshot()
+                .into_iter()
+                .filter_map(|e| match e.payload {
+                    BusPayload::Can {
+                        direction,
+                        id,
+                        data,
+                        fd,
+                        bitrate_switch,
+                        ..
+                    } if direction == dir => Some((id, data, fd, bitrate_switch)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let sent = frames(node, BusDir::Tx);
+        let got = frames(peer, BusDir::Rx);
+        eprintln!("{} transmitted, {} observed", sent.len(), got.len());
+        assert_eq!(sent, got);
+        assert!(log.contains("PASS"), "{node} {log:?}");
+        assert!(sent.iter().any(|f| f.1.len() == 8 && !f.2));
+        assert!(sent.iter().any(|f| f.1.len() == 64 && f.2 && f.3));
+        count += sent.len();
+    }
+    assert_eq!(count, 69);
+    eprintln!(
+        "{count} frames in {elapsed:?}, {:.1} frames/s",
+        count as f64 / elapsed.as_secs_f64()
+    );
+}
+
+#[test]
+#[ignore = "make -C examples/s32k-flexcan SDK=/path/to/mcux-sdk-ng"]
+fn s32k_flexcan_driver_replay() {
+    use labwired_core::bus::bus_trace::{BusDir, BusPayload};
+    let run = || {
+        let nodes = ["s32k388", "s32k389"]
+            .into_iter()
+            .map(|id| NodeConfig {
+                system: format!("examples/s32k-flexcan/{id}.yaml"),
+                firmware: format!("examples/s32k-flexcan/build/{id}.elf"),
+                ..node(id)
+            })
+            .collect();
+        let env = EnvironmentManifest {
+            schema_version: "1.0".into(),
+            name: "flexcan".into(),
+            nodes,
+            interconnects: vec![],
+            cosim_models: vec![],
+            rf: None,
+        };
+        let mut world = World::from_manifest(env, &repo_root()).unwrap();
+        let mut wire = labwired_core::network::CanBus::new();
+        let (tx, rx) = wire.attach();
+        world
+            .machines
+            .get_mut("s32k388")
+            .unwrap()
+            .attach_can_bus("can0", tx, rx)
+            .unwrap();
+        let (forward, rx) = wire.attach();
+        let (tx, replies) = std::sync::mpsc::channel();
+        world
+            .machines
+            .get_mut("s32k389")
+            .unwrap()
+            .attach_can_bus("can8", tx, rx)
+            .unwrap();
+        world.add_interconnect(Box::new(wire));
+        let now = std::time::Instant::now();
+        let mut results = labwired_core::world::StepResults::new();
+        let mut dropped = false;
+        for _ in 0..60_000 {
+            world.step_all_into(&mut results);
+            if let Some((id, err)) = results.first_error() {
+                panic!("{id}: {err:?}")
+            }
+            while let Ok(f) = replies.try_recv() {
+                if f.id == 0x7e8 && !dropped {
+                    dropped = true;
+                } else {
+                    forward.send(f).unwrap();
+                }
+            }
+        }
+        let mut trace = vec![];
+        for id in ["s32k388", "s32k389"] {
+            let m = &world.machines[id];
+            let status = m.read_memory(0x2040_f000, 4).unwrap();
+            let frames = m
+                .bus_trace_snapshot()
+                .into_iter()
+                .filter_map(|e| match e.payload {
+                    BusPayload::Can {
+                        direction,
+                        id,
+                        data,
+                        extended,
+                        fd,
+                        bitrate_switch,
+                        ..
+                    } => Some((e.cycle, direction, id, data, extended, fd, bitrate_switch)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            eprintln!(
+                "{id} pc={:x} status={status:x?} frames={} elapsed={:?}",
+                m.get_pc(),
+                frames.len(),
+                now.elapsed()
+            );
+            assert_eq!(status, 0x600d_u32.to_le_bytes());
+            assert_eq!(frames.len(), if id == "s32k388" { 20 } else { 21 });
+            assert!(frames[0].0 > 0 && frames.last().unwrap().0 > frames[0].0);
+            assert!(frames
+                .iter()
+                .any(|f| f.2 == 0x18f00480 && f.4 && f.3.len() == 8 && !f.5));
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|f| f.2 == 0x7e0 && f.3.starts_with(&[3, 0x22, 0xf1, 0x90]))
+                    .count(),
+                2
+            );
+            assert!(frames
+                .iter()
+                .any(|f| f.1 == BusDir::Rx && f.3.len() == 64 && f.5 && f.6));
+            trace.push(frames);
+        }
+        assert!(dropped);
+        trace
+    };
+    assert_eq!(run(), run(), "cycle or frame mismatch on replay");
 }

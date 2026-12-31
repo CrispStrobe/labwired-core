@@ -465,3 +465,37 @@ def test_failed_progress_overwrites_old_report_and_cannot_update_baselines(monke
     assert doc["provenance"] == provenance and doc["spin_reference"] == spin
     assert json.loads(out.read_text()) == doc and "stale" not in doc
     assert baseline.read_text() == original_baseline
+
+
+def test_measurement_summary_keeps_each_actual_pico_denominator(tmp_path):
+    from measurement_summary import summarize
+
+    (tmp_path / "perf-status.json").write_text(json.dumps({
+        "measured": {"rp2040": {"step": 670, "batch": 600}}, "regressions": ["a"],
+    }))
+    (tmp_path / "rtx-status.json").write_text(json.dumps({
+        "failures": ["a"],
+        "rtf": {"boards": [{"workload": "pico_oled_pwm", "samples": [
+            {"instructions": 51, "reported_cycles": 100, "cycles": 1000, "rtf": 0.1},
+            {"instructions": 50, "reported_cycles": 100, "cycles": 1000, "rtf": 0.1},
+        ]}]},
+    }))
+    summary = "\n".join(summarize(tmp_path))
+    assert "chips = 1, modes = 2" in summary
+    assert "0.510000000 per cycle" in summary
+    assert "0.500000000 per cycle" in summary
+    assert "failures recorded — 1" in summary
+
+
+def test_measurement_summary_never_invents_missing_retirement(tmp_path):
+    from measurement_summary import summarize
+
+    assert "report unavailable" in "\n".join(summarize(tmp_path))
+    path = tmp_path / "rtx-status.json"
+    path.write_text(json.dumps({"failures": ["rtf"], "rtf": None}))
+    assert "retirement evidence unavailable" in "\n".join(summarize(tmp_path))
+    path.write_text(json.dumps({"failures": [], "rtf": {"boards": [
+        {"workload": "pico_oled_pwm", "samples": [{"instructions": 1, "reported_cycles": 0}]}
+    ]}}))
+    with pytest.raises(ValueError, match="invalid Pico"):
+        summarize(tmp_path)

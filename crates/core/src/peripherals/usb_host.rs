@@ -80,6 +80,28 @@ pub enum HostStep {
     },
 }
 
+/// Result of a single host-initiated control, bulk or interrupt transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferError {
+    Stall,
+    Timeout,
+    Overflow,
+    Disconnected,
+    Busy,
+    Invalid,
+}
+
+/// A device controller with an attached, interactive USB host.
+pub trait UsbHostPort {
+    fn host_log(&self) -> &UsbHostLog;
+    /// The built-in host has finished its script and can accept one transaction.
+    fn host_ready(&self) -> bool;
+    /// Submit one control, bulk or interrupt transfer after enumeration.
+    fn submit_transfer(&mut self, step: HostStep) -> Result<(), TransferError>;
+    /// Poll between machine steps. Each result can be consumed once.
+    fn poll_transfer(&mut self) -> Option<Result<Vec<u8>, TransferError>>;
+}
+
 /// What the host observed.
 #[derive(Debug, Default, Clone)]
 pub struct UsbHostLog {
@@ -339,6 +361,8 @@ fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
 /// ```yaml
 /// - control: "21 0a 0000 0001 0000"  # bmRequestType bRequest wValue wIndex wLength
 ///   data: "aa 01 02"                  # OUT data stage (optional, hex)
+/// - out: 1                            # a bulk or interrupt OUT transfer
+///   data: "41 42 43"
 /// - in: 1                             # one IN transfer from endpoint 1
 ///   max: 8                            # wMaxPacketSize asked for
 /// - wait_us: 1000                     # bus idle
@@ -383,9 +407,21 @@ pub fn parse_host_steps(value: &serde_yaml::Value) -> Result<Vec<HostStep>, Stri
                     ));
                 }
                 Ok(HostStep::Control(setup))
+            } else if let Some(ep) = entry.get("out").and_then(|v| v.as_u64()) {
+                let hex = entry
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .ok_or("OUT requires hex data")?;
+                Ok(HostStep::Out {
+                    ep: u8::try_from(ep).map_err(|_| "invalid OUT endpoint")?,
+                    data: parse_hex_bytes(hex)?,
+                })
             } else if let Some(ep) = entry.get("in").and_then(|v| v.as_u64()) {
                 let max = entry.get("max").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
-                Ok(HostStep::In { ep: ep as u8, max })
+                Ok(HostStep::In {
+                    ep: u8::try_from(ep).map_err(|_| "invalid IN endpoint")?,
+                    max,
+                })
             } else if let Some(us) = entry.get("wait_us").and_then(|v| v.as_u64()) {
                 Ok(HostStep::Wait { us })
             } else {

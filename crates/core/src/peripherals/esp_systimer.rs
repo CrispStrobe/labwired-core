@@ -565,6 +565,12 @@ impl Systimer {
         if cpu <= self.tick_hz {
             return (1, 1);
         }
+        // A whole multiple is common (for example 240 MHz over 16 MHz).
+        // One quotient and remainder suffice; no Euclidean reduction or
+        // subsequent pair of divisions is needed at each clock read.
+        if cpu.is_multiple_of(self.tick_hz) {
+            return (1, cpu / self.tick_hz);
+        }
         let g = gcd(cpu, self.tick_hz);
         (self.tick_hz / g, cpu / g)
     }
@@ -1014,7 +1020,12 @@ impl Peripheral for Systimer {
     /// I²C data-ready timing off it is self-consistent with firmware's own
     /// timekeeping. Fresh from the published clock (see `current_unit0_ticks`).
     fn sim_time_us(&self) -> Option<u64> {
-        Some(self.current_unit0_ticks() / (self.tick_hz / 1_000_000))
+        let ticks = self.current_unit0_ticks();
+        Some(match self.tick_hz {
+            SYSTIMER_CLOCK_HZ => ticks / (SYSTIMER_CLOCK_HZ / 1_000_000),
+            80_000_000 => ticks / 80,
+            hz => ticks / (hz / 1_000_000),
+        })
     }
 
     /// Freerunning snapshot path only — offsets from [`regs::FREERUNNING_POLL`].

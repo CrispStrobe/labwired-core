@@ -228,14 +228,86 @@ which is the current and complete version.
 
 Run unmodified ARM, RISC-V, and Xtensa firmware against modeled silicon, circuits, and boards — in your browser, terminal, CI, or AI coding agent.
 
-LabWired Core loads a firmware ELF and executes it against modeled silicon: CPU, buses,
-peripherals, sensors, displays, and protocol devices. You get UART output, GPIO and bus
-traces, register state, and a pass/fail exit code. Runs are deterministic: the same ELF and
-the same board manifest give the same trace on every machine.
+[![Rust Core CI](https://github.com/w1ne/labwired-core/actions/workflows/core-ci.yml/badge.svg?branch=main)](https://github.com/w1ne/labwired-core/actions/workflows/core-ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/w1ne/labwired-core?label=release&color=0b7285)](https://github.com/w1ne/labwired-core/releases/latest)
+[![Website](https://img.shields.io/badge/web-labwired.com-0b7285.svg)](https://labwired.com/)
+[![Documentation](https://img.shields.io/badge/docs-latest-blue.svg)](https://docs.labwired.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Supported cores: ARM Cortex-M0+, M3, M4, M7, M33; RISC-V; Xtensa LX6 and LX7 (selected
-ESP32 paths). The hosted browser [Playground](https://app.labwired.com/) and the MCP
-connector run the same models.
+> **`ERC 0/0` · `DRC 0/0` · `4/4 firmware checks` · `19,033/19,033 SPI transfers matched vs physical silicon` · `193–403 Minsn/s RV32 block cache`**
+
+![LabWired in motion: a walking hexapod, robot arm, circuit board and synthesizer](docs/assets/demos/dream-it-build-it.webp)
+
+[Watch with sound on LinkedIn](https://www.linkedin.com/feed/update/urn:li:activity:7542275382193074176/)
+
+## Try in your browser — zero login, click Run
+
+Every link below boots real compiled firmware directly in WebAssembly with **no account or install required**:
+
+| Demo | What runs live | 1-Click Launch |
+| --- | --- | --- |
+| **ESP32-S3 DOOM** | ESP32-S3-WROOM-1 (N16R8) driving a 16-bit parallel LCD framebuffer (`DB0–DB15`) | [**Open & Run ↗**](https://app.labwired.com/?lab=esp32s3-doom-lab&run=1) |
+| **ESP32-C3 OLED Clock + 3D PCB** | ESP32-C3 Super Mini running real firmware over live I²C (`0x3C`) + interactive 3D board view | [**Open & Run ↗**](https://app.labwired.com/?lab=esp32c3-oled-lab&run=1) |
+| **Mixed-Signal Touch + Oscilloscope** | Arduino Nano + 1 MΩ RC touch pad + live 4-channel oscilloscope plotting real RC decay (`13.2 kHz`) | [**Open & Run ↗**](https://app.labwired.com/?lab=capacitive-touch-lab&run=1) |
+| **20-Axis Robot & 3D Printer Twin** | ESP32-C3 20-servo robot (`axiom-h1-robot`) & STM32F411 4-axis printer (`a1-mini-printer`) wired to KernelCAD 3D | [**Robot ↗**](https://app.labwired.com/?lab=axiom-h1-robot&run=1) · [**3D Printer ↗**](https://app.labwired.com/?lab=a1-mini-printer&run=1) |
+
+<table>
+  <tr>
+    <td width="50%">
+      <a href="https://app.labwired.com/?lab=esp32c3-oled-lab&run=1">
+        <img alt="ESP32-C3 Super Mini running live SSD1306 OLED clock over I2C in LabWired with zero login" src="docs/assets/demos/esp32c3-oled-live.gif" width="100%">
+      </a>
+      <sub><b>ESP32-C3 + SSD1306 OLED (live GIF):</b> real RV32 firmware ticking over animated I²C bus — zero login.</sub>
+    </td>
+    <td width="50%">
+      <a href="https://app.labwired.com/?lab=esp32s3-doom-lab&run=1">
+        <img alt="ESP32-S3-WROOM-1 running DOOM on a 16-bit parallel LCD in LabWired with zero login" src="docs/assets/demos/esp32s3-doom-live.png" width="100%">
+      </a>
+      <sub><b>ESP32-S3 DOOM:</b> N16R8 driving a 16-bit parallel TFT LCD in WebAssembly — zero login.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <a href="https://app.labwired.com/?lab=capacitive-touch-lab&run=1">
+        <img alt="Mixed-signal capacitive touch lab with live 4-channel oscilloscope plotting analog RC charge/discharge curves" src="docs/assets/demos/mixed-signal-scope-live.png" width="100%">
+      </a>
+      <sub><b>Mixed-signal + Oscilloscope:</b> live CH2 drive pulse + CH1 analog RC exponential decay (<code>13.2 kHz</code>).</sub>
+    </td>
+    <td width="50%">
+      <a href="https://app.labwired.com/?lab=esp32c3-oled-lab&run=1">
+        <img alt="Live WebGL 3D PCB preview of the ESP32-C3 OLED board while firmware executes" src="docs/assets/demos/board-3d-pcb-live.png" width="100%">
+      </a>
+      <sub><b>Board → 3D PCB / KernelCAD:</b> switch to PCB &amp; 3D while the exact same firmware keeps running.</sub>
+    </td>
+  </tr>
+</table>
+
+<sub>More zero-login labs: <a href="https://app.labwired.com/?lab=epaper-weather-station&run=1">ESP32-C3 tri-color e-paper weather</a> · <a href="https://app.labwired.com/?lab=nucleo-u575-star-catcher&run=1">STM32U575 Star Catcher</a> · <a href="https://app.labwired.com/?lab=bme280-weather-lab&run=1">BME280 weather</a> · <a href="https://app.labwired.com/?lab=iolink-dido&run=1">IO-Link DI/DO</a></sub>
+
+## Architecture
+
+```text
+  Firmware ELF / Bin ──┐   KiCad (.kicad_sch/.kicad_pcb) / Wokwi (diagram.json) / YAML
+                       ▼
+  ┌──────────────────────────────────────────────────────────────────────────────────┐
+  │  CPU Cores: ARM Cortex-M0+/M3/M4/M7/M33 · RISC-V (Rv32BlockCache + Wasm JIT)     │
+  │             Xtensa LX6/LX7 (ESP32/S3 paths) · AVR                                │
+  ├──────────────────────────────────────────────────────────────────────────────────┤
+  │  Deterministic System Bus & Event Scheduler                                      │
+  │  ├─ Silicon peripherals (UART, SPI, I2C, CAN, USB, DMA, Timers, ADC, PWM, Radio) │
+  │  ├─ Board devices (OLED/TFT/e-paper framebuffers, IMUs, Flash, IO-Link, Servos)  │
+  │  └─ Mixed-signal analog solver (browser linear RLC + native ngspice co-sim)      │
+  └──────────────────────────────────────────────────────────────────────────────────┘
+                       │
+      ┌────────────────┼─────────────────┬──────────────────┬─────────────────┐
+      ▼                ▼                 ▼                  ▼                 ▼
+   CLI Gate      GitHub Action       Python SDK       Browser WASM       MCP Server
+ (labwired test) (labwired-core@v1) (labwired.Sim)   (app.labwired.com) (Claude/Codex)
+```
+
+## What is LabWired Core?
+
+LabWired Core loads an unmodified firmware ELF and executes it deterministically against modeled silicon and board hardware: CPU, buses, peripherals, sensors, displays, and protocol devices. The same ELF and board manifest produce the same UART log, GPIO/bus trace, and pass/fail exit code on every machine.
 
 Two design choices separate it from a bare CPU emulator:
 
@@ -243,6 +315,8 @@ Two design choices separate it from a bare CPU emulator:
 2. **Thin spots are published.** Every target sits in a named validation tier (`Modeled`, `Smoke-tested`, `Hardware-compared`). Shortcuts are documented in [`FIDELITY.md`](FIDELITY.md).
 
 For analog circuits and KiCad boards, see the [online circuit simulator guide](https://labwired.com/circuit-simulator/) (browser linear RLC + native `ngspice` co-simulation) and the [KiCad PCB import guide](https://labwired.com/kicad-pcb-simulation/).
+
+Browse the [3,000+ real parts library](https://labwired.com/parts/) (pinouts, ratings, alternates) or the [verified project library](https://app.labwired.com/library). Worked examples you can open and run: [ACID303 bass synthesizer on STM32F411](https://app.labwired.com/p/andrii/7b09c1734f84013f78512cd7e3536b97/edit?run=1), [A1 mini printer twin](https://app.labwired.com/p/andrii/4926352279d2673187b55cd5e727ff69/edit?run=1), and an [ESP32 + INA219 current sensor with a routed 2-layer PCB](https://app.labwired.com/p/andrii/3d869e6e9d5bd06e031f9c8699b9e742/edit?run=1).
 
 ## Performance Benchmarks
 
@@ -271,7 +345,7 @@ Clone the repository, install the CLI, and run a committed bare-metal ELF — no
 
 ```sh
 git clone https://github.com/w1ne/labwired-core && cd labwired-core
-curl -fsSL https://labwired.com/install.sh | LABWIRED_VERSION=v0.26.0 sh
+curl -fsSL https://labwired.com/install.sh | LABWIRED_VERSION=v0.28.0 sh
 labwired test --script examples/nrf54l15-dk/io-smoke.yaml
 ```
 
@@ -328,7 +402,7 @@ Auto-detects unmodified Wokwi `diagram.json` projects, KiCad `.kicad_pcb`/`.kica
 The install script covers Linux, macOS, and Windows via WSL2.
 
 ```sh
-curl -fsSL https://labwired.com/install.sh | LABWIRED_VERSION=v0.26.0 sh
+curl -fsSL https://labwired.com/install.sh | LABWIRED_VERSION=v0.28.0 sh
 ```
 
 | Variable | Effect |
@@ -355,7 +429,7 @@ for supported Windows versions.
 Download and extract the archive in PowerShell with `tar` available:
 
 ```powershell
-$v = "v0.26.0"
+$v = "v0.28.0"
 Invoke-WebRequest "https://github.com/w1ne/labwired-core/releases/download/$v/labwired-$v-windows-x86_64.tar.gz" -OutFile labwired.tar.gz
 mkdir $env:LOCALAPPDATA\LabWired -Force
 tar -xzf labwired.tar.gz -C $env:LOCALAPPDATA\LabWired
@@ -395,7 +469,7 @@ See the [CLI reference](docs/cli_reference.md) and the
 Install the SDK from PyPI with Python 3.9 or later:
 
 ```sh
-python -m pip install 'labwired[test]==0.26.0'
+python -m pip install 'labwired[test]==0.28.0'
 ```
 
 Use `labwired.Sim` to run an ELF, wait for UART output, and write pytest checks:
@@ -427,7 +501,7 @@ See [CI integration](docs/ci_integration.md) and
 
 LabWired speaks MCP and ships official Agent Skills + a Claude Code plugin directly inside this repository (`w1ne/labwired-core`). An agent can assemble a board, compile and simulate firmware, verify behavior, price a BOM, route a KiCad PCB, and read the evidence back — without touching a local toolchain.
 
-For 1-click setup across Claude Code, Codex, Cursor, ChatGPT, VS Code Copilot, and Gemini CLI, visit **[app.labwired.com/tools/mcp](https://app.labwired.com/tools/mcp)** — or run directly:
+For 1-click setup across Claude Code, Codex, Cursor, ChatGPT, VS Code Copilot, and Gemini CLI, visit **[app.labwired.com/tools/mcp](https://app.labwired.com/tools/mcp)** (tool reference: [labwired.com/mcp](https://labwired.com/mcp)) — or run directly:
 
 ```sh
 # 1. Connect hosted MCP (OAuth 2.1, free daily tier)
@@ -585,14 +659,9 @@ peripheral, and external device execution; chip and system descriptors; CLI, tes
 debug adapters, and snapshot/trace tooling; and hardware-target validation metadata.
 Application UI, hosted Playground behavior, and product surfaces live outside this package.
 
-The merge gate is [`core-ci.yml`](.github/workflows/core-ci.yml). Narrower signals come from
-board smoke coverage ([`core-board-ci.yml`](.github/workflows/core-board-ci.yml)), coverage
-([matrix smoke](.github/workflows/core-coverage-matrix-smoke.yml),
-[weekly](.github/workflows/core-coverage-weekly.yml)),
-[unsupported instruction audits](.github/workflows/core-unsupported-audit.yml),
-[nightly validation](.github/workflows/core-nightly.yml),
-[hardware target sweeps](.github/workflows/core-validate-hw-targets.yml), and per-board
-throughput ([`core-perf.yml`](.github/workflows/core-perf.yml)). Release mechanics are in
+The merge gate is [`core-ci.yml`](.github/workflows/core-ci.yml) (pull requests only).
+Post-merge backstops, `core-full` and slow validation run daily in
+[`core-nightly.yml`](.github/workflows/core-nightly.yml). Release mechanics are in
 [RELEASE_PROCESS.md](RELEASE_PROCESS.md) and
 [RELEASE_READINESS_CHECKLIST.md](RELEASE_READINESS_CHECKLIST.md).
 

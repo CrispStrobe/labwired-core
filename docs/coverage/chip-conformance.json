@@ -147,20 +147,6 @@
     "reg_match": 0
   },
   {
-    "behavior": false,
-    "excluded": 0,
-    "level": 0,
-    "name": "nrf54l05",
-    "reg_match": 0
-  },
-  {
-    "behavior": false,
-    "excluded": 0,
-    "level": 0,
-    "name": "nrf54l10",
-    "reg_match": 0
-  },
-  {
     "behavior": true,
     "excluded": 0,
     "level": 1,
@@ -284,6 +270,13 @@
     "excluded": 0,
     "level": 0,
     "name": "esp32s3-devkitc-1-n16r8-adc",
+    "reg_match": 0
+  },
+  {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
+    "name": "esp32s3-feather-4m",
     "reg_match": 0
   },
   {
@@ -707,6 +700,20 @@
     "reg_match": 0
   },
   {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
+    "name": "stm32l052r8h6",
+    "reg_match": 0
+  },
+  {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
+    "name": "stm32l475vet6",
+    "reg_match": 0
+  },
+  {
     "behavior": true,
     "excluded": 0,
     "level": 1,
@@ -740,6 +747,20 @@
     "level": 2,
     "name": "efr32mg26",
     "reg_match": 243
+  },
+  {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
+    "name": "efr32mg24",
+    "reg_match": 0
+  },
+  {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
+    "name": "sixg301",
+    "reg_match": 0
   },
   {
     "behavior": true,
@@ -788,6 +809,27 @@
     "excluded": 0,
     "level": 0,
     "name": "mimxrt1062-teensy41",
+    "reg_match": 0
+  },
+  {
+    "behavior": true,
+    "excluded": 0,
+    "level": 1,
+    "name": "atmega1284p",
+    "reg_match": 0
+  },
+  {
+    "behavior": true,
+    "excluded": 0,
+    "level": 1,
+    "name": "atmega644p",
+    "reg_match": 0
+  },
+  {
+    "behavior": true,
+    "excluded": 0,
+    "level": 1,
+    "name": "atmega168",
     "reg_match": 0
   },
   {
@@ -983,6 +1025,13 @@
     "behavior": true,
     "excluded": 0,
     "level": 1,
+    "name": "ch32v307vct6",
+    "reg_match": 0
+  },
+  {
+    "behavior": true,
+    "excluded": 0,
+    "level": 1,
     "name": "ch32v003f4u6",
     "reg_match": 0
   },
@@ -1032,6 +1081,13 @@
     "behavior": false,
     "excluded": 0,
     "level": 0,
+    "name": "esp32s31",
+    "reg_match": 0
+  },
+  {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
     "name": "nrf54l05",
     "reg_match": 0
   },
@@ -1064,6 +1120,13 @@
     "reg_match": 0
   },
   {
+    "behavior": true,
+    "excluded": 0,
+    "level": 1,
+    "name": "esp8266",
+    "reg_match": 0
+  },
+  {
     "behavior": false,
     "excluded": 0,
     "level": 0,
@@ -1082,6 +1145,20 @@
     "excluded": 0,
     "level": 0,
     "name": "stm32h723zg",
+    "reg_match": 0
+  },
+  {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
+    "name": "stm32h750zbt6",
+    "reg_match": 0
+  },
+  {
+    "behavior": false,
+    "excluded": 0,
+    "level": 0,
+    "name": "stm32h755zit6",
     "reg_match": 0
   },
   {

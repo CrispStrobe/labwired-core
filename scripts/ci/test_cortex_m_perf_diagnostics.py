@@ -46,6 +46,119 @@ PERF_EVIDENCE_RETENTION = ('          name: cortex-m-perf-evidence\n          re
 RELOCK_E3FA50BB = 'scripts/ci/fixtures/cortex_m_perf_relock_e3fa50bb.json'
 
 
+SYNC_7A608457 = 'scripts/ci/fixtures/cortex_m_perf_successor_7a608457.json'
+
+
+STREAMING_5863BA67 = 'scripts/ci/fixtures/cortex_m_perf_successor_5863ba67.json'
+
+
+
+STM32_2D395D00 = 'scripts/ci/fixtures/cortex_m_perf_successor_2d395d00.json'
+
+
+
+SYNC_20A3A33F = 'scripts/ci/fixtures/cortex_m_perf_successor_20a3a33f.json'
+
+
+def reverse_dec30_additions(root):
+    """Check the six new chip profiles and recover the exact earlier file."""
+    data = (root / SYNC_20A3A33F).read_bytes()
+    if hashlib.sha256(data).hexdigest() != '66bbb35682538b0544d2b549e891182c1fb3378ce3f17a33e2a9bba8ecda7f0d':
+        raise AssertionError('20a3a33f reference provenance')
+    record = json.loads(data)
+    path = 'scripts/perf/baselines.json'
+    current = (root / path).read_bytes()
+    if hashlib.sha256(current).hexdigest() != record['successor_sha256']:
+        raise AssertionError(path)
+    added = record['added_references']
+    suffix = b',\n' + json.dumps(added, indent=2).encode()[2:-2] + b'\n}\n'
+    if not current.endswith(suffix):
+        raise AssertionError(path)
+    previous = current[:-len(suffix)] + b'\n}\n'
+    if hashlib.sha256(previous).hexdigest() != record['predecessor_sha256']:
+        raise AssertionError(path)
+    return previous.decode()
+
+
+def reverse_stm32_additions(root):
+    """Check both initial STM32 readings and recover the exact earlier file."""
+    data = (root / STM32_2D395D00).read_bytes()
+    if hashlib.sha256(data).hexdigest() != 'fad2b0762e98bd051944b3ccae3a24e6892132d889807e7f1389a256970b3152':
+        raise AssertionError('STM32 reference provenance')
+    record = json.loads(data)
+    path = 'scripts/perf/baselines.json'
+    current = reverse_dec30_additions(root).encode()
+    if hashlib.sha256(current).hexdigest() != record['successor_sha256']:
+        raise AssertionError(path)
+    added = record['added_references']
+    suffix = b',\n' + json.dumps(added, indent=2).encode()[2:-2] + b'\n}\n'
+    if not current.endswith(suffix):
+        raise AssertionError(path)
+    previous = current[:-len(suffix)] + b'\n}\n'
+    if hashlib.sha256(previous).hexdigest() != record['predecessor_sha256']:
+        raise AssertionError(path)
+    return previous.decode()
+
+
+def reverse_streaming_retention(root):
+    """Undo only the reviewed asset I/O changes before checking the earlier pins."""
+    data = (root / STREAMING_5863BA67).read_bytes()
+    if hashlib.sha256(data).hexdigest() != 'fdf44bb4f3298242fa37242b20e3208c24d0df97242d3adf60539bad377922dc':
+        raise AssertionError('5863ba67 retention provenance')
+    record = json.loads(data)
+    path = record['path']
+    current = (root / path).read_bytes()
+    # Undo exactly the new AXISRAM2 fixture before replaying the I/O edits.
+    addition = b'''    # N657 AXISRAM2. The spin ELF has no FSBL header, so its valid
+    # vector table is at the slot base, as preferred by Machine::reset.
+    ("arm", 0x34180000, 0x341C0000): ("stm32n6", SPIN_CORTEX_M),
+'''
+    if hashlib.sha256(current).hexdigest() != 'cad7f2db2b155f5bca10962272d0d0b249358ac1f3bc9914f9c1168b9a205f75':
+        raise AssertionError(path)
+    if current.count(addition) != 1:
+        raise AssertionError(path)
+    current = current.replace(addition, b'', 1)
+    if hashlib.sha256(current).hexdigest() != record['successor_sha256']:
+        raise AssertionError(path)
+    restored = current.decode()
+    for change in record['replacements']:
+        if restored.count(change['after']) != 1:
+            raise AssertionError(path)
+        restored = restored.replace(change['after'], change['before'], 1)
+    if hashlib.sha256(restored.encode()).hexdigest() != record['predecessor_sha256']:
+        raise AssertionError(path)
+    return restored
+
+
+def reverse_7a608457_successor(root):
+    """Check the longer batch sample and new profiles before replaying older controls."""
+    data = (root / SYNC_7A608457).read_bytes()
+    if hashlib.sha256(data).hexdigest() != 'd19b76a3ef55a40518064c6fb5b8ea591e9801dbe7616ffbb88c3ba6bdb3383b':
+        raise AssertionError('7a608457 sync provenance')
+    record = json.loads(data)
+    restored = {}
+    for entry in record['source_transitions']:
+        path = entry['path']
+        current = (reverse_streaming_retention(root) if path == 'scripts/perf/board_perf.py'
+                   else reverse_stm32_additions(root))
+        if hashlib.sha256(current.encode()).hexdigest() != entry['successor_sha256']:
+            raise AssertionError(path)
+        source = current
+        for change in entry['replacements']:
+            if source.count(change['after']) != 1:
+                raise AssertionError(path)
+            source = source.replace(change['after'], change['before'], 1)
+        if hashlib.sha256(source.encode()).hexdigest() != entry['predecessor_sha256']:
+            raise AssertionError(path)
+        if path.endswith('baselines.json'):
+            old = json.loads(source)
+            added = record['added_references']
+            if old.keys() & added.keys() or json.loads(current) != {**old, **added}:
+                raise AssertionError(path)
+        restored[path] = source
+    return restored
+
+
 def reverse_relock_e3fa50bb(root):
     """Reverse the reviewed e3fa50bb stale-baseline re-lock; return predecessor texts.
 
@@ -61,9 +174,9 @@ def reverse_relock_e3fa50bb(root):
         raise AssertionError('reviewed e3fa50bb re-lock fixture')
     if [entry['path'] for entry in record['source_transitions']] != ['scripts/perf/baselines.json']:
         raise AssertionError('reviewed e3fa50bb re-lock fixture')
-    out = {}
+    out = reverse_7a608457_successor(root)
     for entry in record['source_transitions']:
-        current = (root / entry['path']).read_text()
+        current = out[entry['path']]
         if hashlib.sha256(current.encode()).hexdigest() != entry['successor_sha256']:
             raise AssertionError(entry['path'])
         source = current
@@ -103,7 +216,7 @@ def reverse_b2c3e197_successor(root, sources=None):
     if hashlib.sha256(path.read_bytes()).hexdigest() != '3df6f9a136bda1e3639800f36d1ada05fa058b0312c211bdf8e1d7e897642555':
         raise AssertionError('reviewed b2c3e197 successor fixture')
     record = json.loads(path.read_text())
-    out = {}
+    out = dict(sources)
     for entry in record['source_transitions']:
         source = sources.get(entry['path'], (root / entry['path']).read_text())
         if hashlib.sha256(source.encode()).hexdigest() != entry['successor_sha256']:
@@ -697,12 +810,96 @@ class DiagnosticsControls(unittest.TestCase):
                  'scripts/ci/fixtures/cortex_m_perf_successor_7afe07eb.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_f9ad21ad.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_b2c3e197.json',
-                 RELOCK_E3FA50BB)
+                 RELOCK_E3FA50BB, SYNC_7A608457, STREAMING_5863BA67, STM32_2D395D00, SYNC_20A3A33F)
         for path in paths:
             target = cold / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, target)
         return cold
+
+    def test_first_dec30_readings_preserve_every_existing_mode(self):
+        before = json.loads(reverse_dec30_additions(ROOT))
+        after = json.loads((ROOT / 'scripts/perf/baselines.json').read_bytes())
+        added = json.loads((ROOT / SYNC_20A3A33F).read_bytes())['added_references']
+        self.assertEqual(set(added), {'efr32mg22', 'mps3-an547', 'mps4-corstone320', 'stm32h755zit6', 'stm32l052r8h6', 'stm32n657x0'})
+        self.assertTrue(before.keys().isdisjoint(added))
+        self.assertEqual(after, {**before, **added})
+        for modes in added.values():
+            self.assertEqual(set(modes), {'step', 'batch'})
+            self.assertGreater(modes['step'], modes['batch'])
+            self.assertGreater(modes['batch'], 0)
+
+    def test_dec30_rejects_relabelled_or_changed_readings(self):
+        cold = self.preservation_copy()
+        target = cold / 'scripts/perf/baselines.json'
+        original = target.read_bytes()
+        rows = json.loads(original)
+        rows['stm32n657x0']['step'] += 1
+        target.write_text(json.dumps(rows, indent=2) + '\n')
+        with self.assertRaisesRegex(AssertionError, 'scripts/perf/baselines.json'):
+            self.assert_preservation(cold)
+        target.write_bytes(original)
+        fixture = cold / SYNC_20A3A33F
+        record = json.loads(fixture.read_bytes())
+        record['head'] = '0' * 40
+        fixture.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+        with self.assertRaisesRegex(AssertionError, '20a3a33f reference provenance'):
+            self.assert_preservation(cold)
+
+    def test_first_stm32_readings_preserve_every_existing_mode(self):
+        before = json.loads(reverse_stm32_additions(ROOT))
+        after = json.loads(reverse_dec30_additions(ROOT))
+        added = json.loads((ROOT / STM32_2D395D00).read_bytes())['added_references']
+        self.assertEqual(set(added), {'stm32h750zbt6', 'stm32l475vet6'})
+        self.assertTrue(before.keys().isdisjoint(added))
+        self.assertEqual(after, {**before, **added})
+        for modes in added.values():
+            self.assertEqual(set(modes), {'step', 'batch'})
+            self.assertGreater(modes['step'], modes['batch'])
+            self.assertGreater(modes['batch'], 0)
+
+    def test_stm32_rejects_relabelled_or_changed_readings(self):
+        cold = self.preservation_copy()
+        target = cold / 'scripts/perf/baselines.json'
+        original = target.read_bytes()
+        rows = json.loads(original)
+        rows['stm32h750zbt6']['step'] += 1
+        target.write_text(json.dumps(rows, indent=2) + '\n')
+        with self.assertRaisesRegex(AssertionError, 'scripts/perf/baselines.json'):
+            self.assert_preservation(cold)
+        target.write_bytes(original)
+        fixture = cold / STM32_2D395D00
+        record = json.loads(fixture.read_bytes())
+        record['head'] = '0' * 40
+        fixture.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+        with self.assertRaisesRegex(AssertionError, 'STM32 reference provenance'):
+            self.assert_preservation(cold)
+
+    def test_streaming_changes_only_retention_functions(self):
+        def functions(text):
+            return {n.name: ast.dump(n) for n in ast.parse(text).body if isinstance(n, ast.FunctionDef)}
+
+        old = functions(reverse_streaming_retention(ROOT))
+        new = functions((ROOT / 'scripts/perf/board_perf.py').read_text())
+        self.assertEqual({'_retain_asset'}, new.keys() - old.keys())
+        self.assertEqual({'retain_measurement'}, {key for key in old if old[key] != new[key]})
+
+    def test_streaming_rejects_digest_bypass_and_relabelled_fixture(self):
+        cold = self.preservation_copy()
+        tool = cold / 'scripts/perf/board_perf.py'
+        original = tool.read_text()
+        changed = original.replace('if copied.hexdigest() != key:', 'if False:', 1)
+        self.assertNotEqual(original, changed)
+        tool.write_text(changed)
+        with self.assertRaisesRegex(AssertionError, 'scripts/perf/board_perf.py'):
+            self.assert_preservation(cold)
+        tool.write_text(original)
+        fixture = cold / STREAMING_5863BA67
+        record = json.loads(fixture.read_text())
+        record['commit'] = '0' * 40
+        fixture.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+        with self.assertRaisesRegex(AssertionError, '5863ba67 retention provenance'):
+            self.assert_preservation(cold)
 
     def test_preservation_accepts_source_checkout_without_historical_commit(self):
         cold = self.preservation_copy()
@@ -900,7 +1097,7 @@ class DiagnosticsControls(unittest.TestCase):
         self.assertEqual(len(rows), 115)
         self.assertEqual(record['relocked']['rp2040']['step'], {'baseline': 905.9, 'measured': 679.6})
         previous = json.loads(reverse_relock_e3fa50bb(ROOT)['scripts/perf/baselines.json'])
-        current = json.loads((ROOT / 'scripts/perf/baselines.json').read_text())
+        current = json.loads(reverse_7a608457_successor(ROOT)['scripts/perf/baselines.json'])
         for board, modes in current.items():
             for mode, value in modes.items():
                 if (board, mode) in rows:

@@ -53,7 +53,8 @@ pub struct BoardIoBinding {
     /// the wrong word for motion or a magnetic field. The canvas catalog already
     /// names each one (`obstacle`, `field`, `vibration`), so the compiler stamps
     /// that name here rather than the engine keeping a second copy of the
-    /// vocabulary. Absent means `pressed`.
+    /// vocabulary. Absent means `pressed`; a name the contact does not declare
+    /// also falls back to `pressed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     /// Visible light this output gives off while it is asserted. Any output
@@ -193,9 +194,9 @@ pub struct SystemManifest {
     /// including custom runners. Omit to keep existing defaults. Zero is invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_peripheral_tick_interval: Option<std::num::NonZeroU32>,
-    /// Board overrides of the chip's memory layout. The engine reads one key,
-    /// `reset_vector_offset` (see [`crate::ChipDescriptor::reset_vector_offset`]),
-    /// and ignores any other with a warning.
+    /// Board memory settings: reset_vector_offset for vector boot, and
+    /// flash_size for ESP32-S3, psram_size for classic ESP32 and ESP32-S3.
+    /// Zero disables PSRAM. Classic ESP32 otherwise supports the 4 MiB stub.
     #[serde(default)]
     pub memory_overrides: HashMap<String, String>,
     #[serde(default)]
@@ -324,6 +325,39 @@ pub struct InterconnectConfig {
     pub nodes: Vec<String>, // List of node IDs
     #[serde(default)]
     pub config: HashMap<String, serde_yaml::Value>,
+}
+
+/// Which way a `uart_cross_link` carries bytes. A link drawn with one wire is
+/// simplex: the side with no TX wire has nothing to drive, so whatever its
+/// firmware transmits must never reach the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UartLinkDirection {
+    #[default]
+    Both,
+    AToB,
+    BToA,
+}
+
+impl UartLinkDirection {
+    /// The link's `direction` config key; absent means full duplex.
+    pub fn from_interconnect_config(config: &HashMap<String, serde_yaml::Value>) -> Result<Self> {
+        match config.get("direction").map(|v| v.as_str()) {
+            None => Ok(Self::Both),
+            Some(Some("both")) => Ok(Self::Both),
+            Some(Some("a_to_b")) => Ok(Self::AToB),
+            Some(Some("b_to_a")) => Ok(Self::BToA),
+            Some(_) => anyhow::bail!("direction must be one of both, a_to_b, b_to_a"),
+        }
+    }
+
+    /// Whether the endpoint on `side` (0 = node a, 1 = node b) drives the line.
+    pub fn transmits(self, side: u8) -> bool {
+        match self {
+            Self::Both => true,
+            Self::AToB => side == 0,
+            Self::BToA => side == 1,
+        }
+    }
 }
 
 impl EnvironmentManifest {
@@ -473,6 +507,21 @@ impl EnvironmentManifest {
             }
         }
 
+        if let Some(air) = self
+            .interconnects
+            .iter()
+            .find(|i| i.r#type == "ieee802154_air")
+        {
+            if self.interconnects.len() != 1 || !self.cosim_models.is_empty() || self.rf.is_some() {
+                anyhow::bail!(
+                    "ieee802154_air currently requires an isolated idealized radio world"
+                );
+            }
+            let members: HashSet<_> = air.nodes.iter().collect();
+            if members != node_ids || members.len() != air.nodes.len() {
+                anyhow::bail!("ieee802154_air must name every firmware node exactly once");
+            }
+        }
         self.validate_world_cosim(&node_ids)?;
 
         for (index, interconnect) in self.interconnects.iter().enumerate() {
@@ -510,19 +559,40 @@ impl EnvironmentManifest {
     }
 }
 
+/// Why a Flex manifest is refused where a system manifest is expected. Without
+/// it the user sees only serde's "missing field `chip`".
+const FLEX_MANIFEST_HINT: &str = "this is a Flex manifest (CPU-free portable firmware), not a system manifest with a `chip:`; run it with `labwired test --script <script>` whose `inputs.flex` names this file, or with `labwired flex-host`";
+
+/// A YAML mapping with the required Flex `ports:` and `cosim_models:` keys
+/// and no `chip:` is a Flex manifest.
+fn is_flex_manifest(yaml: &str) -> bool {
+    let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(yaml)
+    else {
+        return false;
+    };
+    map.contains_key("ports") && map.contains_key("cosim_models") && !map.contains_key("chip")
+}
+
 impl SystemManifest {
     /// Parse a System Manifest from a YAML string. Unlike [`Self::from_file`]
     /// this does no filesystem-relative `can-player` `path:` inlining (there is
     /// no base directory), so it is wasm-safe and handy for tests/embedding.
     pub fn from_yaml(yaml: &str) -> Result<Self> {
-        serde_yaml::from_str(yaml).context("Failed to parse System Manifest")
+        serde_yaml::from_str(yaml)
+            .map_err(|error| {
+                if is_flex_manifest(yaml) {
+                    anyhow::anyhow!(FLEX_MANIFEST_HINT)
+                } else {
+                    anyhow::Error::new(error)
+                }
+            })
+            .context("Failed to parse System Manifest")
     }
 
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let f = std::fs::File::open(path)?;
-        let mut manifest: SystemManifest =
-            serde_yaml::from_reader(f).context("Failed to parse System Manifest")?;
+        let yaml = std::fs::read_to_string(path)?;
+        let mut manifest = Self::from_yaml(&yaml)?;
         // can-player accepts `path:` as a CLI convenience; core itself only
         // ever sees `data:` (keeps std::fs out of the sim core → wasm-safe).
         let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -757,3 +827,32 @@ pub fn resolve_part_pack<'p>(
 #[cfg(test)]
 #[path = "lib_can_player_path_inline_tests.rs"]
 mod can_player_path_inline_tests;
+
+#[cfg(test)]
+mod flex_manifest_hint_tests {
+    use super::*;
+
+    #[test]
+    fn a_flex_manifest_is_named_where_a_system_manifest_is_expected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("system.yaml");
+        std::fs::write(
+            &path,
+            "schema_version: 1\nname: blink\nports: []\ncosim_models: []\n",
+        )
+        .unwrap();
+        let error = format!("{:#}", SystemManifest::from_file(&path).unwrap_err());
+        assert!(error.contains("this is a Flex manifest"), "{error}");
+        assert!(error.contains("inputs.flex"), "{error}");
+    }
+
+    #[test]
+    fn other_parse_errors_keep_the_serde_message() {
+        let error = format!(
+            "{:#}",
+            SystemManifest::from_yaml("name: t\nports: []\n").unwrap_err()
+        );
+        assert!(error.contains("missing field `chip`"), "{error}");
+        assert!(!error.contains("Flex manifest"), "{error}");
+    }
+}

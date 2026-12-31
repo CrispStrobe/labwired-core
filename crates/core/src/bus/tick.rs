@@ -666,6 +666,11 @@ impl SystemBus {
             dev.tick_with_bus(self);
             self.peripherals[i].dev = dev;
             self.finish_pad_claim_write(pad_claim_capture);
+            if self.peripherals[i].dev.wire_lines().is_some()
+                || self.peripherals[i].dev.claims_pads()
+            {
+                self.service_physical_pad_watchers();
+            }
             // A level source may have raised its line inside the bus tick
             // (nRF52 UARTE EasyDMA completion). Reconcile it here, the same
             // way the walk and the MMIO write path do.
@@ -713,6 +718,11 @@ impl SystemBus {
             let mut dev = std::mem::replace(&mut self.peripherals[i].dev, placeholder);
             dev.tick_with_bus_forced(self);
             self.peripherals[i].dev = dev;
+            if self.peripherals[i].dev.wire_lines().is_some()
+                || self.peripherals[i].dev.claims_pads()
+            {
+                self.service_physical_pad_watchers();
+            }
             // Keep the cached sets honest for the models that DO live on the
             // ordinary pass (a WiFi MAC that just went quiet), mirroring
             // `run_bus_tick_pass`.
@@ -1130,6 +1140,12 @@ impl SystemBus {
             // borrow).
             pending_mmio.extend(res.mmio_writes);
 
+            // An event's SHORT can start a DMA transfer inside the tick (nRF
+            // RADIO READY→START). No MMIO write follows to arm the bus tick.
+            if !res.fired_events.is_empty() {
+                self.refresh_bus_tick_index(peripheral_index);
+            }
+
             // Globalise event offsets (relative to peripheral window) into
             // absolute bus addresses so PPI sees them at the same address
             // firmware uses for CH[i].EEP.
@@ -1466,9 +1482,10 @@ impl SystemBus {
     /// bitmap from this ONE poll, so the two fabrics share identical
     /// level-derivation semantics (rebuilt from scratch → a source that stops
     /// asserting drops out on the next poll) and only their storage/routing
-    /// differ. Sources ≥ 128 (none on either SoC) are ignored.
-    fn poll_scheduler_matrix_sources(&mut self) -> [u64; 2] {
-        let mut asserted = [0u64; 2];
+    /// differ. The caller's bitmap width `N` (64-bit words) bounds the source IDs
+    /// kept: C3/classic 128, S3 family 192 (S31 has 169).
+    fn poll_scheduler_matrix_sources<const N: usize>(&mut self) -> [u64; N] {
+        let mut asserted = [0u64; N];
         // Fill each peripheral's asserted source IDs into ONE retained scratch
         // buffer (`matrix_irq_sources_into`) instead of allocating a fresh `Vec`
         // per peripheral per poll. Taken out so `self.peripherals` can be
@@ -1546,7 +1563,7 @@ impl SystemBus {
             return;
         }
         let mut routed = [0u32; 2];
-        let mut intr_status = [0u32; 4];
+        let mut intr_status = [0u32; super::interrupt_fabric::ESP32S3_STATUS_WORDS];
         for word in 0..self.irq_fabric.esp32s3.walk_sources.len() {
             let mut bits = self.irq_fabric.esp32s3.walk_sources[word]
                 | self.irq_fabric.esp32s3.sched_sources[word];
@@ -1592,7 +1609,7 @@ impl SystemBus {
     /// loads to discover which source fired, so the audit checks the bytes the
     /// GUEST would see and not an internal field that happens to back them.
     #[cfg(feature = "event-scheduler")]
-    fn esp32s3_intr_status_mirror(&self) -> [u32; 4] {
+    fn esp32s3_intr_status_mirror(&self) -> [u32; super::interrupt_fabric::ESP32S3_STATUS_WORDS] {
         /// `PRO_INTR_STATUS_REG_0` offset within the intmatrix bank.
         const INTR_STATUS_BASE: u64 = 0x18C;
         let Some(p) = self
@@ -1601,9 +1618,9 @@ impl SystemBus {
             .intmatrix_idx
             .and_then(|idx| self.peripherals.get(idx))
         else {
-            return [0; 4];
+            return [0; super::interrupt_fabric::ESP32S3_STATUS_WORDS];
         };
-        let mut out = [0u32; 4];
+        let mut out = [0u32; super::interrupt_fabric::ESP32S3_STATUS_WORDS];
         for (reg, word) in out.iter_mut().enumerate() {
             let mut bytes = [0u8; 4];
             for (i, b) in bytes.iter_mut().enumerate() {
@@ -1663,10 +1680,15 @@ impl SystemBus {
         if polled_routed != [0, 0] {
             audit.boundaries_with_routed_irq += 1;
         }
-        if polled_sched_sources != [0, 0] {
+        if polled_sched_sources.iter().any(|&w| w != 0) {
             audit.boundaries_with_sched_sources += 1;
-            audit.sched_source_union[0] |= polled_sched_sources[0];
-            audit.sched_source_union[1] |= polled_sched_sources[1];
+            for (u, w) in audit
+                .sched_source_union
+                .iter_mut()
+                .zip(polled_sched_sources)
+            {
+                *u |= w;
+            }
         }
         if cached_routed == polled_routed
             && cached_intr_status == polled_intr_status
@@ -1691,6 +1713,28 @@ impl SystemBus {
 
 #[cfg(feature = "event-scheduler")]
 impl SystemBus {
+    /// The walk-free tick has no subscriber work while its sole observer
+    /// is unarmed. Explicit writes and external drives still use the hooks
+    /// above, and a write that re-arms the observer adopts the current levels.
+    #[inline]
+    fn sample_gpio_edges_at_walk_free_tick(&mut self) {
+        if !self.gpio_edge_observers || self.irq_fabric.esp32c3.routing {
+            return;
+        }
+        if let Some(idx) = self.sole_gpio_edge_observer {
+            if !self.peripherals[idx].dev.gpio_edge_observation_active() {
+                self.last_gpio_in = None;
+                return;
+            }
+        }
+        // Some controllers receive explicit pin events without any input
+        // words on this bus. Rebuilding the routing table clears this cache.
+        if matches!(self.gpio_port_idx, Some([None, None, None, None])) {
+            return;
+        }
+        self.observe_gpio_edges_unconditional();
+    }
+
     /// Park a level-hold event chain (`EventResult::level_hold`) of
     /// peripheral `idx` while every line in `lines` stands in the NVIC:
     /// enabled, pending and level-marked. Returns false (the caller re-arms
@@ -1744,8 +1788,9 @@ impl SystemBus {
             self.refresh_esp32s3_sched_sources();
             self.recompute_esp32s3_irq_lines();
             true
-        } else if self.dport_idx.is_some() {
-            // Classic ESP32 DPORT. Claiming delivery here is what stops a
+        } else if self.dport_idx.is_some() || self.irq_fabric.esp32_classic.direct_lines {
+            // Classic ESP32 DPORT (or the ESP8266's fixed lines, which share
+            // the same walk/scheduler union with an identity route). Claiming delivery here is what stops a
             // matrix SOURCE id (UART0 = 34) reaching `pend_irq_for_event`,
             // which routes CPU exception numbers and would mis-route it.
             //
@@ -1820,6 +1865,13 @@ impl SystemBus {
             return;
         }
         let Some(idx) = self.dport_idx else {
+            if self.irq_fabric.esp32_classic.direct_lines {
+                // ESP8266: source ID == CPU interrupt bit (no matrix). Single
+                // core, so core 1 never sees a line.
+                let f = &self.irq_fabric.esp32_classic;
+                let lines = (f.walk_sources[0] | f.sched_sources[0]) as u32;
+                self.pending_cpu_irqs = [lines, 0];
+            }
             return;
         };
         let f = &self.irq_fabric.esp32_classic;
@@ -1872,7 +1924,7 @@ impl SystemBus {
         // walk `source_ids` never carry it), then recompute the routed bitmap +
         // INTR_STATUS mirror from the UNION via the shared body that the event
         // path also uses. This is the S3 twin of `aggregate_esp32c3_irqs`.
-        let mut asserted = [0u64; 2];
+        let mut asserted = [0u64; super::interrupt_fabric::ESP32S3_SOURCE_WORDS];
         for &src in source_ids {
             let idx = (src / 64) as usize;
             if idx < asserted.len() {
@@ -2030,7 +2082,7 @@ impl SystemBus {
             if self.esp32s3_irq_audit.is_some() {
                 self.audit_esp32s3_irq_boundary();
             }
-            self.observe_gpio_edges_if_live();
+            self.sample_gpio_edges_at_walk_free_tick();
             self.collect_enabled_nvic_interrupts(interrupts);
             return;
         }
@@ -2078,7 +2130,7 @@ impl SystemBus {
             if self.esp32s3_irq_audit.is_some() {
                 self.audit_esp32s3_irq_boundary();
             }
-            self.observe_gpio_edges_if_live();
+            self.sample_gpio_edges_at_walk_free_tick();
             let mut interrupts = Vec::new();
             self.collect_enabled_nvic_interrupts(&mut interrupts);
             return (interrupts, Vec::new());

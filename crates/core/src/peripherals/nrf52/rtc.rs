@@ -130,11 +130,10 @@ pub struct Nrf52Rtc {
     /// CPU cycle of the last advance (`Cell` so `&self` read-sync is idempotent).
     anchor: Cell<u64>,
     arm_seq: u32,
-    /// Cycles at which queued wakes arrive. Every wake re-evaluates the
-    /// counter and re-arms for what is due next, so a re-arm is queued only
-    /// when no wake already arrives by its deadline: repeated CC/INTEN
-    /// writes then leave a few live events, not one each.
-    live_wakes: Vec<u64>,
+    /// The next wake re-evaluates every channel. A nearer compare replaces
+    /// it, so a tickless kernel can reprogram CC without accumulating wakes
+    /// a full 24-bit wrap into the future.
+    wake_at: Option<u64>,
     /// IRQ latched by a lazy advance that has not yet been claimed by `on_event`.
     pending_irq: Cell<bool>,
     /// Event bitmap (INTEN/EVTEN bit positions) for PPI `fired_events` not yet
@@ -162,7 +161,7 @@ impl Default for Nrf52Rtc {
             clock: None,
             anchor: Cell::new(0),
             arm_seq: 0,
-            live_wakes: Vec::new(),
+            wake_at: None,
             pending_irq: Cell::new(false),
             pending_fired: Cell::new(0),
         }
@@ -241,13 +240,6 @@ impl Nrf52Rtc {
 
     fn capped_delay(d: u64) -> u64 {
         d.min(Self::WAKE_HORIZON)
-    }
-
-    /// A queued wake arrives in `[now, deadline]`.
-    fn wake_arrives_by(&self, now: u64, deadline: u64) -> bool {
-        self.live_wakes
-            .iter()
-            .any(|&at| at >= now && at <= deadline)
     }
 
     /// INTEN/EVTEN compare-bit mask: bits 16..16+num_cc.
@@ -662,6 +654,10 @@ impl Peripheral for Nrf52Rtc {
         self.advance_to(now_cycle);
     }
 
+    fn replaces_scheduled_wake(&self) -> bool {
+        true
+    }
+
     fn take_scheduled_events(&mut self) -> Vec<(u64, u32)> {
         if !self.scheduler_mode() || !self.running {
             return Vec::new();
@@ -677,10 +673,13 @@ impl Peripheral for Nrf52Rtc {
             }
         };
         if let Some(now) = self.clock.as_ref().map(|c| c.now()) {
-            if self.wake_arrives_by(now, now + delay) {
+            // MMIO schedules at now + 1 + delay. An earlier wake will
+            // re-evaluate this compare, even if already due this batch.
+            let deadline = now + 1 + delay;
+            if self.wake_at.is_some_and(|at| at <= deadline) {
                 return Vec::new();
             }
-            self.live_wakes.push(now + delay);
+            self.wake_at = Some(deadline);
         }
         self.arm_seq = self.arm_seq.wrapping_add(1);
         vec![(delay, self.arm_seq)]
@@ -696,20 +695,15 @@ impl Peripheral for Nrf52Rtc {
             return crate::sched::EventResult::default();
         }
         let now = sched.now();
-        self.live_wakes.retain(|&at| at > now);
         // Bring lazy free-running state up to the drain cycle; this
         // materialises events this wake was scheduled for (and is a no-op
         // if a prior COUNTER/EVENTS poll already advanced to `now`).
         self.advance_to(now);
         let irq = self.pending_irq.replace(false);
         let fired_mask = self.pending_fired.replace(0);
-        let next = self
-            .cycles_until_next_event()
-            .map(|d| Self::capped_delay(d.saturating_sub(1)))
-            .filter(|&d| !self.wake_arrives_by(now, now + d));
-        if let Some(d) = next {
-            self.live_wakes.push(now + d);
-        }
+        // Unlike the MMIO path, a self-reschedule is relative to now.
+        let next = self.cycles_until_next_event().map(Self::capped_delay);
+        self.wake_at = next.map(|d| now + d);
         crate::sched::EventResult {
             raise_own_irq: irq,
             fired_events: self.fired_mask_to_events(fired_mask),
@@ -722,6 +716,49 @@ impl Peripheral for Nrf52Rtc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct AdvanceCase {
+        lfclk_inc: u32,
+        lfclk_period: u32,
+        lfclk_accum: u32,
+        prescaler: u32,
+        prescaler_accum: u32,
+        counter: u32,
+        cycles: u64,
+        inten: u32,
+        evten: u32,
+        cc: [u32; 4],
+        expected: (bool, u32),
+        expected_counter: u32,
+        expected_tick: u32,
+        expected_ovrflw: u32,
+        expected_compare: [u32; 4],
+    }
+
+    fn rtc_for_advance_case(case: &AdvanceCase) -> Nrf52Rtc {
+        let mut rtc = Nrf52Rtc::new_with_cc(4);
+        rtc.lfclk_inc = case.lfclk_inc;
+        rtc.lfclk_period = case.lfclk_period;
+        rtc.lfclk_accum.set(case.lfclk_accum);
+        rtc.prescaler = case.prescaler;
+        rtc.prescaler_accum.set(case.prescaler_accum);
+        rtc.counter.set(case.counter);
+        rtc.inten = case.inten;
+        rtc.evten = case.evten;
+        rtc.cc = case.cc;
+        rtc.running = true;
+        rtc
+    }
+
+    fn rtc_advance_state(rtc: &Nrf52Rtc) -> (u32, u32, u32, u32, [u32; 4]) {
+        (
+            rtc.counter.get(),
+            rtc.lfclk_accum.get(),
+            rtc.prescaler_accum.get(),
+            rtc.events_tick.get(),
+            std::array::from_fn(|i| rtc.events_compare[i].get()),
+        )
+    }
 
     // Nordic nRF52840 PS, "Resolution versus overflow and the PRESCALER":
     // START, CLEAR and TRIGOVRFLW restart the divider. LFCLK itself is
@@ -827,47 +864,15 @@ mod tests {
         assert_eq!(r.read_u32(OFF_COUNTER).unwrap(), 0x00ff_fff0);
     }
 
-    struct AdvanceCase {
-        lfclk_inc: u32,
-        lfclk_period: u32,
-        lfclk_accum: u32,
-        prescaler: u32,
-        prescaler_accum: u32,
-        counter: u32,
-        cycles: u64,
-        inten: u32,
-        evten: u32,
-        cc: [u32; 4],
-        expected: (bool, u32),
-        expected_counter: u32,
-        expected_tick: u32,
-        expected_ovrflw: u32,
-        expected_compare: [u32; 4],
-    }
-
-    fn rtc_for_advance_case(case: &AdvanceCase) -> Nrf52Rtc {
-        let mut rtc = Nrf52Rtc::new_with_cc(4);
-        rtc.lfclk_inc = case.lfclk_inc;
-        rtc.lfclk_period = case.lfclk_period;
-        rtc.lfclk_accum.set(case.lfclk_accum);
-        rtc.prescaler = case.prescaler;
-        rtc.prescaler_accum.set(case.prescaler_accum);
-        rtc.counter.set(case.counter);
-        rtc.inten = case.inten;
-        rtc.evten = case.evten;
-        rtc.cc = case.cc;
-        rtc.running = true;
-        rtc
-    }
-
-    fn rtc_advance_state(rtc: &Nrf52Rtc) -> (u32, u32, u32, u32, [u32; 4]) {
-        (
-            rtc.counter.get(),
-            rtc.lfclk_accum.get(),
-            rtc.prescaler_accum.get(),
-            rtc.events_tick.get(),
-            std::array::from_fn(|i| rtc.events_compare[i].get()),
-        )
+    #[test]
+    fn tasks_restart_prescaler_on_scheduler_path() {
+        let mut probe = Nrf52Rtc::new_fast();
+        probe.attach_cycle_clock(CycleClock::default());
+        if !probe.uses_scheduler() {
+            return; // Feature-off build: only the legacy path exists.
+        }
+        start_restarts_partial_divider(true);
+        trigovrflw_restarts_partial_divider(true);
     }
 
     #[test]

@@ -11,15 +11,16 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 impl WasmSimulator {
-    /// Snapshot of the shared virtual-air TX trace ring buffer (last
-    /// ~200 BLE/proprietary frames pushed by any chip in this WASM
-    /// instance, most-recent-first). The playground's BLE-on-canvas
-    /// visualization polls this to render the packet trace panel; the
-    /// underlying state lives in a Rust static, so any WasmSimulator
-    /// can return the same snapshot — pick whichever chip is alive.
+    /// Recent-first nRF radio trace from this simulator's actual lab air.
+    /// A legacy standalone radio keeps its existing default-air behaviour.
     #[wasm_bindgen]
     pub fn air_trace_snapshot(&self) -> JsValue {
-        let trace = labwired_core::peripherals::nrf52::radio::virtual_air_trace_snapshot();
+        let trace = self
+            .machine
+            .as_ref()
+            .and_then(|machine| machine.bus.nrf_air())
+            .map(|air| air.trace_snapshot())
+            .unwrap_or_default();
         serde_wasm_bindgen::to_value(&trace).unwrap_or(JsValue::NULL)
     }
 
@@ -228,8 +229,7 @@ impl WasmSimulator {
         // One ring, one read. FDCAN (H5) and bxCAN (F1/F4) both record into it,
         // so a third CAN controller family joins by recording — not by adding a
         // downcast arm here that someone has to remember to write.
-        let snapshots =
-            labwired_core::peripherals::can_trace_snapshot_all(&machine.bus.bus_trace_snapshot());
+        let snapshots = machine.bus.bus_trace.can_frames(None);
 
         serde_wasm_bindgen::to_value(&snapshots).unwrap_or(JsValue::NULL)
     }
@@ -506,6 +506,28 @@ impl WasmSimulator {
             .as_ref()
             .map(|machine| machine.analog_trace_snapshot(cursor))
             .unwrap_or_default()
+    }
+}
+
+/// Parse once per database, then decode payloads from the CAN trace as they arrive.
+#[wasm_bindgen]
+pub struct CanDbcDecoder {
+    dbc: labwired_core::network::dbc::Dbc,
+}
+
+#[wasm_bindgen]
+impl CanDbcDecoder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(source: &str) -> Result<CanDbcDecoder, JsValue> {
+        let dbc = labwired_core::network::dbc::Dbc::parse(source).map_err(JsValue::from)?;
+        Ok(Self { dbc })
+    }
+
+    /// Data frames only. The caller retains the original timestamps and raw bytes.
+    pub fn decode(&self, id: u32, extended: bool, data: &[u8]) -> Result<JsValue, JsValue> {
+        let value = self.dbc.decode(id, extended, data).map_err(JsValue::from)?;
+        serde::Serialize::serialize(&value, &serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 }
 

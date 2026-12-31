@@ -273,6 +273,7 @@ pub struct Esp32c3Gpio {
     /// C3 map. Each chip selects its own matrix layout above.
     c5_register_map: bool,
     c61_register_map: bool,
+    s31_register_map: bool,
     /// Peripheral input signals bound to wire lines (`FUNCn_IN_SEL_CFG`).
     in_routes: crate::peripherals::esp_gpio_net::MatrixInputs,
     /// Pads on a world `gpio_net` ([`PinPort::join_wire`]).
@@ -315,6 +316,7 @@ impl Esp32c3Gpio {
             layout: C3_MATRIX,
             c5_register_map: false,
             c61_register_map: false,
+            s31_register_map: false,
             in_routes: Default::default(),
             net_pads: 0,
             wire_edges: Vec::new(),
@@ -365,6 +367,22 @@ impl Esp32c3Gpio {
             c61_register_map: true,
             ..Self::new()
         }
+    }
+
+    /// S31 low GPIO bank subset. gpio_reg.h: OUT, ENABLE and IN
+    /// share C5 offsets, FUNC0_OUT_SEL_CFG resets to 256 at 0xaf4.
+    pub fn for_esp32s31() -> Self {
+        let mut gpio = Self {
+            s31_register_map: true,
+            layout: MatrixLayout {
+                i2c_scl: u32::MAX,
+                i2c_sda: u32::MAX,
+                ..C5_MATRIX
+            },
+            ..Self::with_intr_source(61) // interrupts.h ETS_GPIO_INTR0_SOURCE
+        };
+        gpio.out_sel.fill(256);
+        gpio
     }
 
     /// Register an off-chip observer for GPIO_OUT latch transitions.
@@ -422,29 +440,43 @@ impl Esp32c3Gpio {
         (1u32 << self.pin_count) - 1
     }
 
-    fn normalize_register_offset(&self, offset: u64) -> u64 {
-        if !self.c5_register_map && !self.c61_register_map {
-            return offset;
+    fn normalize_register_offset(&self, offset: u64) -> Option<u64> {
+        if !self.c5_register_map && !self.c61_register_map && !self.s31_register_map {
+            return Some(offset);
         }
         let word = offset & !3;
         let byte = offset & 3;
+        // S31 gpio_reg.h GPIO_PIN0_REG, GPIO_FUNC0_{IN,OUT}_SEL_CFG_REG
+        if self.s31_register_map && (0xf4..0xf4 + self.pin_count as u64 * 4).contains(&word) {
+            return Some(PIN0 + offset - 0xf4);
+        }
+        let word = if self.s31_register_map && word >= 0x2f4 {
+            word - 0x20
+        } else {
+            word
+        };
         if (0x2D4..0x2D4 + (INPUT_SIGNAL_COUNT as u64) * 4).contains(&word) {
-            return FUNC_IN_SEL + (word - 0x2D4) + byte;
+            return Some(FUNC_IN_SEL + (word - 0x2D4) + byte);
         }
         if (0xAD4..0xAD4 + (self.pin_count as u64) * 4).contains(&word) {
-            return FUNC_OUT_SEL + (word - 0xAD4) + byte;
+            return Some(FUNC_OUT_SEL + (word - 0xAD4) + byte);
         }
         let canonical = match word {
-            // C3's enable bank has moved on C5/C61. These unmodelled
-            // addresses must not remain aliases for the old C3 registers.
-            0x20 | 0x24 | 0x28 => return !3 | byte,
+            OUT | OUT_W1TS | OUT_W1TC => word,
             0x34 => ENABLE,
             0x38 => ENABLE_W1TS,
             0x3C => ENABLE_W1TC,
             0x64 => IN,
-            _ => return offset,
+            // S31 gpio_reg.h low bank STATUS, STATUS_W1TS/W1TC, INT_0.
+            0x74 if self.s31_register_map => STATUS,
+            0x78 if self.s31_register_map => STATUS_W1TS,
+            0x7c if self.s31_register_map => STATUS_W1TC,
+            0xa4 if self.s31_register_map => PCPU_INT,
+            // Do not expose a second copy of the C3 register file under
+            // unmodelled C5/C61 addresses (e.g. 0x24 is not ENABLE_W1TS).
+            _ => return None,
         };
-        canonical | byte
+        Some(canonical | byte)
     }
 
     /// Wire the shared I²C0 line-level cell (the same `Arc` the C3 I²C bit
@@ -606,7 +638,7 @@ impl Esp32c3Gpio {
             .iter()
             .enumerate()
             .fold(0, |mask, (pin, word)| {
-                if word & (1 << 8) != 0 {
+                if word & super::io_mux::FUN_WPU != 0 {
                     mask | (1 << pin)
                 } else {
                     mask
@@ -714,16 +746,28 @@ impl Esp32c3Gpio {
     /// routes to a peripheral that publishes its wire is driven by it; one
     /// routed to a peripheral that publishes nothing has no known drive
     /// (`None`), so a world refuses it. Otherwise ENABLE drives the latch and
-    /// an open-drain (`PAD_DRIVER`) 1 is released. The pull is the IO_MUX
-    /// `FUN_WPU` bit.
+    /// an open-drain (`PAD_DRIVER`) 1 is released. IO_MUX supplies the weak pull even on a driven pad.
     fn pad_driver(&self, pin: u8) -> Option<crate::pins::PadDriver> {
         use crate::pins::{PadDriver, Pull};
         if pin >= self.pin_count {
             return None;
         }
         let mask = 1u32 << pin;
-        let pull = if self.io_mux_pullup_mask() & mask != 0 {
+        let control = self
+            .pad_controls
+            .as_ref()
+            .and_then(|bank| {
+                bank.read()
+                    .expect("ESP32-C3 IO_MUX pad controls poisoned")
+                    .get(usize::from(pin))
+                    .copied()
+            })
+            .unwrap_or_default();
+        // Keep GPIO_IN's pull-up precedence if firmware sets both bits.
+        let pull = if control & super::io_mux::FUN_WPU != 0 {
             Pull::Up
+        } else if control & super::io_mux::FUN_WPD != 0 {
+            Pull::Down
         } else {
             Pull::None
         };
@@ -903,8 +947,25 @@ impl Esp32c3Gpio {
         }
     }
 
+    // S31 gpio_reg.h PINn.INT_TYPE[9:7] = 4 low / 5 high. A level
+    // remains asserted across a STATUS_W1TC while the pad is active.
+    fn raw_status(&self) -> u32 {
+        if !self.s31_register_map {
+            return self.status;
+        }
+        let mut status = self.status;
+        for (pin, cfg) in self.pin_cfg[..self.pin_count as usize].iter().enumerate() {
+            let kind = (cfg >> 7) & 7;
+            if matches!(kind, 4 | 5) && ((self.effective_input() >> pin) & 1 == kind - 4) {
+                status |= 1 << pin;
+            }
+        }
+        status
+    }
+
     fn cpu_interrupt_status(&self) -> u32 {
-        let mut pending = self.status & IRQ_PIN_MASK;
+        // S31 gpio_reg.h PINn.INT_ENA[13] enables GPIO_INT_0.
+        let mut pending = self.raw_status() & IRQ_PIN_MASK;
         let mut enabled = 0;
         while pending != 0 {
             let pin = pending.trailing_zeros();
@@ -933,7 +994,7 @@ impl Esp32c3Gpio {
             ENABLE | ENABLE_W1TS | ENABLE_W1TC => self.enable,
             STRAP => self.strap,
             IN => self.effective_input(),
-            STATUS | STATUS_W1TS | STATUS_W1TC => self.status,
+            STATUS | STATUS_W1TS | STATUS_W1TC => self.raw_status(),
             PCPU_INT => self.cpu_interrupt_status(),
             PCPU_NMI_INT | CPUSDIO_INT => self.status,
             off => {
@@ -1181,6 +1242,14 @@ impl Peripheral for Esp32c3Gpio {
         (offset == IN).then(|| self.effective_input())
     }
 
+    fn runtime_snapshot(&self) -> Vec<u8> {
+        self.capture_runtime_state()
+    }
+
+    fn restore_runtime_snapshot(&mut self, bytes: &[u8]) -> SimResult<()> {
+        self.restore_runtime_state(bytes)
+    }
+
     fn register_esp_gpio_observer(
         &mut self,
         observer: std::sync::Arc<dyn crate::peripherals::device::GpioObserver>,
@@ -1207,7 +1276,9 @@ impl Peripheral for Esp32c3Gpio {
     /// every status/interrupt register stays [`SideEffecting`](MmioAccessClass::SideEffecting)
     /// so a display bit-bang or an INT_ST poll still disqualifies the skip.
     fn mmio_access_class(&self, offset: u64) -> MmioAccessClass {
-        let offset = self.normalize_register_offset(offset);
+        let Some(offset) = self.normalize_register_offset(offset) else {
+            return MmioAccessClass::SideEffecting;
+        };
         match offset & !3 {
             IN | STRAP => MmioAccessClass::SideEffectFree,
             _ => MmioAccessClass::SideEffecting,
@@ -1219,7 +1290,9 @@ impl Peripheral for Esp32c3Gpio {
     }
 
     fn read(&self, offset: u64) -> SimResult<u8> {
-        let offset = self.normalize_register_offset(offset);
+        let Some(offset) = self.normalize_register_offset(offset) else {
+            return Ok(0);
+        };
         let word_off = offset & !3;
         let byte_off = (offset & 3) * 8;
         let word = self.read_word(word_off);
@@ -1227,14 +1300,18 @@ impl Peripheral for Esp32c3Gpio {
     }
 
     fn peek(&self, offset: u64) -> Option<u8> {
-        let offset = self.normalize_register_offset(offset);
+        let Some(offset) = self.normalize_register_offset(offset) else {
+            return Some(0);
+        };
         let word_off = offset & !3;
         let byte_off = (offset & 3) * 8;
         Some(((self.read_word(word_off) >> byte_off) & 0xFF) as u8)
     }
 
     fn write(&mut self, offset: u64, value: u8) -> SimResult<()> {
-        let offset = self.normalize_register_offset(offset);
+        let Some(offset) = self.normalize_register_offset(offset) else {
+            return Ok(());
+        };
         let word_off = offset & !3;
         let byte_off = offset & 3;
         self.mutate_pads(|g| {
@@ -1256,10 +1333,12 @@ impl Peripheral for Esp32c3Gpio {
     }
 
     fn write_u16(&mut self, offset: u64, value: u16) -> SimResult<()> {
-        let canonical = self.normalize_register_offset(offset);
-        if canonical & 1 == 0 {
-            let word_off = canonical & !3;
-            let shift = (canonical & 3) * 8;
+        let Some(mapped) = self.normalize_register_offset(offset) else {
+            return Ok(());
+        };
+        if offset & 1 == 0 {
+            let word_off = mapped & !3;
+            let shift = (offset & 3) * 8;
             if matches!(
                 word_off,
                 OUT_W1TS | OUT_W1TC | ENABLE_W1TS | ENABLE_W1TC | STATUS_W1TS | STATUS_W1TC
@@ -1277,11 +1356,11 @@ impl Peripheral for Esp32c3Gpio {
     }
 
     fn write_u32(&mut self, offset: u64, value: u32) -> SimResult<()> {
-        let canonical = self.normalize_register_offset(offset);
-        if canonical & 3 == 0 {
-            self.mutate_pads(|g| {
-                g.with_own_drive_edges(canonical, |g| g.write_word(canonical, value))
-            });
+        let Some(mapped) = self.normalize_register_offset(offset) else {
+            return Ok(());
+        };
+        if offset & 3 == 0 {
+            self.mutate_pads(|g| g.with_own_drive_edges(mapped, |g| g.write_word(mapped, value)));
             Ok(())
         } else {
             for i in 0..4 {
@@ -1293,7 +1372,7 @@ impl Peripheral for Esp32c3Gpio {
 
     fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
-            "layout": if self.c5_register_map {
+            "layout": if self.s31_register_map { "esp32s31_gpio" } else if self.c5_register_map {
                 "esp32c5_direct_gpio_i2c_matrix"
             } else if self.c61_register_map {
                 "esp32c61_gpio_i2c_matrix"
@@ -1578,15 +1657,13 @@ chip: "../chips/esp32c3.yaml"
                 .as_any_mut()
                 .and_then(|any| any.downcast_mut::<Esp32c3Gpio>())
                 .expect("C3 GPIO model");
-            assert_eq!(
-                gpio.read_gpio_input(4),
-                Some(true),
-                "the cold IO_MUX FUN_WPU bit releases a floating GPIO4"
-            );
-            assert_eq!(gpio.read_gpio_pad(4), Some(true));
+            assert_eq!(gpio.read_gpio_input(4), Some(false));
+            assert_eq!(gpio.read_gpio_pad(4), Some(false));
+            assert_eq!(gpio.read_gpio_input(9), Some(true));
+            assert_eq!(gpio.read_gpio_pad(9), Some(true));
         }
 
-        assert_eq!(bus.read_u32(IO_MUX_GPIO4).unwrap(), 0x0000_0b00);
+        assert_eq!(bus.read_u32(IO_MUX_GPIO4).unwrap(), 0x0000_0a00);
         bus.write_u32(IO_MUX_GPIO4, 0x0000_1a02)
             .expect("emulate Arduino pinMode(GPIO4, INPUT)");
 
@@ -1890,10 +1967,11 @@ chip: "../chips/esp32c3.yaml"
             SystemBus::from_config(&chip, &manifest).expect("construct fresh C3 bus");
         let resumed_cpu = crate::system::riscv::configure_riscv(&mut resumed_bus);
         let mut resumed = crate::Machine::new(resumed_cpu, resumed_bus);
+        resumed.bus.write_u32(IO_MUX_GPIO4, 0x1b02).unwrap();
         assert_ne!(
             resumed.bus.read_u32(GPIO_IN).unwrap() & (1 << 4),
             0,
-            "fresh C3 IO_MUX starts with its descriptor FUN_WPU reset"
+            "explicit pull-up raises GPIO4 before snapshot restore"
         );
 
         resumed
@@ -2121,3 +2199,6 @@ chip: "../chips/esp32c3.yaml"
         assert!(!gpio.irq_line());
     }
 }
+
+#[path = "gpio_snapshot.rs"]
+mod runtime_snapshot;

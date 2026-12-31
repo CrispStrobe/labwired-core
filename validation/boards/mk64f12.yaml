@@ -28,3 +28,4 @@ models:
 - configs/peripherals/mk64f12/pmc.yaml
 - configs/peripherals/mk64f12/osc.yaml
 - configs/systems/frdm-k64f.yaml
+- crates/core/src/peripherals/kinetis_adc16.rs

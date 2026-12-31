@@ -139,7 +139,7 @@ metadata:
   config_keys:
     - { name: i2c_address, ty: int, doc: "7-bit slave address. Defaults to 0x52 (MISO/ADDR low); 0x53 with MISO/ADDR high." }
   inputs:
-    - { key: tvoc, label: "TVOC", unit: "ppb", min: 0, max: 65000, default: 100 }
-    - { key: eco2, label: "eCO2", unit: "ppm", min: 400, max: 65000, default: 600 }
-    - { key: aqi, label: "AQI-UBA", unit: "", min: 1, max: 5, default: 2 }
-    - { key: validity, label: "Validity flag (0 ok, 1 warm-up, 2 start-up, 3 invalid)", unit: "", min: 0, max: 3, default: 0 }
+    - { key: tvoc, label: "TVOC", unit: "ppb", min: 0, max: 65000, default: 100, expr_scale: 1.0 }
+    - { key: eco2, label: "eCO2", unit: "ppm", min: 400, max: 65000, default: 600, expr_scale: 1.0 }
+    - { key: aqi, label: "AQI-UBA", unit: "", min: 1, max: 5, default: 2, expr_scale: 1.0 }
+    - { key: validity, label: "Validity flag (0 ok, 1 warm-up, 2 start-up, 3 invalid)", unit: "", min: 0, max: 3, default: 0, expr_scale: 1.0 }

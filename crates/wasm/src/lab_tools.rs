@@ -15,7 +15,7 @@
 //! [`WasmSimulator::new_from_config`] keeps its build inputs and a journal of
 //! every call that changes the machine (steps and stimulus). A snapshot is a
 //! copy of that journal up to now plus a digest of the machine (cycles, core
-//! registers, main RAM). A restore builds a fresh machine from the same inputs,
+//! registers, main RAM, firmware exit status). A restore uses the same inputs,
 //! replays the snapshot's own journal and compares the digest. Each snapshot
 //! keeps its own copy because a restore rolls the live journal back: a later
 //! snapshot, or one taken on a branch the run left, must still restore. The
@@ -61,6 +61,7 @@ pub(crate) enum Op {
     Step(u32),
     StepSingle,
     StepBatch(u32),
+    StepBatchWithWorkLimit(u32, u32),
     StepEsp32Aids(u32),
     StepExternalMechanical(u64, u32),
     ObserveExternalMechanical,
@@ -110,6 +111,7 @@ impl Op {
             Op::Step(_)
                 | Op::StepSingle
                 | Op::StepBatch(_)
+                | Op::StepBatchWithWorkLimit(_, _)
                 | Op::StepEsp32Aids(_)
                 | Op::StepExternalMechanical(_, _)
         )
@@ -237,6 +239,10 @@ impl WasmSimulator {
             Op::Step(n) => self.step(*n),
             Op::StepSingle => self.step_single(),
             Op::StepBatch(n) => self.step_batch(*n).map(|_| ()),
+            Op::StepBatchWithWorkLimit(cycles, work) => self
+                .step_batch_with_work_limit_recorded(*cycles, *work)
+                .map(|_| ())
+                .map_err(crate::cosim::AdvanceFailure::into_js),
             Op::StepEsp32Aids(n) => self.step_with_esp32_aids(*n),
             Op::StepExternalMechanical(target, fuel) => self
                 .step_external_mechanical_to(*target as f64, *fuel)
@@ -402,6 +408,9 @@ impl WasmSimulator {
         let m = self.machine_s()?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         m.total_cycles.hash(&mut h);
+        // A stopped guest can have the same registers and RAM as a runnable
+        // one. Include both the stop flag and the exact code, including zero.
+        self.firmware_exit_code.hash(&mut h);
         let n = DebugControl::get_register_names(m).len();
         for i in 0..n {
             DebugControl::read_core_reg(m, i as u8).hash(&mut h);
@@ -429,8 +438,8 @@ impl WasmSimulator {
         if digest != point.digest || cycles != point.cycles {
             return Err(format!(
                 "restore refused: the replay reached cycle {cycles}, the saved state is at cycle \
-                 {}, and their registers or RAM differ. Something changed the machine that the \
-                 journal does not record (for example a memory read with side effects). The \
+                 {}, and their registers, RAM or firmware exit status differ. Something changed the \
+                 machine outside the journal (for example a memory read with side effects). The \
                  current state is unchanged.",
                 point.cycles
             ));
@@ -509,6 +518,15 @@ impl WasmSimulator {
         if let Some(why) = self.snapshot_refusal() {
             return Err(format!("cannot run a fault experiment: {why}"));
         }
+        // Lockstep steps the core directly. The Wasm wrapper already consumed
+        // the exit event, so the core alone would resume past the exit.
+        if !from_boot {
+            if let Some(code) = self.firmware_exit_code {
+                return Err(format!(
+                    "firmware exited with {code}. Start the fault experiment from boot."
+                ));
+            }
+        }
         let journal = self.journal_prefix(if from_boot {
             self.boot_mark()
         } else {
@@ -542,12 +560,6 @@ impl WasmSimulator {
         Ok(())
     }
 
-    /// Firmware coverage as JSON. With live recording on
-    /// ([`Self::enable_coverage_s`]) it is what ran since recording started
-    /// (`"method": "live"`). Otherwise it is measured from power-on: a fresh
-    /// copy replays every recorded call with an observer attached from the
-    /// first instruction (`"method": "replay"`), which is exact because the
-    /// simulator is deterministic, and costs re-simulating the run.
     /// The fault verdict as JSON, or `None` when nothing faulted. See
     /// [`WasmSimulator::fault_verdict`].
     pub(crate) fn fault_verdict_s(&self) -> Result<Option<String>, String> {
@@ -579,6 +591,12 @@ impl WasmSimulator {
         Ok(json)
     }
 
+    /// Firmware coverage as JSON. With live recording on
+    /// ([`Self::enable_coverage_s`]) it is what ran since recording started
+    /// (`"method": "live"`). Otherwise it is measured from power-on: a fresh
+    /// copy replays every recorded call with an observer attached from the
+    /// first instruction (`"method": "replay"`), which is exact because the
+    /// simulator is deterministic, and costs re-simulating the run.
     pub(crate) fn coverage_report_s(&self) -> Result<String, String> {
         let live = self.tools.borrow().coverage.clone();
         let (obs, method, cycles) = match live {
@@ -663,7 +681,8 @@ impl WasmSimulator {
     ///
     /// Two fresh copies of this machine are built and brought to the same
     /// point: the current one, or the start of the run when `from_boot` is
-    /// true. This simulator is not changed.
+    /// true. After firmware exit only a run from boot is available.
+    /// This simulator is not changed.
     #[wasm_bindgen]
     pub fn fault_experiment(&self, plan_json: &str, from_boot: bool) -> Result<String, JsValue> {
         self.fault_experiment_s(plan_json, from_boot).map_err(js)
@@ -702,7 +721,7 @@ impl WasmSimulator {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     //! The browser entry points, driven natively on the committed nRF54L15
     //! smart-ring probe (a Cortex-M33 image with DWARF that prints four I²C
     //! WHO_AM_I answers and "probe done" inside 20 000 cycles).
@@ -714,7 +733,7 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
-    fn ring() -> WasmSimulator {
+    pub(crate) fn ring() -> WasmSimulator {
         let sys = root().join("examples/nrf54l15-smart-ring/system.yaml");
         let system_yaml = std::fs::read_to_string(&sys).unwrap();
         let manifest: labwired_config::SystemManifest = serde_yaml::from_str(&system_yaml).unwrap();
@@ -843,7 +862,7 @@ mod tests {
         }
     }
 
-    /// Everything a user can observe: cycles, registers, RAM (the digest) and
+    /// Compare cycles, registers, RAM, firmware exit status (the digest) and
     /// the console printed since the last drain.
     fn trace(sim: &WasmSimulator) -> (u64, u64, Vec<u8>) {
         (
@@ -914,6 +933,48 @@ mod tests {
         assert_eq!(sim.machine_s().unwrap().total_cycles, 5_000);
     }
 
+    #[test]
+    fn work_limited_steps_preserve_limits_and_replay_without_js_serialization() {
+        let mut sim = ring();
+        for (cycles, work) in [(50_000, 250), (90_000, 1000), (90_000, 1000)] {
+            let report = sim
+                .step_batch_with_work_limit_recorded(cycles, work)
+                .unwrap_or_else(|_| panic!("bounded step failed"));
+            assert!(report.executed_cycles > 0);
+            assert!(report.work_limit_reached);
+        }
+        let expected_journal = vec![
+            (Op::StepBatchWithWorkLimit(50_000, 250), 1),
+            (Op::StepBatchWithWorkLimit(90_000, 1000), 2),
+        ];
+        assert_eq!(sim.tools.borrow().journal, expected_journal);
+        let expected_digest = sim.digest_s().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&sim.snapshot_save_s(None).unwrap()).unwrap();
+        sim.step_batch(1000).unwrap();
+        sim.snapshot_restore_s(saved["id"].as_u64().unwrap() as u32)
+            .unwrap();
+        assert_eq!(sim.digest_s().unwrap(), expected_digest);
+        assert_eq!(sim.tools.borrow().journal, expected_journal);
+    }
+
+    #[test]
+    fn work_limited_step_keeps_breakpoint_stops_distinct_from_budget_yields() {
+        let mut probe = ring();
+        let initial_pc = probe.machine_s().unwrap().cpu.get_pc();
+        probe.step_single().unwrap();
+        let breakpoint = probe.machine_s().unwrap().cpu.get_pc();
+        assert_ne!(breakpoint, initial_pc);
+        let mut sim = ring();
+        sim.machine.as_mut().unwrap().add_breakpoint(breakpoint);
+        let report = sim
+            .step_batch_with_work_limit_recorded(50_000, 1000)
+            .unwrap_or_else(|_| panic!("bounded step failed"));
+        assert!(report.executed_cycles > 0);
+        assert!(!report.work_limit_reached);
+        assert_eq!(sim.machine_s().unwrap().cpu.get_pc(), breakpoint);
+    }
+
     /// A later snapshot still restores after an earlier one rolled the run
     /// back, also after the run went on down a different branch. Before the
     /// fix, restoring `a` cut the journal to `a`'s point and restoring `b`
@@ -955,6 +1016,34 @@ mod tests {
     }
 
     #[test]
+    fn replay_checks_exit_status_before_replacing_the_machine() {
+        let mut sim = ring();
+        sim.step_batch(1_000).unwrap();
+        let running: serde_json::Value =
+            serde_json::from_str(&sim.snapshot_save_s(None).unwrap()).unwrap();
+        // Inject an unjournaled successful exit without touching cycles,
+        // registers or RAM. Replay would silently restart this guest.
+        sim.firmware_exit_code = Some(0);
+        let stopped: serde_json::Value =
+            serde_json::from_str(&sim.snapshot_save_s(None).unwrap()).unwrap();
+        let zero = sim.digest_s().unwrap();
+        sim.firmware_exit_code = Some(42);
+        assert_ne!(sim.digest_s().unwrap(), zero);
+        let err = sim
+            .snapshot_restore_s(stopped["id"].as_u64().unwrap() as u32)
+            .unwrap_err();
+        assert!(err.contains("firmware exit status"), "{err}");
+        assert_eq!(sim.firmware_exit_code().unwrap(), Some(42));
+        assert_eq!(sim.step_batch(100).unwrap(), 0);
+
+        // A genuine rewind to the earlier running point must still work.
+        sim.snapshot_restore_s(running["id"].as_u64().unwrap() as u32)
+            .unwrap();
+        assert_eq!(sim.firmware_exit_code().unwrap(), None);
+        assert!(sim.step_batch(100).unwrap() > 0);
+    }
+
+    #[test]
     fn a_change_the_journal_cannot_see_refuses_the_restore() {
         let mut sim = ring();
         sim.step_batch(1_000).unwrap();
@@ -986,6 +1075,21 @@ mod tests {
     }
 
     #[test]
+    fn stopped_guest_allows_only_a_fault_experiment_from_boot() {
+        let mut sim = ring();
+        sim.step_batch(200).unwrap();
+        sim.firmware_exit_code = Some(0);
+        let before = sim.digest_s().unwrap();
+        let plan = r#"{"until_cycle": 500, "faults": []}"#;
+        let err = sim.fault_experiment_s(plan, false).unwrap_err();
+        assert!(err.contains("firmware exited with 0"), "{err}");
+        let report: serde_json::Value =
+            serde_json::from_str(&sim.fault_experiment_s(plan, true).unwrap()).unwrap();
+        assert_eq!(report["start_cycle"], 0);
+        assert_eq!(sim.digest_s().unwrap(), before);
+    }
+
+    #[test]
     fn fault_experiment_matches_the_core_engine_and_repeats() {
         let mut sim = ring();
         sim.step_batch(200).unwrap();
@@ -1008,7 +1112,24 @@ mod tests {
             {"at_cycle": 500, "kind": "register_bit_flip", "register": "pc", "bit": 28}]}"#;
         let r: serde_json::Value =
             serde_json::from_str(&sim.fault_experiment_s(pc, true).unwrap()).unwrap();
+        // A bad fetch vectors to the ring firmware's HardFault self-loop.
+        assert_eq!(r["verdict"], "output_changed");
+        assert_eq!(r["faulted"]["pc"], 0x40);
+        assert!(r["faulted"]["stopped"].is_null());
+
+        // Repeating the fault inside HardFault must still report a crash.
+        let nested = r#"{"until_cycle": 20000, "faults": [
+            {"at_cycle": 500, "kind": "register_bit_flip", "register": "pc", "bit": 28},
+            {"at_cycle": 510, "kind": "register_bit_flip", "register": "pc", "bit": 28}]}"#;
+        let r: serde_json::Value =
+            serde_json::from_str(&sim.fault_experiment_s(nested, true).unwrap()).unwrap();
+        assert_eq!(r["injected"].as_array().unwrap().len(), 2);
+        assert_eq!(r["injected"][1]["pc"], 0x40);
         assert_eq!(r["verdict"], "crashed");
+        assert!(r["faulted"]["stopped"]
+            .as_str()
+            .unwrap()
+            .contains("Memory access violation"));
         assert_eq!(
             sim.machine_s().unwrap().total_cycles,
             200,

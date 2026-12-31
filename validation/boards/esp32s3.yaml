@@ -16,9 +16,9 @@ models:
 - crates/core/src/peripherals/esp_systimer.rs
 - crates/core/src/peripherals/esp_rtc_io.rs
 - crates/core/src/cpu/xtensa_jit
-- crates/core/src/system/xtensa/esp32s3.rs
 - configs/chips/esp32s3.yaml
 - configs/peripherals/esp32s3
+- crates/core/src/peripherals/esp_twai.rs
 note: 'Deep model: 36 peripheral models + full Xtensa LX7 JIT; boots real firmware in sim (green e2e i2c_tmp102/hello_world/xtensa_exec/e-paper).
   WDEV Wi-Fi MAC at 0x60033000 attaches to wifi-ap, but see KNOWN GAPS (4) — that model is literally the
   C3''s and is UNVERIFIED on S3 silicon. Silicon anchor is reset-state (9 regs) on the firmware-path bus.

@@ -152,6 +152,7 @@ USAGE
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -315,6 +316,9 @@ FIXTURES = {
     # i.MX RT1064's smoke image executes directly from DTCM. It is still an
     # ordinary Cortex-M ELF to the runner; only its link origins differ.
     ("arm", 0x20000000, 0x20010000): ("imxrt", SPIN_CORTEX_M),
+    # N657 AXISRAM2. The spin ELF has no FSBL header, so its valid
+    # vector table is at the slot base, as preferred by Machine::reset.
+    ("arm", 0x34180000, 0x341C0000): ("stm32n6", SPIN_CORTEX_M),
     ("riscv", 0x42000000, 0x3FC80000): ("esp32c3", SPIN_RISCV),
     ("riscv", 0x42000000, 0x40800000): ("esp32c6", SPIN_RISCV),
     ("xtensa-lx6", 0x400D0000, 0x3FFB0000): ("esp32", SPIN_XTENSA_ESP32),
@@ -336,6 +340,22 @@ FIXTURES = {
 # their own chip config and get their own baseline. A generic CPU-only smoke
 # fixture must not stand in for an unimplemented board platform.
 WAIVED: dict[str, str] = {
+    "esp32s31": (
+        "The ESP32-S31 maps XIP flash at 0x40000000 and HP SRAM at 0x2F000000 "
+        "and boots only through the vendor rev0 ROM, which stays outside the "
+        "repo. CI does not yet build a perf-spin fixture for this link map. "
+        "No throughput claim is made for this part yet."
+    ),
+    "sixg301": (
+        "The Silicon Labs SiXG301 (Series 3) maps flash at 0x01000000 and RAM "
+        "at 0x20000000; CI does not yet build a perf-spin fixture for this "
+        "Series-3 link map. No throughput claim is made for this part yet."
+    ),
+    "ch32v307vct6": (
+        "The CH32V307 model runs RV32IMAFC with WCH/F1-layout peripherals; CI "
+        "has no perf-spin fixture built for this memory map. No throughput "
+        "claim is made for this part yet."
+    ),
     "ch32l103c8t6": (
         "The CH32L103 model runs RV32IMAC with F1-layout peripherals; CI "
         "has no perf-spin fixture built for this memory map. No throughput "
@@ -406,6 +426,12 @@ WAIVED: dict[str, str] = {
         "flash through the S2 MMU (flash 0x40080000, RAM 0x3FFB0000), proven by "
         "the Arduino matrix row. Same LX7 map as esp32s2, for which no Xtensa "
         "perf-spin build exists, so no throughput claim is made for this part."
+    ),
+    "esp8266": (
+        "ESP8266EX Xtensa LX106 CALL0 profile (flash 0x40200000, RAM 0x3FFE8000): "
+        "exercised by examples/esp8266-blinds-arduino and crates/core/tests/esp8266_lx106.rs. "
+        "The Xtensa perf-spin fixtures target windowed LX6/LX7 maps and no LX106 "
+        "perf-spin fixture is built, so no throughput claim is made for this part yet."
     ),
     "mspm0g3507": (
         "LP-MSPM0G3507 is a narrow UART0 smoke profile, not a representative "
@@ -586,6 +612,10 @@ CHIP_EXCLUDE_PREFIX = "ci-fixture-"
 
 STEPS_LOW = 200_000
 STEPS_HIGH = 1_200_000
+# Around one million extra startup instructions can come from allocator copies
+# between identical runs. Over four million guest steps that contributes about
+# 0.25 Ir/step, below the batch floor.
+BATCH_STEPS_HIGH = 4_200_000
 BATCH_REPEATS = 3
 
 # Ir/step is reproducible to well under 1% for a fixed binary; 3% leaves room
@@ -1045,6 +1075,58 @@ def same_loop_baselines(baselines: dict, ratio: float = SAME_LOOP_RATIO) -> list
     return found
 
 
+# Only a lookup hint. Every invocation still hashes the input and compares
+# the saved bytes. The release CLI can exceed 500 MiB and is used by every run.
+_asset_hints: dict[Path, str] = {}
+_ASSET_BLOCK = 1024 * 1024
+
+
+def _retain_asset(assets: Path, source: Path) -> dict:
+    hint = _asset_hints.get(source)
+    candidate = assets / hint if hint else None
+    digest = hashlib.sha256()
+    size = 0
+    compare = candidate is not None and candidate.is_file()
+    with source.open("rb") as src, (candidate.open("rb") if compare else nullcontext()) as saved:
+        same = True
+        while block := src.read(_ASSET_BLOCK):
+            digest.update(block)
+            size += len(block)
+            if saved is not None and saved.read(len(block)) != block:
+                same = False
+        key = digest.hexdigest()
+        if saved is not None and key == hint:
+            if not same or saved.read(1):
+                raise RuntimeError("measurement asset collision")
+            return {"sha256": key, "bytes": size}
+
+    # First use or changed input. Check again during the copy, and remove
+    # only a partial asset created by this invocation if the source changed.
+    destination = assets / key
+    existing = destination.exists()
+    copied = hashlib.sha256()
+    with source.open("rb") as src:
+        output = destination.open("rb" if existing else "xb")
+        try:
+            with output:
+                while block := src.read(_ASSET_BLOCK):
+                    copied.update(block)
+                    if not existing:
+                        output.write(block)
+                    elif output.read(len(block)) != block:
+                        raise RuntimeError("measurement asset collision")
+                if existing and output.read(1):
+                    raise RuntimeError("measurement asset collision")
+                if copied.hexdigest() != key:
+                    raise RuntimeError("measurement asset changed during retention")
+        except BaseException:
+            if not existing:
+                destination.unlink()
+            raise
+    _asset_hints[source] = key
+    return {"sha256": key, "bytes": size}
+
+
 def retain_measurement(root: Path, command: list[str], env: dict[str, str],
                        proc: subprocess.CompletedProcess, callgrind: Path,
                        cli: Path, chip: Path, firmware: Path, steps: int, mode: str) -> None:
@@ -1054,16 +1136,7 @@ def retain_measurement(root: Path, command: list[str], env: dict[str, str],
     assets.mkdir(exist_ok=True)
     identities = {}
     for label, source in [("cli", cli), ("chip", chip), ("firmware", firmware)]:
-        raw = source.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        destination = assets / digest
-        if destination.exists():
-            if destination.read_bytes() != raw:
-                raise RuntimeError("measurement asset collision")
-        else:
-            with destination.open("xb") as output:
-                output.write(raw)
-        identities[label] = {"sha256": digest, "bytes": len(raw)}
+        identities[label] = _retain_asset(assets, source)
     packet = Path(tempfile.mkdtemp(prefix="sample-", dir=root))
     files = {"stdout.txt": proc.stdout.encode(), "stderr.txt": proc.stderr.encode()}
     if callgrind.exists():
@@ -1157,7 +1230,7 @@ def measure_once(cli: Path, chip_arg: str, firmware: Path, steps: int, mode: str
         )
     instructions = int(proof.group(1))
     if instructions != steps:
-        # The slope's denominator is (STEPS_HIGH - STEPS_LOW). That is only the
+        # The slope divides by the difference in step budgets. That is only the
         # simulated work done if each run retired exactly what it was asked for
         # — a run that halted early, or that spent fuel on idle fast-forward
         # rather than instructions, would silently inflate Ir/step.
@@ -1210,13 +1283,15 @@ def measure_board(cli: Path, board: str, firmware: Path, mode: str) -> Measureme
         raise FileNotFoundError(f"no chip descriptor for board '{board}': {chip}")
     chip_arg = board if USE_CHIP_NAME else str(chip)
     samples: list[Measurement] = []
-    repeats = BATCH_REPEATS if mode == MODE_BATCH else 1
+    repeats, steps_high = (
+        (BATCH_REPEATS, BATCH_STEPS_HIGH) if mode == MODE_BATCH else (1, STEPS_HIGH)
+    )
     for _ in range(repeats):
         low = measure_once(cli, chip_arg, firmware, STEPS_LOW, mode)
-        high = measure_once(cli, chip_arg, firmware, STEPS_HIGH, mode)
+        high = measure_once(cli, chip_arg, firmware, steps_high, mode)
         samples.append(
             Measurement(
-                (high.irefs - low.irefs) / (STEPS_HIGH - STEPS_LOW),
+                (high.irefs - low.irefs) / (steps_high - STEPS_LOW),
                 high.steps_per_batch,
                 high.tick_interval,
                 min(low.quiescent_max_retired, high.quiescent_max_retired)

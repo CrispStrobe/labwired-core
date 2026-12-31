@@ -14,6 +14,41 @@ use labwired_config::{ChipDescriptor, SystemManifest};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
+/// Immutable calibration or identity bytes supplied by the caller.
+/// Keep device-specific contents out of debug output.
+struct FactoryImage(Vec<u8>);
+
+impl std::fmt::Debug for FactoryImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("FactoryImage")
+            .field("size", &self.0.len())
+            .finish()
+    }
+}
+
+impl Peripheral for FactoryImage {
+    fn read(&self, offset: u64) -> crate::SimResult<u8> {
+        self.peek(offset)
+            .ok_or(crate::SimulationError::MemoryViolation(offset))
+    }
+
+    fn peek(&self, offset: u64) -> Option<u8> {
+        self.0.get(usize::try_from(offset).ok()?).copied()
+    }
+
+    fn write(&mut self, offset: u64, _: u8) -> crate::SimResult<()> {
+        Err(crate::SimulationError::MemoryViolation(offset))
+    }
+
+    fn needs_legacy_walk(&self) -> bool {
+        false
+    }
+
+    fn has_zero_tick_cycle_cost(&self) -> bool {
+        true
+    }
+}
+
 /// Mask ROMs compiled into the binary. Used when `image_env` is unset so a
 /// process with no repo checkout (the browser, a lab worker whose cwd is not
 /// the workspace) still maps the window. An explicit env path still wins;
@@ -134,19 +169,17 @@ pub fn merged_peripheral_configs(
     merged
 }
 
-/// The board's `memory_overrides:`. One key is read: `reset_vector_offset`,
-/// the offset from the flash base of the vector table reset enters, for a
-/// board whose resident bootloader hands over to an application image (the
-/// Arduino Nano 33 BLE's sits at 0x10000). It replaces
-/// [`ChipDescriptor::reset_vector_offset`]. Any other key is ignored with a
-/// warning, as before this key existed: manifests in the field carry keys
-/// such as `flash` that the engine never read.
+/// A resident bootloader can shift the application's vector table.
+/// ESP32-S3 memory sizes are handled separately by Esp32s3Opts.
 fn manifest_reset_vector_offset(manifest: &SystemManifest) -> anyhow::Result<Option<u64>> {
     let mut offset = None;
     for (key, value) in &manifest.memory_overrides {
+        if matches!(key.as_str(), "flash_size" | "psram_size") {
+            continue;
+        }
         if key != "reset_vector_offset" {
             tracing::warn!(
-                "memory_overrides: key `{key}` is not read by the engine (known: reset_vector_offset)"
+                "memory_overrides: key `{key}` is not read by the engine (known: reset_vector_offset, flash_size, psram_size)"
             );
             continue;
         }
@@ -344,9 +377,9 @@ impl SystemBus {
     /// This is how a runtime with no filesystem fills a ROM window. The RP2040
     /// mask ROM is also embedded, so an unset `LABWIRED_RP2040_BOOTROM` still
     /// maps it when the caller passes no `bootrom` bytes; a supplied image
-    /// wins over that default. Only `image_env` regions are filled — the ones
-    /// a chip declares as waiting for an image — so an unrelated name in the
-    /// map cannot overwrite RAM.
+    /// wins over that default. A `factory_image` peripheral accepts an exact-size
+    /// image keyed by peripheral ID. Without one its window stays unmapped.
+    /// No other windows accept caller images.
     pub fn from_config_with_region_images(
         chip: &ChipDescriptor,
         manifest: &SystemManifest,
@@ -371,6 +404,7 @@ impl SystemBus {
         };
         let ram_size = chip.ram.size;
 
+        let mut s31_data = None;
         let mut extra_mem = Vec::with_capacity(chip.memory_regions.len());
         let mut mem_aliases = Vec::new();
         for region in &chip.memory_regions {
@@ -400,7 +434,21 @@ impl SystemBus {
                 .image_env
                 .as_ref()
                 .and_then(|_| region_images.get(&region.name));
-            if let Some(bytes) = supplied {
+            if region.image_env.as_deref() == Some("LABWIRED_ESP32S31_ROM") {
+                use crate::boot::esp32s31_rom;
+                let file = if supplied.is_none() {
+                    esp32s31_rom::resolve().map(std::fs::read).transpose()?
+                } else {
+                    None
+                };
+                if let Some(bytes) = supplied.or(file.as_ref()) {
+                    let (rom, data) = esp32s31_rom::flatten(bytes)?;
+                    anyhow::ensure!(rom.len() == mem.data.len(), "invalid S31 ROM window");
+                    mem.data = rom;
+                    s31_data = Some(data);
+                    loaded_image = true;
+                }
+            } else if let Some(bytes) = supplied {
                 let n = bytes.len().min(mem.data.len());
                 mem.data[..n].copy_from_slice(&bytes[..n]);
                 loaded_image = n > 0;
@@ -523,6 +571,7 @@ impl SystemBus {
             ram: LinearMemory::new(ram_size as usize, chip.ram.base),
             extra_mem,
             peripherals: Vec::new(),
+            lab_nrf_air: None,
             debug_schemas: Self::load_debug_schemas(chip, manifest),
             // Filled by `record_external_devices` below — the one home for it.
             external_device_decls: Vec::new(),
@@ -543,6 +592,7 @@ impl SystemBus {
             armv8m_baseline: Self::chip_is_armv8m_baseline(chip),
             reset_vector_offset: manifest_reset_vector_offset(manifest)?
                 .unwrap_or(chip.reset_vector_offset),
+            c6_flash_size: crate::boot::esp32c6_rom::flash_size_override(chip, manifest)?,
             flash_boot_alias: chip.flash_boot_alias,
             atomic_register_aliases: chip.atomic_register_aliases,
             rp2350_dcp: chip
@@ -552,7 +602,8 @@ impl SystemBus {
             rp2350_gpioc: chip
                 .coprocessors
                 .contains(&labwired_config::CortexMCoprocessor::Rp2350Gpioc),
-            ns_alias_offset: chip.ns_alias_offset,
+            // The bus adds offsets with wrapping_add, including negative NS translations.
+            ns_alias_offset: chip.ns_alias_offset.map(|offset| offset as u64),
             mem_aliases,
             pending_cpu_irqs: [0; 2],
             dport_idx: None,
@@ -564,6 +615,7 @@ impl SystemBus {
             rtc_io_link: None,
             pad_claim_links: Default::default(),
             pin_port_ids: Vec::new(),
+            shared_pads: Default::default(),
             rcc_idx: None,
             clock_gating_bypass: false,
             fault_unclocked: std::collections::HashMap::new(),
@@ -601,6 +653,8 @@ impl SystemBus {
             legacy_tick_peer_write_indices: Vec::new(),
             resident_tick_interval_override: None,
             gpio_devices: Vec::new(),
+            gpio_devices_borrowed: false,
+            physical_pad_watchers_dirty: false,
             device_pin_pads: Vec::new(),
             device_output_observers: Vec::new(),
             device_open_drain_nets: Default::default(),
@@ -609,6 +663,7 @@ impl SystemBus {
             live_numeric: None,
             ina219_senses: Vec::new(),
             motor_cycle_anchor: 0,
+            servo_sample_due: u64::MAX,
             external_mechanical_frontier: None,
             external_mechanical_inputs: Vec::new(),
             analog_inputs: Vec::new(),
@@ -626,6 +681,7 @@ impl SystemBus {
             esp32c3_pms_armed: false,
             flash_models_ops: false,
             gpio_edge_observers: false,
+            sole_gpio_edge_observer: None,
             timer_capture_wired: false,
             wire_inputs_live: false,
             pad_watch_live: false,
@@ -683,6 +739,9 @@ impl SystemBus {
         let mux_children = crate::peripherals::components::validate_i2c_mux_topology(manifest)?;
         attached_i2c_ext_ids.extend(mux_children.iter().copied());
 
+        // SRAMCAN is shared by the controllers on this chip only.
+        let mut can_ram =
+            std::collections::HashMap::<String, crate::peripherals::fdcan::h7::MessageRam>::new();
         for p_cfg in &merged_peripherals {
             let canonical_type = Self::canonical_peripheral_type(&p_cfg.r#type);
             if canonical_type != p_cfg.r#type.to_ascii_lowercase() {
@@ -730,6 +789,7 @@ impl SystemBus {
                 .or_else(|| crate::peripherals::esp32c2::try_build(&canonical_type, p_cfg))
                 .or_else(|| crate::peripherals::esp32c3::factory::try_build(&canonical_type, p_cfg))
                 .or_else(|| crate::peripherals::esp32c6::factory::try_build(&canonical_type, p_cfg))
+                .or_else(|| crate::peripherals::esp32s31::try_build(&canonical_type, p_cfg))
                 .or_else(|| crate::peripherals::esp32c5::try_build(&canonical_type, p_cfg))
                 .or_else(|| crate::peripherals::esp32c61::try_build(&canonical_type, p_cfg))
                 // C5/C61 have richer board GPIO adapters for the I2C matrix
@@ -750,6 +810,7 @@ impl SystemBus {
                 // fix it asks for ("add a dedicated model") was to call the
                 // model that already existed.
                 .or_else(|| crate::peripherals::esp32::factory::try_build(&canonical_type, p_cfg))
+                .or_else(|| crate::peripherals::esp8266::try_build(&canonical_type, p_cfg))
                 .or_else(|| {
                     crate::peripherals::nrf52::factory::try_build(
                         &canonical_type,
@@ -818,6 +879,35 @@ impl SystemBus {
                 continue;
             }
             // Cross-vendor / generic peripherals (fallible: size + profile parsing).
+            if canonical_type == "fdcan_ram" {
+                let ram = can_ram.entry(p_cfg.id.clone()).or_default().clone();
+                bus.push_peripheral(p_cfg, Box::new(ram))?;
+                continue;
+            }
+            if canonical_type == "fdcan" {
+                if let Some(id) = p_cfg.config.get("message_ram").and_then(|v| v.as_str()) {
+                    anyhow::ensure!(
+                        merged_peripherals
+                            .iter()
+                            .any(|other| other.id == id && other.r#type == "fdcan_ram"),
+                        "missing FDCAN message RAM {id}"
+                    );
+                    let ram = can_ram.entry(id.to_owned()).or_default().clone();
+                    let it1 = p_cfg
+                        .config
+                        .get("irq_line1")
+                        .and_then(|v| v.as_u64())
+                        .context("missing FDCAN line 1 IRQ")?;
+                    bus.push_peripheral(
+                        p_cfg,
+                        Box::new(crate::peripherals::fdcan::Fdcan::new_h7(
+                            ram,
+                            u32::try_from(it1)?,
+                        )),
+                    )?;
+                    continue;
+                }
+            }
             if let Some(dev) = crate::peripherals::generic_factory::try_build(
                 &canonical_type,
                 p_cfg,
@@ -1205,7 +1295,7 @@ impl SystemBus {
                     // Deterministic, type-driven layout resolution. The bare
                     // vendor-neutral `gpio` type MUST name a profile; it is never
                     // silently defaulted onto STM32F1 (which would move the ODR
-                    // offset and blank a display's D/C line — the KW41Z "cow" bug).
+                    // offset and blank a display's D/C line — the KW41Z LCD bug).
                     let layout: GpioRegisterLayout = Self::gpio_layout_for(p_cfg)?;
                     // Optional `reg_offset`: the window's offset inside the
                     // family register map (the SVD `addressBlock.offset`).
@@ -1355,7 +1445,22 @@ impl SystemBus {
                     let src = p_cfg.irq.unwrap_or(
                         crate::peripherals::esp32c3::apb_saradc::APB_SARADC_INTR_SOURCE_ID,
                     );
-                    Box::new(crate::peripherals::esp32c3::apb_saradc::Esp32c3ApbSarAdc::new(src))
+                    let mut adc =
+                        crate::peripherals::esp32c3::apb_saradc::Esp32c3ApbSarAdc::new(src);
+                    if let Some(value) = p_cfg.config.get("adc_full_scale_mv") {
+                        let full_scale_mv: [u16; 4] = serde_yaml::from_value(value.clone())
+                            .ok()
+                            .filter(|mv: &[u16; 4]| !mv.contains(&0))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Peripheral '{}': 'adc_full_scale_mv' must be four non-zero \
+                                     millivolt values (attenuation 0..3)",
+                                    p_cfg.id
+                                )
+                            })?;
+                        adc.set_full_scale_mv(full_scale_mv);
+                    }
+                    Box::new(adc)
                 }
                 // ESP32-C3 behavioral LEDC (LED PWM) controller. Drives the
                 // four low-speed timers as live up-counters that advance with
@@ -1380,6 +1485,24 @@ impl SystemBus {
                 // Wiring via this type string gives C3 (RISC-V, from_config path)
                 // the same live counter that the Xtensa chips get via their
                 // hard-wired system builders.
+                "factory_image" => {
+                    let Some(bytes) = region_images.get(&p_cfg.id) else {
+                        continue;
+                    };
+                    let size = parse_size(
+                        p_cfg
+                            .size
+                            .as_deref()
+                            .context("factory_image requires size")?,
+                    )?;
+                    anyhow::ensure!(
+                        size > 0 && bytes.len() as u64 == size,
+                        "{} requires {size} factory bytes, got {}",
+                        p_cfg.id,
+                        bytes.len()
+                    );
+                    Box::new(FactoryImage(bytes.clone()))
+                }
                 "declarative" => {
                     let descriptor_path = p_cfg
                         .config
@@ -1421,9 +1544,46 @@ impl SystemBus {
                         )?
                     };
 
-                    Box::new(crate::peripherals::declarative::GenericPeripheral::new(
-                        desc,
-                    ))
+                    let mut peripheral =
+                        crate::peripherals::declarative::GenericPeripheral::new(desc);
+                    // Optional `reset_overrides: { REG_ID: value }`. A generated
+                    // SVD descriptor carries the SVD reset value; NVM-backed
+                    // windows (e.g. nRF UICR) power up at their erased state
+                    // instead. An unknown register id is a config error.
+                    if let Some(overrides) = p_cfg.config.get("reset_overrides") {
+                        let map = overrides.as_mapping().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "'reset_overrides' for declarative peripheral '{}' must be a mapping",
+                                p_cfg.id
+                            )
+                        })?;
+                        for (reg, value) in map {
+                            let reg = reg.as_str().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "'reset_overrides' key for '{}' must be a register id",
+                                    p_cfg.id
+                                )
+                            })?;
+                            let value = value
+                                .as_u64()
+                                .and_then(|v| u32::try_from(v).ok())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "'reset_overrides.{}' for '{}' must be a 32-bit integer",
+                                        reg,
+                                        p_cfg.id
+                                    )
+                                })?;
+                            if !peripheral.force_register_value(reg, value) {
+                                anyhow::bail!(
+                                    "'reset_overrides' for '{}' names unknown register '{}'",
+                                    p_cfg.id,
+                                    reg
+                                );
+                            }
+                        }
+                    }
+                    Box::new(peripheral)
                 }
                 "strict_ir" => {
                     let descriptor_path = p_cfg
@@ -1603,9 +1763,9 @@ impl SystemBus {
         // external_devices entry (a passive contact needs no device block), so
         // without this pass a button on the canvas is inert in a headless run:
         // it drives no pin and exposes no `pressed` channel, and every stimulus
-        // naming it is rejected as an unknown channel. Ranges must already be
-        // rebuilt — the IDR address is resolved through the registered GPIO.
-        bus.attach_board_io_buttons(manifest);
+        // naming it is rejected as an unknown channel. The contact is anchored
+        // to the registered GPIO's base address.
+        bus.attach_board_io_buttons(manifest)?;
         // ESP32-C3: share IO_MUX pad controls with GPIO so an Arduino
         // `INPUT_PULLUP` changes the floating input level. No-op for every
         // other chip.
@@ -1615,6 +1775,7 @@ impl SystemBus {
         // wires it there too; this keeps the declarative path honest if the
         // peripheral is ever declared.)
         bus.wire_esp32s3_pad_controls();
+        bus.wire_esp32_pad_controls();
         bus.wire_shared_adc_banks();
         // ESP32-C3/C5: share the I²C0 bit engine's live SDA/SCL line levels
         // with the GPIO model so matrix-routed pads carry the real waveform.
@@ -1760,11 +1921,21 @@ impl SystemBus {
                 .bind_backup_domain_write_enable(flag);
         }
 
+        if let Some(data) = s31_data {
+            let start = crate::boot::esp32s31_rom::STACK_TOP as u64;
+            anyhow::ensure!(
+                bus.ram.load_from_segment(&crate::memory::Segment {
+                    start_addr: start,
+                    data
+                }),
+                "invalid S31 RAM window"
+            );
+        }
         Ok(bus)
     }
 
-    /// Materialise every `board_io` button/switch binding as a bus-resident
-    /// [`Button`](crate::peripherals::components::button::Button).
+    /// Materialise every `board_io` button/switch input as a declarative
+    /// bus-resident contact.
     ///
     /// `board_io` is the canvas compiler's existing output for passive contacts
     /// — it already carries the owning GPIO peripheral, the pin index, and the
@@ -1788,14 +1959,27 @@ impl SystemBus {
     /// Rust and never run `from_config`'s loop — `attach_esp32_external_devices`
     /// is their manifest seam and calls this pass itself, so a canvas button is
     /// attached by ONE implementation on every chip family.
-    pub(crate) fn attach_board_io_buttons(&mut self, manifest: &SystemManifest) {
+    pub(crate) fn attach_board_io_buttons(
+        &mut self,
+        manifest: &SystemManifest,
+    ) -> anyhow::Result<()> {
         use crate::peripherals::gpio::GpioMode;
-        use labwired_config::{BoardIoKind, BoardIoSignal};
+        use labwired_config::{BoardIoKind, BoardIoSignal, DeviceDescriptor, ExternalDevice};
 
-        for binding in &manifest.board_io {
-            if binding.kind != BoardIoKind::Button || binding.signal != BoardIoSignal::Input {
-                continue;
-            }
+        let mut bindings = manifest
+            .board_io
+            .iter()
+            .filter(|binding| {
+                binding.kind == BoardIoKind::Button && binding.signal == BoardIoSignal::Input
+            })
+            .peekable();
+        if bindings.peek().is_none() {
+            return Ok(());
+        }
+        let desc = DeviceDescriptor::embedded("pushbutton")?
+            .context("missing embedded pushbutton descriptor")?;
+        super::declarative_device::validate_descriptor(&desc)?;
+        for binding in bindings {
             let Some(idx) = self.find_peripheral_index_by_name(&binding.peripheral) else {
                 tracing::warn!(
                     "board_io button '{}' names unregistered peripheral '{}'; \
@@ -1806,25 +1990,66 @@ impl SystemBus {
                 continue;
             };
             let anchor = self.peripherals[idx].base;
-            let mut button = crate::peripherals::components::button::Button::with_channel(
-                binding.id.clone(),
-                (anchor, binding.pin),
-                binding.active_high,
-                binding.channel.as_deref(),
-            );
+            let placement = ExternalDevice {
+                id: binding.id.clone(),
+                r#type: desc.r#type.clone(),
+                connection: "gpio".into(),
+                channel: None,
+                route: Default::default(),
+                config: [
+                    ("pin".into(), serde_yaml::Value::from(binding.pin)),
+                    (
+                        "active_high".into(),
+                        serde_yaml::Value::from(binding.active_high),
+                    ),
+                ]
+                .into(),
+            };
+            let mut device = self.build_gpio_device(&placement, &desc, |pin| {
+                pin.parse().ok().map(|bit| (anchor, bit))
+            })?;
+            // A board_io contact answers exactly ONE stimulus channel, the one
+            // the canvas stamped on the binding. The descriptor declares the
+            // whole closed vocabulary (`pressed`, `obstacle`, `field`, ...) so a
+            // single model serves every sensor-shaped contact, but exposing all
+            // of them here would make a plain button drivable as an obstacle
+            // sensor. Absent means `pressed`; an unknown name falls back to
+            // `pressed` with a warning instead of failing the whole board.
+            use crate::sim_input::SimInput;
+            let wanted = binding.channel.as_deref().unwrap_or("pressed");
+            let channel = if device
+                .input_channels()
+                .iter()
+                .any(|declared| declared.key == wanted)
+            {
+                wanted
+            } else {
+                tracing::warn!(
+                    "board_io button '{}' names channel '{wanted}', which the contact does not \
+                     declare; falling back to 'pressed'",
+                    binding.id
+                );
+                "pressed"
+            };
+            device = device.with_exposed_inputs(&[channel])?;
 
             // Settle the released level NOW, before the firmware's first sample:
             // an active-low button whose pin is left at the input register's
             // reset value of 0 reads as a press that is never released, so a
             // sketch waiting on the button fires immediately at boot.
             //
-            // Then PROVE the GPIO model accepted the outside level. An analog
-            // reset pin correctly reads zero from IDR, so keep the button
-            // attached when the model accepts its drive even though firmware
-            // must first select digital input mode to observe it. A model that
-            // cannot accept an external level still drops the button.
-            let (level, _) = button.service();
-            let accepted = self.drive_input_bit(anchor, binding.pin, level);
+            // Then PROVE the GPIO model accepted the outside level. The generic
+            // initializer delivers the descriptor's startup drive and fails when
+            // the model refuses it, so its `Ok` is the acceptance proof; it never
+            // names a pin role, and a descriptor that renames its output keeps
+            // working. An analog reset pin correctly reads zero from IDR, so keep
+            // the button attached when the model accepts its drive even though
+            // firmware must first select digital input mode to observe it. A
+            // model that cannot accept an external level still drops the button.
+            let level = !binding.active_high;
+            let now = self.current_cycle;
+            let init_error = device.initialize(self, now).err();
+            let accepted = init_error.is_none();
             let reads_back = self.peripherals[idx].dev.read_gpio_input(binding.pin) == Some(level);
             let waits_for_digital_mode = self.peripherals[idx]
                 .dev
@@ -1832,18 +2057,23 @@ impl SystemBus {
                 .is_some_and(|route| route.mode == GpioMode::Analog);
             let landed = accepted && (reads_back || waits_for_digital_mode);
             if !landed {
+                let cause = match &init_error {
+                    Some(err) => format!(" The model rejected its startup drive: {err:#}"),
+                    None => String::new(),
+                };
                 tracing::warn!(
                     "board_io button '{}' on '{}' pin {}: this GPIO model does not reflect an \
-                     externally driven input level, so the button is not attached and cannot be \
-                     driven by a stimulus",
+                     externally driven input level, so the button is not attached and cannot \
+                     be driven by a stimulus.{cause}",
                     binding.id,
                     binding.peripheral,
                     binding.pin
                 );
                 continue;
             }
-            self.gpio_devices.push(Box::new(button));
+            self.gpio_devices.push(Box::new(device));
         }
+        Ok(())
     }
 
     /// Install a GPIO edge observer on supported ESP32-family GPIO models.

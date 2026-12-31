@@ -6,17 +6,16 @@
 //! datasheet-shaped [`labwired_config::I2cSpec`], so a new I²C sensor that fits
 //! the two covered wire-protocol shapes is a YAML file with zero Rust.
 //!
-//! The two shapes mirror the two hand-written reference families already in the
-//! tree, and this device is byte-compatible with each:
+//! The two shapes mirror the two hand-written reference families the engine was
+//! proven byte-compatible with:
 //!   * **register-pointer** (`registers:`) — the master writes a 1-byte pointer
 //!     then streams a fixed-width LE/BE word; rw registers accumulate + echo the
 //!     master's writes. An opt-in descriptor field handles parts that commit an
 //!     MSB-only update when a wider big-endian write ends after one data byte.
-//!     This is the VEML7700 protocol
-//!     ([`super::veml7700`]).
+//!     This is the VEML7700 protocol (`configs/devices/veml7700.yaml`).
 //!   * **command** (`commands:`) — the master writes a 16-bit big-endian
 //!     command, then reads N words each followed by a CRC-8 byte. This is the
-//!     Sensirion protocol ([`super::scd41`] / [`super::sensirion`]).
+//!     Sensirion protocol ([`super::scd41`]).
 //!
 //! A descriptor is exactly one shape (registers XOR commands). Measurements are
 //! externally driven through the ONE stimulus contract,
@@ -51,8 +50,8 @@ use std::collections::HashMap;
 use anyhow::{bail, Context, Result};
 use labwired_config::{
     AddWrap, AddressRemap, AutoIncrement, Crc8Covers, Crc8Spec, DataReady, DeviceDescriptor,
-    Endian, Event, FrameSpec, I2cAccess, I2cCommand, I2cRegister, I2cSpec, IndexedTable,
-    ObservableSpec, ReadComplete, ResponseWord, UpdateRule,
+    Endian, Event, FrameSpec, I2cAccess, I2cCommand, I2cRegister, I2cSpec, I2cStreamResponse,
+    IndexedTable, ObservableSpec, ReadComplete, ResponseWord, StateAssignment, UpdateRule,
 };
 
 use super::declarative_expr::{compile_derived, eval_derived, CompiledDerived};
@@ -66,9 +65,10 @@ use crate::peripherals::i2c::I2cDevice;
 use crate::peripherals::noise::ChannelNoise;
 use crate::sim_input::{InputChannel, SimInput, SimInputError};
 
-/// CRC-8 with an arbitrary polynomial + init, no final XOR. With
-/// `poly = 0x31`, `init = 0xFF` this is byte-identical to
-/// [`super::sensirion::crc8`] (asserted in tests).
+/// CRC-8 with an arbitrary polynomial + init, no final XOR — the one CRC-8
+/// implementation in the engine. With `poly = 0x31`, `init = 0xFF` it produces
+/// the Sensirion framing CRC (asserted against an independent reference in
+/// tests).
 fn crc8(data: &[u8], poly: u8, init: u8) -> u8 {
     let mut crc = init;
     for &byte in data {
@@ -100,6 +100,16 @@ fn rule_selected(rule: &DataReady, stored: u32) -> bool {
         Some(value) => stored & rule.start_mask == value,
         None => stored & rule.start_mask != 0,
     }
+}
+
+/// Time from a start to its result, given the start register's value.
+fn conversion_us(rule: &DataReady, stored: u32, registers: &HashMap<String, u32>) -> u64 {
+    let period = rule.period.as_ref().filter(|p| stored & p.mode_mask != 0);
+    period.map_or(rule.conversion_us, |p| {
+        let count = registers.get(&p.register).copied().unwrap_or(0);
+        rule.conversion_us
+            .max(u64::from(count).saturating_mul(p.unit_us))
+    })
 }
 
 fn required_reads(rule: &DataReady, stored: u32) -> u32 {
@@ -136,6 +146,12 @@ pub struct GenericI2cDevice {
     registers: Vec<I2cRegister>,
     /// Command-mode commands (empty in register mode).
     commands: Vec<I2cCommand>,
+    /// Byte-stream pattern-response rules (empty outside stream mode).
+    stream_responses: Vec<I2cStreamResponse>,
+    /// Idle byte returned past the end of a queued stream reply.
+    stream_idle_byte: u8,
+    /// Longest `match_bytes` pattern length in `stream_responses` (caps write_buf).
+    stream_max_pattern_len: usize,
     /// CRC-8 framing for command responses.
     crc8: Option<Crc8Spec>,
     command_mode: bool,
@@ -172,6 +188,14 @@ pub struct GenericI2cDevice {
     /// A delayed response withheld until `elapsed_us >= ready_at_us`.
     pending: Option<Vec<u8>>,
     ready_at_us: u64,
+    /// Declared state variables (`behavior.i2c.state`) and their live values.
+    /// Empty for every part that declares none, so `set_state`/`response_when`
+    /// are the only code that ever consults it.
+    state: HashMap<String, u16>,
+    /// Assignments that take their value from the PARAMETER word the master is
+    /// about to write after the command code (see `StateAssignment::param`).
+    /// Armed at dispatch, applied when that word lands.
+    pending_state_param: Option<Vec<StateAssignment>>,
     /// True after the owning controller forwards a nonzero simulated-time
     /// advance through I2cDevice::advance_time_us. Legacy read-driven readiness
     /// uses a compatibility fallback until that first advance; subscribed
@@ -293,6 +317,10 @@ pub struct GenericI2cDevice {
     /// own: `timers` above is the ONE clock, and a rule listens for the events
     /// it fires.
     rules: Option<RuleMachine>,
+    /// Compiled `behavior.metrics` expressions evaluated on demand.
+    metrics: std::collections::BTreeMap<String, labwired_config::expr::Expr>,
+    /// Optional register+mask that resets registers, rules, timers and pointer.
+    soft_reset: Option<labwired_config::I2cSoftResetSpec>,
     /// The byte a command device answers while a delayed response is pending
     /// (see [`labwired_config::I2cSpec::not_ready_byte`]). 0xFF ⇒ open bus.
     not_ready_byte: u8,
@@ -415,10 +443,19 @@ impl GenericI2cDevice {
         } else {
             None
         };
+        let stream_max_pattern_len = spec
+            .stream_responses
+            .iter()
+            .map(|r| r.match_bytes.len())
+            .max()
+            .unwrap_or(0);
         let mut device = Self {
             address,
             registers: spec.registers.clone(),
             commands: spec.commands.clone(),
+            stream_responses: spec.stream_responses.clone(),
+            stream_idle_byte: spec.stream_idle_byte.unwrap_or(0x00),
+            stream_max_pattern_len,
             crc8: spec.crc8,
             not_ready_byte: spec.not_ready_byte.unwrap_or(0xFF),
             command_mode: !spec.commands.is_empty(),
@@ -437,6 +474,12 @@ impl GenericI2cDevice {
             elapsed_us: 0,
             pending: None,
             ready_at_us: 0,
+            state: spec
+                .state
+                .iter()
+                .map(|s| (s.name.clone(), s.default))
+                .collect(),
+            pending_state_param: None,
             time_source_seen: false,
             dr_state: vec![DataReadyState::Idle; spec.data_ready.len()],
             dr_reads: vec![0; spec.data_ready.len()],
@@ -522,6 +565,13 @@ impl GenericI2cDevice {
                 .unwrap_or_default(),
             observed: None,
             rules: RuleMachine::from_behavior(&descriptor.behavior)?,
+            metrics: descriptor
+                .behavior
+                .metrics
+                .iter()
+                .map(|(k, s)| Ok((k.clone(), labwired_config::expr::Expr::parse(s)?)))
+                .collect::<Result<_>>()?,
+            soft_reset: spec.soft_reset.clone(),
             frames: descriptor.behavior.frames.clone(),
             frame_bytes: 0,
             frame_buf: Vec::new(),
@@ -621,10 +671,26 @@ impl GenericI2cDevice {
         self.slots.get(key).copied()
     }
 
+    pub fn metric(&self, name: &str) -> Option<i64> {
+        let expr = self.metrics.get(name)?;
+        let ctx = I2cReadOnlyRuleCtx {
+            registers: &self.registers,
+            reg_values: &self.reg_values,
+            slots: &self.slots,
+        };
+        Some(self.rules.as_ref()?.eval_expr(expr, &ctx))
+    }
+
     pub fn observable(&self, name: &str, channel: u8) -> Option<f64> {
-        let regs = self.file.as_ref()?;
-        let obs = self.observables.iter().find(|o| o.name == name)?;
-        observe(regs, obs, channel)
+        if let Some(regs) = self.file.as_ref() {
+            if let Some(obs) = self.observables.iter().find(|o| o.name == name) {
+                return observe(regs, obs, channel);
+            }
+        }
+        if channel == 0 {
+            return self.metric(name).map(|v| v as f64);
+        }
+        None
     }
 
     /// Live auto-increment check for the register-file pointer, reading the
@@ -779,9 +845,12 @@ impl GenericI2cDevice {
                 if rule_started(rule, stored) {
                     self.dr_reads[i] = 0;
                     self.dr_required[i] = required_reads(rule, stored);
-                    self.dr_state[i] = DataReadyState::Converting(
-                        self.elapsed_us.saturating_add(rule.conversion_us),
-                    );
+                    self.dr_state[i] =
+                        DataReadyState::Converting(self.elapsed_us.saturating_add(conversion_us(
+                            rule,
+                            stored,
+                            &self.reg_values,
+                        )));
                 } else if !rule.clear_on_read_all.is_empty() && rule_selected(rule, stored) {
                     // A selected new conversion with zero enabled results is
                     // empty, not a retained completed result from the old set.
@@ -831,7 +900,11 @@ impl GenericI2cDevice {
             self.dr_reads[i] = 0;
             self.dr_state[i] = if rule_started(rule, stored) {
                 self.dr_required[i] = required_reads(rule, stored);
-                DataReadyState::Converting(self.elapsed_us.saturating_add(rule.conversion_us))
+                DataReadyState::Converting(self.elapsed_us.saturating_add(conversion_us(
+                    rule,
+                    stored,
+                    &self.reg_values,
+                )))
             } else {
                 DataReadyState::Idle
             };
@@ -933,6 +1006,9 @@ impl GenericI2cDevice {
         self.reg_values.insert(name.clone(), stored);
         if idx + 1 != usize::from(width) {
             return; // mid-word: side effects fire once, on the last byte
+        }
+        if self.maybe_soft_reset(&name, written) {
+            return;
         }
         if !self.data_ready.is_empty() {
             // Acknowledge first, then start — see the non-incrementing path.
@@ -1191,7 +1267,23 @@ impl GenericI2cDevice {
                 continue;
             }
             if matches!(self.dr_state[i], DataReadyState::Ready) {
-                self.dr_state[i] = DataReadyState::Idle;
+                // Start bits still set: a free-running part measures again.
+                let rule = &self.data_ready[i];
+                let stored = self
+                    .reg_values
+                    .get(&rule.start_register)
+                    .copied()
+                    .unwrap_or(0);
+                self.dr_state[i] = if rule_started(rule, stored) {
+                    self.dr_required[i] = required_reads(rule, stored);
+                    DataReadyState::Converting(self.elapsed_us.saturating_add(conversion_us(
+                        rule,
+                        stored,
+                        &self.reg_values,
+                    )))
+                } else {
+                    DataReadyState::Idle
+                };
             }
         }
     }
@@ -1214,11 +1306,23 @@ impl GenericI2cDevice {
             _ => None,
         };
         let mut out = Vec::new();
-        for word in &cmd.response {
+        // `response_when` picks the branch whose state conditions all hold;
+        // otherwise the unconditional `response` list answers. A part that
+        // declares neither behaves exactly as before.
+        let response: &[ResponseWord] = cmd
+            .response_when
+            .iter()
+            .find(|b| {
+                b.when
+                    .iter()
+                    .all(|c| self.state.get(&c.name).copied().unwrap_or(0) == c.equals)
+            })
+            .map_or(cmd.response.as_slice(), |b| b.response.as_slice());
+        for word in response {
             let bytes = Self::response_word_bytes(word, slots);
             match &self.crc8 {
-                // CRC framing is per 16-bit word, exactly like the Sensirion
-                // read buffer (see super::sensirion::encode_words).
+                // CRC framing is per 16-bit word: the Sensirion read-buffer
+                // shape, `[hi, lo, crc(hi, lo)]` repeated.
                 Some(c) if !transaction_pec && byte_count.is_none() => {
                     for chunk in bytes.chunks(2) {
                         out.extend_from_slice(chunk);
@@ -1269,6 +1373,22 @@ impl GenericI2cDevice {
     /// temperature with a shared nibble. Everything else is the `u32` path every
     /// descriptor written before `fields:` existed takes, byte for byte.
     fn response_word_bytes(word: &ResponseWord, slots: &HashMap<String, f64>) -> Vec<u8> {
+        // `float32:` sends an IEEE-754 binary32 verbatim (four bytes, no
+        // `encode:` scaling — a float needs no fixed-point quantisation). Load
+        // validation guarantees `width: 4`. `endian` is the byte order of that
+        // same float, which some parts drive big-endian.
+        if word.float32 {
+            let value = if let Some(src) = &word.source {
+                slots.get(src).copied().unwrap_or(0.0) as f32
+            } else {
+                f32::from_bits(word.const_value.unwrap_or(0))
+            };
+            let mut bytes = value.to_bits().to_be_bytes().to_vec();
+            if word.endian == Endian::Le {
+                bytes.reverse();
+            }
+            return bytes;
+        }
         if !word.fields.is_empty() {
             let mut acc: u64 = 0;
             for f in &word.fields {
@@ -1311,6 +1431,7 @@ impl GenericI2cDevice {
         self.read_buf.clear();
         self.read_idx = 0;
         self.pending = None;
+        self.pending_state_param = None;
         self.continuous_cmd = None;
         let Some(cmd) = self.find_command(code) else {
             // Unknown command: no response queued (reads return 0xFF), matching
@@ -1318,6 +1439,19 @@ impl GenericI2cDevice {
             return;
         };
         let cmd = cmd.clone();
+        // Command-driven state, applied before the response is built so the
+        // `response_when` branches already see this command's effect. Constant
+        // assignments land now; `param: true` ones latch on the parameter word
+        // the master writes next (see `write_inner`).
+        for set in &cmd.set_state {
+            if set.param {
+                self.pending_state_param
+                    .get_or_insert_with(Vec::new)
+                    .push(set.clone());
+            } else if let Some(to) = set.to {
+                self.state.insert(set.name.clone(), to);
+            }
+        }
         self.continuous_cmd = cmd.continuous.then_some(code);
         // One observation per dispatched command: the whole response frame
         // (every word + CRC) is computed from a single noise-applied slot view.
@@ -1332,6 +1466,30 @@ impl GenericI2cDevice {
                 self.ready_at_us = self.elapsed_us + us;
             }
             _ => self.read_buf = resp,
+        }
+    }
+
+    /// Close out a latched parameter: if the transaction ended without the
+    /// master ever writing the parameter word (its `write_buf` is exactly the
+    /// opcode), a state assignment that declared [`absent`] applies instead.
+    ///
+    /// [`absent`]: crate::config::peripherals::StateAssignment::absent
+    fn absorb_absent_state_param(&mut self) {
+        let Some(sets) = self.pending_state_param.take() else {
+            return;
+        };
+        if self.write_buf.len() >= self.code_width + 2 {
+            // The full parameter word arrived; `write_inner` already latched it
+            // and disarmed this latch, so there is nothing to fall back to.
+            return;
+        }
+        if self.write_buf.len() < self.code_width {
+            return; // not even a command code on the wire
+        }
+        for set in sets {
+            if let Some(absent) = set.absent {
+                self.state.insert(set.name, absent);
+            }
         }
     }
 }
@@ -1350,6 +1508,43 @@ struct I2cRuleCtx<'a> {
     input_specs: &'a [labwired_config::InputSpec],
     /// `&mut` because [`RuleCtx::set_input`] writes here — see that method.
     slots: &'a mut HashMap<String, f64>,
+}
+
+struct I2cReadOnlyRuleCtx<'a> {
+    registers: &'a [I2cRegister],
+    reg_values: &'a HashMap<String, u32>,
+    slots: &'a HashMap<String, f64>,
+}
+
+impl RuleCtx for I2cReadOnlyRuleCtx<'_> {
+    fn reg(&self, name: &str) -> Option<u32> {
+        self.reg_values.get(name).copied()
+    }
+    fn set_reg(&mut self, _: &str, _: u32) {}
+    fn field_bits(&self, r: &str, f: &str) -> Option<(u8, u32)> {
+        let b = self
+            .registers
+            .iter()
+            .find(|x| x.name == r)?
+            .bits
+            .iter()
+            .find(|b| b.name == f)?;
+        Some((b.shift, b.mask()))
+    }
+    fn reported(&self, name: &str) -> Option<i64> {
+        let r = self.registers.iter().find(|x| x.name == name)?;
+        Some(i64::from(unpack(
+            &register_read_bytes(r, self.slots, self.reg_values),
+            r.endian,
+        )))
+    }
+    fn input_raw(&self, key: &str) -> f64 {
+        self.slots.get(key).copied().unwrap_or(0.0)
+    }
+    fn input(&self, key: &str) -> i64 {
+        self.input_raw(key).round() as i64
+    }
+    fn set_input(&mut self, _: &str, _: i64) {}
 }
 
 impl RuleCtx for I2cRuleCtx<'_> {
@@ -1431,7 +1626,11 @@ impl RuleCtx for I2cRuleCtx<'_> {
             }
             None => {
                 let input = self.input_specs.iter().find(|input| input.key == key);
-                let scale = input.and_then(|input| input.expr_scale).unwrap_or(1.0);
+                // Only an explicit scale defines a count to round to. Unscaled
+                // engineering values keep the integer rule language's truncation.
+                let Some(scale) = input.and_then(|input| input.expr_scale) else {
+                    return raw as i64;
+                };
                 match input.map(|input| input.expr_precision).unwrap_or_default() {
                     labwired_config::InputPrecision::F64 => (raw * scale).round() as i64,
                     labwired_config::InputPrecision::F32 => {
@@ -1509,7 +1708,24 @@ impl GenericI2cDevice {
     /// timer has it armed before the next bus byte.
     fn raise_and_settle(&mut self, event: Event, written: i64) {
         self.raise(event, written);
-        self.drain_timer_requests();
+        let mut zero_timers = self.drain_timer_requests();
+        for _ in 0..16 {
+            let cur = std::mem::take(&mut zero_timers);
+            if cur.is_empty() {
+                break;
+            }
+            for name in cur {
+                let Some(actions) = self.timers.pop_named_due(&name, self.elapsed_us) else {
+                    continue;
+                };
+                for action in &actions {
+                    apply_timing_action(action, &mut self.reg_values);
+                }
+                self.fill_fifos_on_timer(&name);
+                self.raise(Event::Timer { name }, 0);
+                zero_timers.extend(self.drain_timer_requests());
+            }
+        }
     }
 
     /// Close the frame the wire just completed: hand the machine the frame's
@@ -1528,11 +1744,9 @@ impl GenericI2cDevice {
         self.raise_and_settle(Event::Frame, written);
     }
 
-    /// Let the rule machine record the elapsed µs. It schedules nothing: the
-    /// device's [`TimerBank`] is the one clock and raises `Event::Timer`.
-    fn advance_rule_time(&mut self, us: u64) {
+    fn set_rule_time_us(&mut self, now_us: u64) {
         if let Some(m) = self.rules.as_mut() {
-            m.advance_time_us(us);
+            m.set_time_us(now_us);
         }
     }
 
@@ -1625,19 +1839,24 @@ impl GenericI2cDevice {
         self.reg_values = values;
     }
 
-    fn drain_timer_requests(&mut self) {
-        let Some(m) = self.rules.as_mut() else { return };
-        let requests = m.take_timer_requests();
-        if requests.is_empty() {
-            return;
-        }
-        for (name, start) in requests {
+    fn drain_timer_requests(&mut self) -> Vec<String> {
+        let mut zero_armed = Vec::new();
+        let reqs = self
+            .rules
+            .as_mut()
+            .map_or_else(Vec::new, RuleMachine::take_timer_requests);
+        for (name, start, after_us) in reqs {
             if start {
-                self.timers.start_named(&name, self.elapsed_us);
+                self.timers
+                    .start_named_after(&name, self.elapsed_us, after_us);
+                if after_us == Some(0) {
+                    zero_armed.push(name);
+                }
             } else {
                 self.timers.stop_named(&name);
             }
         }
+        zero_armed
     }
 
     /// A timer's EFFECTIVE period in µs, after any
@@ -1656,8 +1875,37 @@ impl GenericI2cDevice {
         self.rules.as_ref()
     }
 
+    fn maybe_soft_reset(&mut self, name: &str, written: u32) -> bool {
+        let hit = self
+            .soft_reset
+            .as_ref()
+            .is_some_and(|sr| sr.register == name && (written & sr.mask) != 0);
+        if !hit {
+            return false;
+        }
+        self.reg_values.clear();
+        for reg in &self.registers {
+            self.reg_values.insert(reg.name.clone(), reg.reset);
+        }
+        self.timers.reset(self.elapsed_us);
+        self.dr_state.fill(DataReadyState::Idle);
+        self.dr_reads.fill(0);
+        self.it_state.fill(DataReadyState::Idle);
+        if let Some(m) = self.rules.as_mut() {
+            m.reset();
+            m.set_time_us(self.elapsed_us);
+        }
+        self.write_buf.clear();
+        (self.pointer, self.latched, self.read_idx) = (None, false, 0);
+        self.refresh_field_driven_periods();
+        true
+    }
+
     fn commit_register_write(&mut self, reg: &I2cRegister, written: u32) {
         let name = reg.name.clone();
+        if self.maybe_soft_reset(&name, written) {
+            return;
+        }
         let prev = self.reg_values.get(&name).copied().unwrap_or(0);
         let stored = if write_is_translated(reg) {
             self.commit_translated_write(reg, written)
@@ -1768,6 +2016,24 @@ impl GenericI2cDevice {
             self.file_writes_since_frame = self.file_writes_since_frame.saturating_add(1);
             return;
         }
+        if !self.stream_responses.is_empty() {
+            self.write_buf.push(data);
+            if let Some(matched) = self
+                .stream_responses
+                .iter()
+                .find(|rule| self.write_buf.ends_with(&rule.match_bytes))
+            {
+                self.read_buf = matched.reply.clone();
+                self.read_idx = 0;
+                self.write_buf.clear();
+            } else if self.stream_max_pattern_len > 0
+                && self.write_buf.len() > self.stream_max_pattern_len
+            {
+                let excess = self.write_buf.len() - self.stream_max_pattern_len;
+                self.write_buf.drain(..excess);
+            }
+            return;
+        }
         self.write_buf.push(data);
         if self.command_mode {
             // A command completes once `code_width` bytes have arrived (a
@@ -1779,6 +2045,23 @@ impl GenericI2cDevice {
                     .iter()
                     .fold(0u16, |acc, &b| (acc << 8) | b as u16);
                 self.dispatch_command(code);
+            } else if self.write_buf.len() == self.code_width + 2 {
+                // The parameter word follows the opcode as one big-endian
+                // 16-bit value, the same word order the opcode uses. Latch it
+                // into the declared state variables and disarm, so a longer
+                // write tail cannot re-apply it.
+                if let Some(sets) = self.pending_state_param.take() {
+                    let value = self.write_buf[self.code_width..]
+                        .iter()
+                        .fold(0u16, |acc, &b| (acc << 8) | u16::from(b));
+                    for set in sets {
+                        let value = match set.mask {
+                            Some(mask) => value & mask,
+                            None => value,
+                        };
+                        self.state.insert(set.name, value);
+                    }
+                }
             }
             return;
         }
@@ -1886,6 +2169,9 @@ impl I2cDevice for GenericI2cDevice {
         id: &str,
         _: &crate::inspect::InspectOpts,
     ) -> Vec<crate::inspect::Artifact> {
+        if !self.stream_responses.is_empty() {
+            return Vec::new();
+        }
         let registers: std::collections::BTreeMap<_, _> = self
             .registers
             .iter()
@@ -1986,8 +2272,16 @@ impl I2cDevice for GenericI2cDevice {
         // cursor and clear the register latch and the write accumulator. The
         // pointer (register mode) and any pending delayed response survive.
         self.commit_short_msb_write();
+        // A bare command word latches its `absent` state as soon as the master
+        // moves on, which can happen at a repeated START inside the same
+        // transaction (SPS30: `0x0010` alone means start/float, and the very
+        // next read must already see float). `stop()` covers the ordinary case;
+        // this covers the repeated-START one.
+        self.absorb_absent_state_param();
         self.write_buf.clear();
-        self.read_idx = 0;
+        if self.stream_responses.is_empty() {
+            self.read_idx = 0;
+        }
         self.latched = false;
         // A new read phase is a new observation in auto-increment mode.
         self.observed = None;
@@ -2019,9 +2313,13 @@ impl I2cDevice for GenericI2cDevice {
         // next read, even with no new START, must sample the pointer again
         // rather than continue off the end of the word just clocked out.
         self.commit_short_msb_write();
-        self.write_buf.clear();
+        self.absorb_absent_state_param();
         self.latched = false;
-        self.read_idx = 0;
+        self.file_writes_since_frame = 0;
+        if self.stream_responses.is_empty() {
+            self.write_buf.clear();
+            self.read_idx = 0;
+        }
         self.raise_and_settle(Event::Stop, 0);
         // A transaction boundary always closes a frame, so a SHORT message is
         // delivered rather than silently swallowed (see `FrameSpec`) — the
@@ -2077,6 +2375,15 @@ impl I2cDevice for GenericI2cDevice {
     }
 
     fn read(&mut self) -> u8 {
+        if !self.stream_responses.is_empty() {
+            return if self.read_idx < self.read_buf.len() {
+                let b = self.read_buf[self.read_idx];
+                self.read_idx += 1;
+                b
+            } else {
+                self.stream_idle_byte
+            };
+        }
         // Register-file mode: return the pointed byte and auto-increment (live).
         if let Some(regs) = self.file.as_ref() {
             if regs.is_empty() {
@@ -2317,57 +2624,67 @@ impl I2cDevice for GenericI2cDevice {
     }
 
     fn advance_time_us(&mut self, us: u64) {
-        self.elapsed_us = self.elapsed_us.saturating_add(us);
         // A non-zero advance is the proof that this bus has an honest µs source
         // and that `data_ready` gating is meaningful here. Zero-length slices
         // (the central drive runs every slice) prove nothing either way.
         if us > 0 {
             self.time_source_seen = true;
         }
-        self.advance_rule_time(us);
-        // Only explicitly subscribed conversions advance here. This preserves
-        // the existing read-driven behavior of descriptors with no listener.
-        let mut completed: Vec<(u64, usize)> = self
-            .dr_state
-            .iter()
-            .enumerate()
-            .filter_map(|(index, state)| match *state {
-                DataReadyState::Converting(deadline)
-                    if self.dr_event_subscribed[index] && self.elapsed_us >= deadline =>
-                {
-                    Some((deadline, index))
+        let target_us = self.elapsed_us.saturating_add(us);
+        // Step chronologically across subscribed data-ready completions and due timers.
+        let mut fired = 0u32;
+        loop {
+            let next_dr = self
+                .dr_state
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match *s {
+                    DataReadyState::Converting(d)
+                        if self.dr_event_subscribed[i] && d <= target_us =>
+                    {
+                        Some((d, i))
+                    }
+                    _ => None,
+                })
+                .min();
+            let next_timer = self.timers.next_deadline_at_or_before(target_us);
+            match (next_dr, next_timer) {
+                (Some((dl, i)), t) if t.is_none_or(|tdl| dl <= tdl) => {
+                    self.elapsed_us = dl;
+                    self.set_rule_time_us(dl);
+                    self.dr_state[i] = DataReadyState::Ready;
+                    let name = self.data_ready[i].name.clone();
+                    self.raise_and_settle(Event::DataReady { name }, 0);
                 }
-                _ => None,
-            })
-            .collect();
-        completed.sort_unstable();
-        for (_, index) in completed {
-            self.dr_state[index] = DataReadyState::Ready;
-            let name = self.data_ready[index].name.clone();
-            self.raise_and_settle(Event::DataReady { name }, 0);
-        }
-        // The part's own clock: every timer due at the new time fires, in
-        // deadline order (see `TimerBank::due_by_timer`), before anything reads
-        // a register. A device with no timers pays one `is_empty` check.
-        //
-        // ONE clock, two consumers: each firing runs its `on_fire` register
-        // actions and THEN raises the Tier-2 `timer:<name>` event, so a rule
-        // sees the registers that same firing already changed. The rule machine
-        // holds no deadlines of its own and so cannot drift from this.
-        if !self.timers.is_empty() {
-            for (name, actions) in self.timers.due_by_timer(self.elapsed_us) {
-                for action in &actions {
-                    apply_timing_action(action, &mut self.reg_values);
+                (_, Some(_)) => {
+                    let Some((dl, name, actions)) = self.timers.pop_next_due(target_us) else {
+                        break;
+                    };
+                    self.elapsed_us = dl;
+                    self.set_rule_time_us(dl);
+                    actions
+                        .iter()
+                        .for_each(|a| apply_timing_action(a, &mut self.reg_values));
+                    self.fill_fifos_on_timer(&name);
+                    self.raise_and_settle(Event::Timer { name }, 0);
                 }
-                // ⚠️ The FIFO fills BEFORE the `timer:` rules, so a rule
-                // guarded on `fifo_len(samples)` — a watermark rule, the whole
-                // reason a part has a FIFO — sees the sample this tick
-                // produced rather than the previous one.
-                self.fill_fifos_on_timer(&name);
-                self.raise(Event::Timer { name }, 0);
+                _ => break,
+            }
+            fired += 1;
+            if fired >= 4096 {
+                self.timers.reanchor_overdue(target_us);
+                for (i, s) in self.dr_state.iter_mut().enumerate() {
+                    if self.dr_event_subscribed[i]
+                        && matches!(*s, DataReadyState::Converting(d) if d <= target_us)
+                    {
+                        *s = DataReadyState::Ready;
+                    }
+                }
+                break;
             }
         }
-        self.drain_timer_requests();
+        self.elapsed_us = target_us;
+        self.set_rule_time_us(target_us);
     }
 
     /// Tier 2: hand the bus whatever pin transitions the rules queued. Empty
@@ -2525,6 +2842,14 @@ pub(crate) fn validate_descriptor(descriptor: &DeviceDescriptor) -> Result<()> {
     labwired_config::compile_rules(&descriptor.behavior.rules)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     super::declarative_gpio::validate_rule_names(descriptor)?;
+    if let Some(sr) = &spec.soft_reset {
+        anyhow::ensure!(
+            spec.registers.iter().any(|r| r.name == sr.register),
+            "device '{}': i2c.soft_reset names undeclared register '{}'",
+            descriptor.r#type,
+            sr.register
+        );
+    }
     for rule in &descriptor.behavior.rules {
         if let Event::DataReady { name } = &rule.on {
             if !descriptor.behavior.timers.is_empty() {
@@ -2643,6 +2968,15 @@ pub(crate) fn validate_descriptor(descriptor: &DeviceDescriptor) -> Result<()> {
     Ok(())
 }
 
+/// Every response list a command can answer with: the unconditional `response:`
+/// plus each `response_when:` branch. Load-time validation walks all of them, so
+/// a branch cannot smuggle an unchecked word (odd width, oversized field, bad
+/// float32) past the gates the unconditional list already passes.
+fn command_response_lists(cmd: &I2cCommand) -> impl Iterator<Item = &[ResponseWord]> {
+    std::iter::once(cmd.response.as_slice())
+        .chain(cmd.response_when.iter().map(|b| b.response.as_slice()))
+}
+
 /// A descriptor is exactly one shape (registers XOR commands XOR register_file),
 /// and command devices with CRC framing must use even-width words (CRC is
 /// computed per 16-bit word).
@@ -2681,13 +3015,24 @@ fn validate_spec(spec: &I2cSpec) -> Result<()> {
     let has_regs = !spec.registers.is_empty();
     let has_cmds = !spec.commands.is_empty();
     let has_file = spec.register_file.is_some();
-    match has_regs as u8 + has_cmds as u8 + has_file as u8 {
-        0 => bail!("behavior.i2c declares none of registers / commands / register_file"),
+    let has_stream = !spec.stream_responses.is_empty();
+    match has_regs as u8 + has_cmds as u8 + has_file as u8 + has_stream as u8 {
+        0 => bail!(
+            "behavior.i2c declares none of registers / commands / register_file / stream_responses"
+        ),
         1 => {}
         _ => bail!(
-            "behavior.i2c declares more than one of registers / commands / register_file \
-             (a device is exactly one shape)"
+            "behavior.i2c declares more than one of registers / commands / register_file / \
+             stream_responses (a device is exactly one shape)"
         ),
+    }
+    if spec.stream_idle_byte.is_some() && !has_stream {
+        bail!("behavior.i2c declares stream_idle_byte without stream_responses");
+    }
+    for (idx, rule) in spec.stream_responses.iter().enumerate() {
+        if rule.match_bytes.is_empty() {
+            bail!("behavior.i2c.stream_responses[{idx}] has empty match_bytes");
+        }
     }
     if spec.update_msb_on_short_write {
         if !has_regs || has_cmds || has_file || spec.pointer_bytes == 0 {
@@ -2766,6 +3111,15 @@ fn validate_spec(spec: &I2cSpec) -> Result<()> {
                 bail!(
                     "data_ready '{}' clear_on_read '{name}' is not a declared register",
                     dr.name
+                );
+            }
+        }
+        if let Some(period) = &dr.period {
+            if !spec.registers.iter().any(|r| r.name == period.register) {
+                bail!(
+                    "data_ready '{}' period register '{}' is not a declared register",
+                    dr.name,
+                    period.register
                 );
             }
         }
@@ -3141,8 +3495,94 @@ fn validate_spec(spec: &I2cSpec) -> Result<()> {
     // boundaries. Both halves of that are load errors rather than silent
     // truncation: a word wider than the u64 accumulator, and a field that hangs
     // off the end of its word.
+    //
+    // `state:` / `set_state:` / `response_when:` are validated here too: a
+    // condition or assignment that names an undeclared state variable would
+    // silently never match (the part would answer the wrong variant forever),
+    // which is the same class of bug as a ready bit that never appears.
+    for var in &spec.state {
+        if var.name.is_empty() {
+            bail!("behavior.i2c declares a state variable with an empty name");
+        }
+        if spec.state.iter().filter(|v| v.name == var.name).count() > 1 {
+            bail!("behavior.i2c declares state '{}' more than once", var.name);
+        }
+    }
+    let state_names = |name: &str, cmd: &str, what: &str| -> Result<()> {
+        if !spec.state.iter().any(|v| v.name == name) {
+            bail!(
+                "command '{cmd}' {what} refers to undeclared state '{name}' — add it under \
+                 behavior.i2c.state"
+            );
+        }
+        Ok(())
+    };
     for cmd in &spec.commands {
-        for word in &cmd.response {
+        for set in &cmd.set_state {
+            state_names(&set.name, &cmd.name, "set_state")?;
+            if !set.param && set.to.is_none() {
+                bail!(
+                    "command '{}' set_state '{}' gives neither `to:` nor `param: true` — it \
+                     would assign nothing",
+                    cmd.name,
+                    set.name
+                );
+            }
+            if set.param && set.to.is_some() {
+                bail!(
+                    "command '{}' set_state '{}' sets both `to:` and `param: true` — the \
+                     parameter word would be ignored",
+                    cmd.name,
+                    set.name
+                );
+            }
+            if !set.param && (set.absent.is_some() || set.mask.is_some()) {
+                bail!(
+                    "command '{}' set_state '{}' gives `absent:`/`mask:` without `param: true` — \
+                     both shape the parameter word, which this assignment never reads",
+                    cmd.name,
+                    set.name
+                );
+            }
+        }
+        for branch in &cmd.response_when {
+            if branch.when.is_empty() {
+                bail!(
+                    "command '{}' has a response_when branch with no conditions — it would \
+                     always match; use the unconditional response: list",
+                    cmd.name
+                );
+            }
+            for cond in &branch.when {
+                state_names(&cond.name, &cmd.name, "response_when")?;
+            }
+        }
+        for word in command_response_lists(cmd).flatten() {
+            if word.float32 {
+                if word.width != 4 {
+                    bail!(
+                        "command '{}' has a float32 response word of {} bytes — an IEEE-754 \
+                         binary32 is exactly 4",
+                        cmd.name,
+                        word.width
+                    );
+                }
+                if !word.fields.is_empty() {
+                    bail!(
+                        "command '{}' float32 response word also declares fields: — a float has \
+                         no bit-field layout",
+                        cmd.name
+                    );
+                }
+                if word.source.is_none() && word.const_value.is_none() {
+                    bail!(
+                        "command '{}' float32 response word declares neither source: nor const: — \
+                         there is no number to send",
+                        cmd.name
+                    );
+                }
+                continue;
+            }
             if word.fields.is_empty() {
                 continue;
             }
@@ -3192,7 +3632,10 @@ fn validate_spec(spec: &I2cSpec) -> Result<()> {
             // checksum at all.
             let mut any = false;
             for cmd in &spec.commands {
-                let len: usize = cmd.response.iter().map(|w| usize::from(w.width)).sum();
+                let len: usize = command_response_lists(cmd)
+                    .map(|words| words.iter().map(|w| usize::from(w.width)).sum::<usize>())
+                    .max()
+                    .unwrap_or(0);
                 if len == 0 {
                     continue;
                 }
@@ -3214,7 +3657,7 @@ fn validate_spec(spec: &I2cSpec) -> Result<()> {
         }
         if c.covers == Crc8Covers::Response {
             for cmd in &spec.commands {
-                for word in &cmd.response {
+                for word in command_response_lists(cmd).flatten() {
                     if word.width % 2 != 0 {
                         bail!(
                             "command '{}' has an odd-width response word ({}); CRC-8 framing is \
@@ -3245,12 +3688,12 @@ fn validate_spec(spec: &I2cSpec) -> Result<()> {
 pub(crate) fn owned_channels(
     descriptor: &DeviceDescriptor,
 ) -> std::borrow::Cow<'static, [InputChannel]> {
-    let inputs = descriptor
-        .metadata
-        .as_ref()
-        .map(|m| m.inputs.as_slice())
-        .unwrap_or(&[]);
-    let channels: Vec<InputChannel> = inputs
+    let Some(metadata) = &descriptor.metadata else {
+        return std::borrow::Cow::Borrowed(&[]);
+    };
+    let implicit_default = (!metadata.explicit_input_defaults).then_some(0.0);
+    let channels: Vec<InputChannel> = metadata
+        .inputs
         .iter()
         .map(|i| InputChannel {
             key: std::borrow::Cow::Owned(i.key.clone()),
@@ -3258,7 +3701,7 @@ pub(crate) fn owned_channels(
             unit: std::borrow::Cow::Owned(i.unit.clone()),
             min: i.min,
             max: i.max,
-            default: Some(i.default.unwrap_or(0.0)),
+            default: i.default.or(implicit_default),
         })
         .collect();
     std::borrow::Cow::Owned(channels)
@@ -3423,6 +3866,21 @@ pub(crate) fn owned_uart_metadata(
     )
 }
 
+/// Same, for a declarative `i2s_device`: serial-audio slave attached on a
+/// controller's SPI/I²S peripheral slot.
+pub(crate) fn owned_i2s_metadata(
+    descriptor: &DeviceDescriptor,
+    channels: std::borrow::Cow<'static, [InputChannel]>,
+) -> KitMetadata {
+    owned_pinlike_metadata(
+        descriptor,
+        channels,
+        Transport::Spi,
+        Category::Spi,
+        "Declarative I²S device.",
+    )
+}
+
 /// The shared body: a descriptor with no `i2c:`/`spi:` block, so there is no
 /// address to synthesise a `config_keys` entry from and the declared list is
 /// taken as the complete set.
@@ -3569,8 +4027,8 @@ pub static AHT20_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
 });
 
 /// Vishay VEML7700 ambient-light sensor (declarative `veml7700.yaml`). Migrated
-/// from the hand-written [`super::veml7700::Veml7700`] model, which now survives
-/// only as the byte-parity oracle (see `veml7700_parity.rs`). The register-pointer
+/// from a hand-written model, deleted in V3 Phase 0; its transcripts are pinned
+/// as goldens in `tests/device_parity/veml7700_migration_parity.rs`. The register-pointer
 /// wire protocol, the gain × integration-time resolution table, and the manifest
 /// metadata all live in the descriptor.
 pub static VEML7700_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
@@ -3592,9 +4050,9 @@ pub static TMP102_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
 });
 
 /// NXP PCA9685 16-channel PWM controller (declarative `pca9685.yaml`,
-/// byte-addressable register file + `servo_angle` observable). Migrated from the
-/// hand-written [`super::pca9685::Pca9685`] model, which now survives only as the
-/// byte-parity oracle (see `pca9685_tmp102_parity.rs`).
+/// byte-addressable register file + `servo_angle` observable). Migrated from a
+/// hand-written model, deleted in V3 Phase 0; its transcripts are pinned as
+/// goldens in `tests/device_parity/pca9685_tmp102_parity.rs`.
 pub static PCA9685_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
     DeclarativeI2cKit::from_yaml(
         labwired_config::embedded_device_yaml("pca9685").expect("pca9685 descriptor is embedded"),
@@ -3753,6 +4211,27 @@ pub static SGP41_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
     .expect("sgp41.yaml is a valid declarative i2c descriptor")
 });
 
+/// Sensirion SPS30 particulate-matter sensor. Unlike the other Sensirion parts
+/// it answers in two wire shapes chosen by the `start_measurement` parameter
+/// word (float32 vs uint16), which the descriptor expresses as `state:` plus
+/// `response_when:` rather than a part-named branch in the engine.
+pub static SPS30_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
+    DeclarativeI2cKit::from_yaml(
+        labwired_config::embedded_device_yaml("sps30").expect("sps30 descriptor is embedded"),
+    )
+    .expect("sps30.yaml is a valid declarative i2c descriptor")
+});
+
+/// NXP PN532 I²C NFC controller probe shell (declarative `pn532.yaml`).
+/// Uses the generic `stream_responses:` I²C primitive (pattern match anywhere
+/// in the write stream -> literal reply buffer).
+pub static PN532_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
+    DeclarativeI2cKit::from_yaml(
+        labwired_config::embedded_device_yaml("pn532").expect("pn532 descriptor is embedded"),
+    )
+    .expect("pn532.yaml is a valid declarative i2c descriptor")
+});
+
 pub static SHT30_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
     DeclarativeI2cKit::from_yaml(
         labwired_config::embedded_device_yaml("sht30").expect("sht30 descriptor is embedded"),
@@ -3865,7 +4344,7 @@ pub static MMA8451Q_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
 
 /// NXP FXOS8700CQ 6-axis sensor (declarative `fxos8700.yaml`) — the
 /// `auto_increment_map` hybrid jump (0x06 → 0x33). Migrated from a hand-written
-/// model that invented a "grazing cow" pose no stimulus had driven; see
+/// model that generated motion without an input stimulus. See
 /// `tests/fxos8700_migration_parity.rs`.
 pub static FXOS8700_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
     DeclarativeI2cKit::from_yaml(
@@ -3908,7 +4387,41 @@ pub static MLX90614_KIT: LazyLock<DeclarativeI2cKit> = LazyLock::new(|| {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peripherals::components::sensirion::{crc8 as sensirion_crc8, encode_words};
+    /// Independent reference implementation of the Sensirion read-buffer
+    /// framing (`[hi, lo, crc]` per 16-bit word, CRC-8 poly 0x31 / init 0xFF),
+    /// written from the datasheet rather than from the engine so a shared bug
+    /// cannot cancel out. The engine's generic `crc8(data, poly, init)` must
+    /// reproduce it byte for byte.
+    fn sensirion_crc8(data: &[u8]) -> u8 {
+        let mut crc = 0xFFu8;
+        for &byte in data {
+            crc ^= byte;
+            for _ in 0..8 {
+                crc = if crc & 0x80 != 0 {
+                    (crc << 1) ^ 0x31
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    fn encode_words(words: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 3);
+        for &w in words {
+            let (hi, lo) = ((w >> 8) as u8, (w & 0xFF) as u8);
+            out.extend_from_slice(&[hi, lo, sensirion_crc8(&[hi, lo])]);
+        }
+        out
+    }
+
+    #[test]
+    fn generic_crc8_matches_the_sensirion_reference_vector() {
+        // Datasheet vector: CRC of {0xBE, 0xEF} under poly 0x31 / init 0xFF.
+        assert_eq!(sensirion_crc8(&[0xBE, 0xEF]), 0x92);
+        assert_eq!(crc8(&[0xBE, 0xEF], 0x31, 0xFF), 0x92);
+    }
 
     /// Register-mode fixture: a fictional light + temperature sensor exercising
     /// LE + BE words, an rw config register, source+encode, and scale_from.
@@ -4735,6 +5248,39 @@ metadata:
   inputs:
     - { key: distance, label: "Distance", unit: mm, min: 0, max: 2000, default: 200 }
 "#;
+
+    /// Back-to-back ranging (0x02) measures again after each acknowledge; a
+    /// single shot (0x01) and a stopped sensor do not.
+    #[test]
+    fn vl53l0x_ranges_back_to_back_until_stopped() {
+        let yaml = include_str!("../../../../../configs/devices/vl53l0x.yaml");
+        let samples = |mode: u8| {
+            let mut d = GenericI2cDevice::from_yaml(yaml, 0).unwrap();
+            d.advance_time_us(1);
+            write8(&mut d, 0x00, mode);
+            (0..3)
+                .map(|_| {
+                    d.advance_time_us(33_000);
+                    let ready = read8(&mut d, 0x13) & 0x07;
+                    write8(&mut d, 0x0B, 0x01);
+                    assert_eq!(read8(&mut d, 0x13) & 0x07, 0, "the acknowledge clears it");
+                    ready
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(samples(0x02), [4, 4, 4]);
+        assert_eq!(samples(0x01), [4, 0, 0]);
+        // Timed mode (0x04) waits the programmed 100 ms, not one conversion.
+        let mut d = GenericI2cDevice::from_yaml(yaml, 0).unwrap();
+        d.advance_time_us(1);
+        write8(&mut d, 0x07, 100);
+        write8(&mut d, 0x00, 0x04);
+        let ready = [33_000, 67_000].map(|us| {
+            d.advance_time_us(us);
+            read8(&mut d, 0x13) & 0x07
+        });
+        assert_eq!(ready, [0, 4]);
+    }
 
     /// `start_value` starts on a field VALUE, including all-zero: here MD[1]
     /// clear means measuring (the LSM303AGR magnetometer's CFG_REG_A_M shape).

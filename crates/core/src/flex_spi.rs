@@ -10,13 +10,18 @@
 //! No controller peripheral, pad, or SCK/MOSI/MISO waveform is built here:
 //! the record of a bus is its list of transfers.
 
-use crate::cosim::CosimSignals;
+use crate::cosim::{CosimSignalValue, CosimSignals};
 use crate::flex_i2c::{apply_inputs, bind_inputs, FlexBusInputSummary, InputBinding};
+use crate::flex_pads::{self, PadQueue};
 use crate::peripherals::components::declarative_i2c::owned_channels;
 use crate::peripherals::components::declarative_spi::GenericSpiDevice;
+use crate::peripherals::components::declarative_wasm_block as wasm_block;
 use crate::peripherals::device::SpiDevice;
 use crate::{SimResult, SimulationError};
-use labwired_config::{DeviceDescriptor, FlexSpiBus};
+use labwired_config::{
+    DeviceDescriptor, FlexSpiBus, FlexSpiDevice, FlexSpiPads, FLEX_SPI_CS_HELD,
+    FLEX_SPI_MAX_FREQUENCY_HZ,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -25,7 +30,8 @@ pub const FLEX_SPI_MAX_TRANSFER_BYTES: usize = 4096;
 /// Transfers the record keeps; the per-select counts stay exact beyond it.
 const TRANSFER_RING_CAPACITY: usize = 4096;
 
-/// One `spi_transfer`: CS low, `mosi.len()` full-duplex bytes, CS high.
+/// One CS-low period with its full-duplex bytes: a `spi_transfer`, or every
+/// held transfer between the CS pad's two edges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FlexSpiTransfer {
     pub bus: u32,
@@ -78,8 +84,7 @@ pub struct FlexSpiBusSummary {
 }
 
 const NOT_MODELED: &[&str] = &[
-    "sck_mosi_miso_waveform",
-    "spi_mode_cpol_cpha",
+    "spi_mode_mismatch",
     "cs_setup_and_hold_times",
     "miso_of_an_unselected_bus",
     "device_pin_outputs",
@@ -89,12 +94,19 @@ const NOT_MODELED: &[&str] = &[
 struct Device {
     id: String,
     cs: u32,
+    cs_signal: Option<String>,
+    /// The firmware holds the CS pad low.
+    held: bool,
     model: Box<dyn SpiDevice>,
     inputs: Vec<InputBinding>,
 }
 
 struct Bus {
     frequency_hz: u32,
+    mode: u8,
+    pads: Option<FlexSpiPads>,
+    /// Bytes since the CS pad went low.
+    open: Option<FlexSpiTransfer>,
     devices: Vec<Device>,
     /// Exact transfer counts by (cs, selected).
     counts: BTreeMap<(u32, bool), u64>,
@@ -120,12 +132,17 @@ fn error(message: impl Into<String>) -> SimulationError {
 /// need an MCU controller and are not reachable here.
 fn build_model(
     path: &str,
-    device_type: &str,
-    cs: u32,
-    config: &BTreeMap<String, serde_yaml::Value>,
+    device: &FlexSpiDevice,
     parts: &[labwired_config::PartPack],
 ) -> SimResult<Box<dyn SpiDevice>> {
+    let (device_type, config) = (device.device_type.as_str(), &device.config);
     // A manifest part pack claims its type before the catalog.
+    if let Some(pack) = crate::flex_parts::pack(parts, device_type)
+        .filter(|pack| pack.behavior.primitive == wasm_block::PRIMITIVE)
+    {
+        return wasm_block::spi(pack, &device.id, config)
+            .map_err(|cause| error(format!("{path}: {cause:#}")));
+    }
     let descriptor = crate::flex_parts::descriptor(parts, device_type)
         .map_err(|cause| error(format!("{path}: type '{device_type}': {cause}")))?
         .filter(|descriptor: &DeviceDescriptor| descriptor.behavior.primitive == "spi_device")
@@ -135,7 +152,8 @@ fn build_model(
             ))
         })?;
     let channels = owned_channels(&descriptor);
-    let mut model = GenericSpiDevice::from_descriptor(&descriptor, format!("cs{cs}"), channels)
+    let cs_label = format!("cs{}", device.cs);
+    let mut model = GenericSpiDevice::from_descriptor(&descriptor, cs_label, channels)
         .map_err(|cause| error(format!("{path}: {cause:#}")))?;
     // The same `config:` seeding the kit attach does.
     model.seed_from_config(|key| config.get(key).and_then(serde_yaml::Value::as_f64));
@@ -158,8 +176,7 @@ impl SpiBuses {
             let mut device_summaries = Vec::with_capacity(config.devices.len());
             for device in &config.devices {
                 let path = format!("SPI device '{}'", device.id);
-                let mut model =
-                    build_model(&path, &device.device_type, device.cs, &device.config, parts)?;
+                let mut model = build_model(&path, device, parts)?;
                 let (inputs, input_summaries) = bind_inputs(
                     &path,
                     &device.id,
@@ -177,6 +194,8 @@ impl SpiBuses {
                 devices.push(Device {
                     id: device.id.clone(),
                     cs: device.cs,
+                    cs_signal: device.cs_signal.clone(),
+                    held: false,
                     model,
                     inputs,
                 });
@@ -189,6 +208,9 @@ impl SpiBuses {
             });
             buses.push(Bus {
                 frequency_hz: config.frequency_hz,
+                mode: 0,
+                pads: config.pads.clone(),
+                open: None,
                 devices,
                 counts: BTreeMap::new(),
             });
@@ -207,13 +229,23 @@ impl SpiBuses {
         &self.summaries
     }
 
-    /// What every device holds, as inspect artifacts named by device id.
-    pub(crate) fn artifacts(&self) -> Vec<crate::inspect::Artifact> {
-        let opts = crate::inspect::InspectOpts::default();
+    /// Why a device model can no longer answer, if one cannot.
+    pub(crate) fn fault(&self) -> Option<&str> {
         self.buses
             .iter()
             .flat_map(|bus| &bus.devices)
-            .flat_map(|device| device.model.artifacts(&device.id, &opts))
+            .find_map(|device| device.model.fault())
+    }
+
+    /// What every device holds, as inspect artifacts named by device id.
+    pub(crate) fn artifacts(
+        &self,
+        opts: &crate::inspect::InspectOpts,
+    ) -> Vec<crate::inspect::Artifact> {
+        self.buses
+            .iter()
+            .flat_map(|bus| &bus.devices)
+            .flat_map(|device| device.model.artifacts(&device.id, opts))
             .collect()
     }
 
@@ -236,6 +268,82 @@ impl SpiBuses {
             )?;
         }
         Ok(())
+    }
+
+    /// Set the clock of the firmware's next transfers. Returns the SCK pad and
+    /// its idle level.
+    pub(crate) fn configure(
+        &mut self,
+        bus_id: u32,
+        frequency_hz: u32,
+        mode: u32,
+    ) -> SimResult<Option<(String, bool)>> {
+        let bus = self
+            .buses
+            .get_mut(bus_id as usize)
+            .ok_or_else(|| error(format!("unknown Flex SPI bus id {bus_id}")))?;
+        if !(1..=FLEX_SPI_MAX_FREQUENCY_HZ).contains(&frequency_hz) || mode > 3 {
+            return Err(error(format!(
+                "SPI clock {frequency_hz} Hz mode {mode} is outside 1..={FLEX_SPI_MAX_FREQUENCY_HZ} Hz, mode 0..=3"
+            )));
+        }
+        (bus.frequency_hz, bus.mode) = (frequency_hz, mode as u8);
+        let sck = bus.pads.as_ref().and_then(|pads| pads.sck.clone());
+        Ok(sck.map(|sck| (sck, mode & 2 != 0)))
+    }
+
+    /// Select and release the devices whose CS pad the firmware moved.
+    pub(crate) fn sync_selects(&mut self, signals: &CosimSignals) {
+        for bus_id in 0..self.buses.len() {
+            let mut released = false;
+            for device in &mut self.buses[bus_id].devices {
+                let Some(signal) = &device.cs_signal else {
+                    continue;
+                };
+                let held = signals.get(signal) == Some(&CosimSignalValue::Bool(false));
+                if held == device.held {
+                    continue;
+                }
+                device.held = held;
+                if held {
+                    device.model.cs_select();
+                } else {
+                    device.model.cs_release();
+                    device.model.take_pin_drives();
+                    released = true;
+                }
+            }
+            if released {
+                self.close_frame(bus_id);
+            }
+        }
+    }
+
+    /// Record the frames whose chip select is still low as the run ends.
+    #[cfg(any(test, feature = "flex-script"))]
+    pub(crate) fn close_frames(&mut self) {
+        for bus_id in 0..self.buses.len() {
+            self.close_frame(bus_id);
+        }
+    }
+
+    fn close_frame(&mut self, bus_id: usize) {
+        if let Some(frame) = self.buses[bus_id].open.take() {
+            self.record(frame);
+        }
+    }
+
+    fn record(&mut self, transfer: FlexSpiTransfer) {
+        let key = (transfer.cs, transfer.selected);
+        *self.buses[transfer.bus as usize]
+            .counts
+            .entry(key)
+            .or_default() += 1;
+        if self.ring.len() == TRANSFER_RING_CAPACITY {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(transfer);
+        self.recorded += 1;
     }
 
     /// Advance the free-running clock of every device model. Time that the
@@ -266,6 +374,7 @@ impl SpiBuses {
         time_ns: u64,
         cs: u32,
         mosi: &[u8],
+        levels: &mut PadQueue,
     ) -> SimResult<FlexSpiTransfer> {
         let bus = self
             .buses
@@ -279,29 +388,50 @@ impl SpiBuses {
         let frequency_hz = u64::from(bus.frequency_hz);
         let bit_ns = |bits: u64| bits * 1_000_000_000 / frequency_hz;
         let bits = 8 * mosi.len() as u64;
-        let device = bus.devices.iter().position(|device| device.cs == cs);
+        let clock = (bus.frequency_hz, bus.mode);
+        let by_pad = cs == FLEX_SPI_CS_HELD;
+        let device =
+            bus.devices
+                .iter()
+                .position(|device| if by_pad { device.held } else { device.cs == cs });
+        // Naming a chip whose pad is already low must not release it.
+        let held = device.map_or(by_pad, |index| bus.devices[index].held);
         let mut miso = Vec::new();
         if let Some(index) = device {
             // The device exchanges each byte at its last SCK edge, when the
             // MOSI byte is complete. Its clock runs between the bytes, so a
             // command's delay counts from the end of the command byte.
-            self.buses[bus_id as usize].devices[index].model.cs_select();
+            if !held {
+                self.buses[bus_id as usize].devices[index].model.cs_select();
+            }
             let mut at_ns = 0;
             for (byte_index, byte) in mosi.iter().enumerate() {
                 let to_ns = bit_ns(8 * (byte_index as u64 + 1));
                 self.run_clocks(to_ns - at_ns);
                 self.clock_ahead_ns += to_ns - at_ns;
                 at_ns = to_ns;
-                let model = &mut self.buses[bus_id as usize].devices[index].model;
-                miso.push(model.transfer(*byte));
+                let devices = &mut self.buses[bus_id as usize].devices;
+                miso.push(devices[index].model.transfer(*byte));
+                // Every other device the firmware also holds low hears the byte.
+                for other in devices.iter_mut().skip(index + 1) {
+                    if held && other.held {
+                        other.model.transfer(*byte);
+                    }
+                }
             }
-            let model = &mut self.buses[bus_id as usize].devices[index].model;
-            model.cs_release();
-            // Device pin outputs (DRDY, IRQ) have no pad to reach here.
-            model.take_pin_drives();
+            if !held {
+                let model = &mut self.buses[bus_id as usize].devices[index].model;
+                model.cs_release();
+                // Device pin outputs (DRDY, IRQ) have no pad to reach here.
+                model.take_pin_drives();
+            }
         }
         let selected = device.is_some();
         let bus = &mut self.buses[bus_id as usize];
+        if let Some(pads) = &bus.pads {
+            flex_pads::spi(levels, pads, clock, time_ns, mosi, &miso);
+        }
+        let cs = device.map_or(cs, |index| bus.devices[index].cs);
         let transfer = FlexSpiTransfer {
             bus: bus_id,
             time_ns,
@@ -311,12 +441,23 @@ impl SpiBuses {
             mosi: mosi.to_vec(),
             miso,
         };
-        *bus.counts.entry((cs, selected)).or_default() += 1;
-        if self.ring.len() == TRANSFER_RING_CAPACITY {
-            self.ring.pop_front();
+        if !(held && selected) {
+            self.record(transfer.clone());
+            return Ok(transfer);
         }
-        self.ring.push_back(transfer.clone());
-        self.recorded += 1;
+        match &mut bus.open {
+            Some(frame) => {
+                frame.duration_ns = time_ns + transfer.duration_ns - frame.time_ns;
+                frame.mosi.extend(&transfer.mosi);
+                frame.miso.extend(&transfer.miso);
+            }
+            open => *open = Some(transfer.clone()),
+        }
+        // A select tied low never closes its frame, so a long one is recorded in parts.
+        let full = |frame: &FlexSpiTransfer| frame.mosi.len() >= FLEX_SPI_MAX_TRANSFER_BYTES;
+        if bus.open.as_ref().is_some_and(full) {
+            self.close_frame(bus_id as usize);
+        }
         Ok(transfer)
     }
 
@@ -441,7 +582,7 @@ mod tests {
         assert!(report["spi_buses"][0]["not_modeled"]
             .as_array()
             .unwrap()
-            .contains(&"spi_mode_cpol_cpha".into()));
+            .contains(&"spi_mode_mismatch".into()));
     }
 
     #[test]

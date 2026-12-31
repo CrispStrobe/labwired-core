@@ -6,15 +6,25 @@
 
 use super::qingke_pfic::{PficFrame, QingKePfic, HPE_REGS, HPE_REGS_V4, INTSYSCR_HWSTKEN};
 use super::riscv64_plic::{Plic, PlicParams};
-use crate::decoder::riscv::{decode_qingke_xw, decode_rv32, Instruction};
+use crate::decoder::riscv::{
+    decode_qingke_xw, decode_rv32, decode_zb_zc, zcmp_regs, zcmp_stack_adj, Instruction,
+};
 use crate::{Bus, Cpu, SimResult, SimulationObserver};
 use std::sync::Arc;
 
 #[path = "riscv_trigger.rs"]
 pub mod trigger;
 
+#[path = "riscv_fpu.rs"]
+pub mod fpu;
 #[path = "riscv_systimer_poll.rs"]
 mod systimer_poll;
+
+#[path = "riscv_clic.rs"]
+pub mod clic;
+
+#[path = "riscv_smp.rs"]
+pub mod smp;
 
 /// Chunk H: land on a basic-block entry PC this many times before compiling
 /// it to wasm. Matches the framework default; keeps one-shot init/boot code
@@ -28,6 +38,43 @@ pub struct RiscVDecodeCacheEntry {
     pub opcode: u32,
     pub instruction: Instruction,
     pub inst_len: u8,
+}
+
+/// A validated ADDI/back-branch pair. Each use compares both raw words
+/// against the current fetch window before applying the decoded operation.
+#[derive(Debug, Clone, Copy)]
+struct SpinWindowDecode {
+    words: u64,
+    reg: u8,
+    addend: i32,
+}
+
+/// Decode only. Registers, permissions and the destination are live on each
+/// use. Offsets are relative to the permission-vetted fetch window.
+#[derive(Debug, Clone, Copy)]
+struct StoreSpinDecode {
+    head_off: usize,
+    add_off: usize,
+    branch_off: usize,
+    base_reg: u8,
+    store_reg: u8,
+    store_imm: u32,
+    add_reg: u8,
+    addend: i32,
+}
+
+impl StoreSpinDecode {
+    fn prefix(&self, offset: usize) -> Option<u32> {
+        if offset == self.head_off {
+            Some(0)
+        } else if offset == self.add_off {
+            Some(2)
+        } else if offset == self.branch_off {
+            Some(1)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +92,17 @@ pub enum RiscVCoreProfile {
     /// pipeline and has no architectural effect here), and a PFIC whose
     /// hardware prologue saves the 16-register V4 set.
     QingkeV4,
+    /// WCH QingKe V4F (CH32V303/305/307, `core: qingke-v4f`): [`Self::QingkeV4`]
+    /// plus the RV32F single-precision FPU (`f0..f31`, `fcsr`, `mstatus.FS`);
+    /// see [`fpu`]. The hardware prologue saves the integer set only.
+    QingkeV4F,
+    /// Espressif high-performance RV32 core (ESP32-S31, `core: rv32imafc*`
+    /// on an `esp32*` chip): the [`Self::Esp32C3`] vendor CSR surface plus
+    /// RV32F, Zba/Zbb/Zbs, Zcb and Zcmp, and the coprocessor-state CSRs that
+    /// ESP-IDF's lazy context switch reads. Hart 0 has no PIE unit and the
+    /// hardware-loop unit is never entered, so their opcodes trap as illegal
+    /// instructions (see [`is_esp_coproc_opcode`]).
+    EspressifHp,
 }
 
 impl RiscVCoreProfile {
@@ -68,10 +126,16 @@ impl RiscVCoreProfile {
         if matches!(core.as_str(), "rv32e" | "rv32ec" | "rv32emc" | "rv32em") {
             return Self::Rv32e;
         }
+        if core.starts_with("qingke-v4f") {
+            return Self::QingkeV4F;
+        }
         if core.starts_with("qingke-v4") {
             return Self::QingkeV4;
         }
         if chip.name.to_ascii_lowercase().contains("esp32") {
+            if core.starts_with("rv32imafc") {
+                return Self::EspressifHp;
+            }
             return Self::Esp32C3;
         }
         if core.starts_with("rv32") {
@@ -83,9 +147,31 @@ impl RiscVCoreProfile {
 }
 
 impl RiscVCoreProfile {
+    /// A QingKe V4 core (V4B/V4C, or V4F with the FPU): CORECFGR and the
+    /// V4 PFIC.
+    pub fn is_qingke_v4(self) -> bool {
+        matches!(self, Self::QingkeV4 | Self::QingkeV4F)
+    }
+
+    /// The core implements the RV32F extension.
+    pub fn has_fpu(self) -> bool {
+        matches!(self, Self::QingkeV4F | Self::EspressifHp)
+    }
+
+    /// The core implements Zba/Zbb/Zbs, Zcb and Zcmp.
+    pub fn has_zb_zc(self) -> bool {
+        self == Self::EspressifHp
+    }
+
+    /// An Espressif RISC-V core: the ESP32-C3 vendor CSR surface (ROM-init
+    /// CSRs, debug triggers, PMA, performance counters).
+    pub fn is_espressif(self) -> bool {
+        matches!(self, Self::Esp32C3 | Self::EspressifHp)
+    }
+
     /// The registers a QingKe PFIC's hardware prologue saves on this core.
     fn hpe_regs(self) -> &'static [usize] {
-        if self == Self::QingkeV4 {
+        if self.is_qingke_v4() {
             &HPE_REGS_V4
         } else {
             &HPE_REGS
@@ -291,6 +377,11 @@ fn rv32e_reg_operands(instruction: &Instruction) -> [Option<u8>; 3] {
         CAddi16sp { .. } => [Some(2), None, None],
         CAddi4spn { rd, .. } | CLwsp { rd, .. } => [Some(rd), Some(2), None],
         CSwsp { rs2, .. } => [Some(2), Some(rs2), None],
+        Zb { rd, rs1, rs2, .. } => [Some(rd), Some(rs1), Some(rs2)],
+        ZbImm { rd, rs1, .. } => [Some(rd), Some(rs1), None],
+        CmMvsa01 { r1s, r2s } | CmMva01s { r1s, r2s } => [Some(r1s), Some(r2s), None],
+        // The register list reaches s2..s11; RV32E cores never decode Zcmp.
+        CmPush { .. } | CmPop { .. } | CmPopretz { .. } => [Some(2), Some(18), None],
         Fence | Ecall | Ebreak | Mret | Wfi | CJ { .. } | Unknown(_) => [None, None, None],
     }
 }
@@ -322,6 +413,8 @@ pub struct RiscV {
     // count; with a memory-mapped [`Rv32Clint`] `mtimecmp` compares against
     // the CLINT's own `mtime` instead.
     pub mtime: u64,
+    // Writes to mcycle rebase the counter, never the peripheral clock.
+    mcycle_offset: u64,
     pub mtimecmp: u64,
     /// Memory-mapped CLINT of a chip that declares one ([`Rv32Clint::for_chip`]).
     pub clint: Option<Rv32Clint>,
@@ -333,11 +426,39 @@ pub struct RiscV {
     /// Peripheral IRQs pend its lines through [`Cpu::set_exception_pending`];
     /// the core takes them itself, through the mtvec vector table.
     pub pfic: Option<QingKePfic>,
+    /// Core-local interrupt controller, when the chip has one (opt-in; see
+    /// [`clic`]). Interrupt-matrix lines reach it through
+    /// `Bus::pending_cpu_irqs(hart_id)`.
+    pub clic: Option<clic::Clic>,
+    /// `mhartid`. 0 unless the core is built as another hart of an SMP
+    /// cluster ([`Self::attach_smp`]).
+    pub hart_id: u32,
+    /// Held in reset: `step` retires nothing until the machine releases the
+    /// hart (`Cpu::unhalt`). Survives `reset`.
+    pub halted: bool,
+    /// The cluster's shared LR/SC reservations (see [`smp`]). `None` on a
+    /// single-hart chip.
+    pub shared_reservations: Option<Arc<smp::SharedReservations>>,
     /// QingKe INTSYSCR (CSR 0x804). Stored only while a PFIC is attached;
     /// `HWSTKEN` enables the hardware prologue/epilogue (HPE).
     pub intsyscr: u32,
     /// QingKe V4 CORECFGR (CSR 0xBC0), stored only.
     pub corecfgr: u32,
+    /// Espressif EXT_ILL (CSR 0x7F0): why the last illegal-instruction trap
+    /// was taken (bit 0 FPU). Read-and-cleared by ESP-IDF's trap handler.
+    pub ext_ill: u32,
+    /// Espressif HWLP state (CSR 0x7F1) and loop registers (0x7C6..=0x7CB).
+    pub hwlp_state: u32,
+    // HP configuration storage only. No PMP/PMA enforcement or cache timing.
+    hp_config: std::collections::BTreeMap<u16, u32>,
+    pub(crate) reset_vector: u32,
+    pub hwlp_regs: [u32; 6],
+
+    /// RV32F register file `f0..f31` as IEEE 754 binary32 bit patterns.
+    /// Used only on a core profile with an FPU.
+    pub f: [u32; 32],
+    /// `fcsr`: `frm` in bits 7:5, `fflags` (NV DZ OF UF NX) in bits 4:0.
+    pub fcsr: u32,
 
     /// Active LR/SC reservation address. `None` means no outstanding
     /// reservation; the next SC.W to any address will fail. On a single
@@ -353,6 +474,8 @@ pub struct RiscV {
     systimer_poll_anchor: Option<u32>,
     systimer_poll_plan: Option<systimer_poll::Plan>,
     decode_cache: Box<[Option<RiscVDecodeCacheEntry>; 4096]>,
+    spin_window_decode: Option<SpinWindowDecode>,
+    store_spin_decode: Option<(StoreSpinDecode, [u8; 12])>,
     block_cache: super::riscv_block_cache::Rv32BlockCache,
 
     /// Side-effect-free instruction-fetch window over flash-XIP and linear
@@ -409,6 +532,24 @@ const FETCH_WINDOW_BYTES: usize = 256;
 /// instead of the core executing bytes the hardware never delivered.
 const NOP_OPCODE: u32 = 0x0000_0013;
 
+/// `mcause` bits that alias `mstatus` in CLIC mode: mpie (27), mpp (29:28).
+const MCAUSE_CLIC_ALIASES: u32 = 1 << 27 | 3 << 28;
+
+/// EXT_ILL reason bit: an FPU instruction (including loads, stores and
+/// `fcsr` accesses on the ESP32-S31) trapped because `mstatus.FS` is Off.
+const EXT_ILL_FPU: u32 = 1;
+
+/// The Espressif PIE (Xesppie) and hardware-loop (Xesploop) opcode classes,
+/// as ESP-IDF's illegal-instruction handler classifies `mtval`
+/// (riscv/vectors.S): PIE uses major opcode 0b0110011 or any 0bxx11x11, HWLP
+/// uses 0b0101011. Only consulted for encodings no implemented extension
+/// decodes.
+pub fn is_esp_coproc_opcode(inst: u32) -> bool {
+    let major = inst & 0x7F;
+    inst & 3 == 3
+        && (major == 0b011_0011 || major & 0b001_1011 == 0b001_1011 || major == 0b010_1011)
+}
+
 impl Default for RiscV {
     fn default() -> Self {
         Self::new_for(RiscVCoreProfile::Esp32C3)
@@ -430,18 +571,32 @@ impl RiscV {
             mcause: 0,
             mtval: 0,
             mtime: 0,
+            mcycle_offset: 0,
             mtimecmp: 0,
             clint: None,
             plic: None,
             pfic: None,
+            clic: None,
+            hart_id: 0,
+            halted: false,
+            shared_reservations: None,
             intsyscr: 0,
             corecfgr: 0,
+            ext_ill: 0,
+            hwlp_state: 0,
+            hp_config: Default::default(),
+            reset_vector: 0,
+            hwlp_regs: [0; 6],
+            f: [0; 32],
+            fcsr: 0,
             reservation: None,
             triggers: trigger::TriggerModule::default(),
             waiting_for_interrupt: false,
             systimer_poll_anchor: None,
             systimer_poll_plan: None,
             decode_cache: Box::new([None; 4096]),
+            spin_window_decode: None,
+            store_spin_decode: None,
             block_cache: super::riscv_block_cache::Rv32BlockCache::new(),
             fetch_base: 0,
             fetch_len: 0,
@@ -660,6 +815,202 @@ impl RiscV {
         self.pfic = Some(QingKePfic::new());
     }
 
+    /// Attach a CLIC. Every interrupt resets disabled at level 0x1F (`CTL`
+    /// reset value), and `mtvec` must still select CLIC mode (0b11) before
+    /// any CLIC interrupt is taken.
+    pub fn attach_clic(&mut self, params: clic::ClicParams) {
+        self.clic = Some(clic::Clic::new(params));
+    }
+
+    /// Join this hart's CLIC with `peer`'s, so each reaches the other's
+    /// registers through the `peer_offset` window. No-op unless both harts
+    /// have a CLIC.
+    pub fn link_clic_peer(&mut self, peer: &mut RiscV) {
+        if let (Some(a), Some(b)) = (self.clic.as_mut(), peer.clic.as_mut()) {
+            clic::Clic::link_peer(a, b);
+        }
+    }
+
+    /// Make this core hart `hart_id` of an SMP cluster whose harts share
+    /// `reservations`.
+    pub fn attach_smp(&mut self, hart_id: u32, reservations: Arc<smp::SharedReservations>) {
+        self.hart_id = hart_id;
+        self.shared_reservations = Some(reservations);
+    }
+
+    /// CLIC mode: a CLIC is attached and `mtvec[1:0]` = 0b11.
+    #[inline]
+    fn clic_mode(&self) -> bool {
+        self.clic.is_some() && self.mtvec & 3 == 3
+    }
+
+    /// True when every instruction must go through [`Cpu::step`]: the CLIC
+    /// samples its lines and the shared reservations see every store only
+    /// there, so the spin, block-cache and JIT fast paths stay off.
+    #[inline]
+    fn interpret_only(&self) -> bool {
+        self.clic.is_some() || self.shared_reservations.is_some()
+    }
+
+    /// A store by this hart: drop the other harts' overlapping reservations.
+    #[inline]
+    fn note_store(&self, addr: u32, size: u32) {
+        if let Some(r) = &self.shared_reservations {
+            r.store(self.hart_id, addr, size);
+        }
+    }
+
+    /// The word write of an `SC.W` or AMO.
+    fn amo_write(&mut self, bus: &mut dyn Bus, addr: u32, value: u32) -> SimResult<()> {
+        self.note_store(addr, 4);
+        bus.write_u32(u64::from(addr), value)
+    }
+
+    // A parked hart still samples interrupts every cycle. Share arbitration
+    // with instruction retirement, with no fetch or trace event during sleep.
+    #[inline]
+    fn finish_cycle(
+        &mut self,
+        bus: &mut dyn Bus,
+        observers: &[Arc<dyn SimulationObserver>],
+        retired_pc: u32,
+        opcode: u32,
+        inst_len: u32,
+        next_pc: u32,
+    ) -> SimResult<()> {
+        // Timer update (Internal minimal CLINT)
+        self.update_mtime_after_elapsed_cycles(1);
+
+        // Check for interrupts. On the ESP32-C3 the custom interrupt controller
+        // exposes its 31 sources as CPU interrupt lines 1..31 directly in
+        // mip/mie (no standard MEIP/MSIP/MTIP semantics); the bus drives those
+        // lines level-sensitively via `external_irq_lines()` after routing
+        // asserted sources through the interrupt matrix. OR them into the local
+        // mip view so a line stays asserted only while its source does.
+        if let Some(clic) = self.clic.as_mut() {
+            // CLIC: sample this hart's interrupt-matrix lines, then take the
+            // arbitration winner if it beats mil and mintthresh.
+            clic.sample(bus.pending_cpu_irqs(self.hart_id as u8));
+            let mie = self.mstatus & (1 << 3) != 0;
+            if let Some(pick) = clic.ready(mie).filter(|_| self.mtvec & 3 == 3) {
+                if !observers.is_empty() {
+                    crate::emit_trace_event(
+                        observers,
+                        labwired_hw_trace::TraceEvent::InstructionRetired {
+                            pc: retired_pc,
+                            opcode,
+                        },
+                    );
+                }
+                return self.enter_clic_interrupt(bus, pick, next_pc);
+            }
+        } else if (self.mstatus & (1 << 3)) != 0 {
+            if let Some(irq) = self.pfic.as_ref().and_then(QingKePfic::next_irq) {
+                if !observers.is_empty() {
+                    crate::emit_trace_event(
+                        observers,
+                        labwired_hw_trace::TraceEvent::InstructionRetired {
+                            pc: retired_pc,
+                            opcode,
+                        },
+                    );
+                }
+                // As below: mepc is the next instruction.
+                return self.enter_pfic_interrupt(bus, irq, next_pc);
+            }
+            // Standard machine sources are masked by `mie`; ESP32-C3 external
+            // lines arrive already gated (enable + priority/threshold) by the
+            // bus, so they bypass `mie` (which the C3 firmware leaves at 0).
+            let pending = (self.mip & self.mie) | bus.external_irq_lines();
+            if pending != 0 {
+                // Standard machine interrupts keep their spec priority
+                // (External > Software > Timer); any other set bit is an ESP
+                // interrupt-matrix line, taken highest-line-first.
+                let irq = if (pending & (1 << 11)) != 0 {
+                    11
+                } else if (pending & (1 << 3)) != 0 {
+                    3
+                } else if (pending & (1 << 7)) != 0 {
+                    7
+                } else {
+                    31 - pending.leading_zeros()
+                };
+
+                if irq != 0xFFFFFFFF {
+                    // Per RISC-V privileged spec §3.1.17, an async interrupt
+                    // must save the address of the *next* instruction into
+                    // mepc so MRET resumes forward. self.pc is still pointing
+                    // at the instruction we just finished executing — passing
+                    // it would cause MRET to re-execute, doubling side effects
+                    // (ADDI counted twice, stores applied twice, etc).
+                    if !observers.is_empty() {
+                        crate::emit_trace_event(
+                            observers,
+                            labwired_hw_trace::TraceEvent::InstructionRetired {
+                                pc: retired_pc,
+                                opcode,
+                            },
+                        );
+                    }
+                    self.handle_trap(0x80000000 | irq, next_pc);
+                    // Trap taken, next instruction will be handled in trap handler
+                    return Ok(());
+                }
+            }
+        }
+
+        // Global MIE gates trap entry, not wake from a locally enabled IRQ.
+        if self.waiting_for_interrupt && self.wfi_wake_pending(bus) {
+            self.waiting_for_interrupt = false;
+        }
+        self.pc = next_pc;
+
+        // Building the register snapshot is pure waste when nothing observes it,
+        // and this runs on every instruction. Gate it on having observers.
+        if !observers.is_empty() {
+            let mut registers = [0u32; 34];
+            registers[..32].copy_from_slice(&self.x);
+            // Standard trailer (see `SimulationObserver`): SP then PC. On
+            // RISC-V the stack pointer is x2 by ABI convention.
+            registers[32] = self.x[2];
+            registers[33] = self.pc;
+
+            crate::emit_trace_event(
+                observers,
+                labwired_hw_trace::TraceEvent::InstructionRetired {
+                    pc: retired_pc,
+                    opcode,
+                },
+            );
+            for obs in observers {
+                obs.on_step_end(inst_len, &registers);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Take CLIC interrupt `pick` with `mepc = next_pc`: the trap saves
+    /// `mil` in `mcause.mpil`, `mil` rises to the interrupt's level, and a
+    /// `shv` interrupt jumps to the handler address in its `mtvt` slot.
+    fn enter_clic_interrupt(
+        &mut self,
+        bus: &mut dyn Bus,
+        pick: clic::ClicPick,
+        next_pc: u32,
+    ) -> SimResult<()> {
+        self.handle_trap(0x8000_0000 | pick.id, next_pc);
+        let Some(clic) = self.clic.as_mut() else {
+            return Ok(());
+        };
+        clic.take(pick);
+        if pick.shv {
+            let slot = clic.mtvt.wrapping_add(pick.id.wrapping_mul(4));
+            self.pc = bus.read_u32(u64::from(slot))? & !1;
+        }
+        Ok(())
+    }
+
     /// Take PFIC interrupt `irq`, with `mepc = next_pc`. QingKe mtvec bit 0
     /// selects the vector table; bit 1 makes each entry an absolute handler
     /// address (vendor startup: `_start | 3`) instead of a jump instruction.
@@ -700,7 +1051,7 @@ impl RiscV {
     /// PLIC), so bus-only fast paths would miss its accesses.
     #[inline]
     fn decodes_core_mmio(&self) -> bool {
-        self.clint.is_some() || self.plic.is_some() || self.pfic.is_some()
+        self.clint.is_some() || self.plic.is_some() || self.pfic.is_some() || self.clic.is_some()
     }
 
     #[inline]
@@ -850,6 +1201,11 @@ impl RiscV {
                 return Ok(pfic.read(off, size));
             }
         }
+        if let Some(clic) = self.clic.as_ref() {
+            if let Some(off) = clic.offset(addr) {
+                return Ok(clic.read(off, size));
+            }
+        }
         Ok(match size {
             1 => u32::from(bus.read_u8(u64::from(addr))?),
             2 => u32::from(bus.read_u16(u64::from(addr))?),
@@ -875,6 +1231,13 @@ impl RiscV {
                 return Ok(());
             }
         }
+        if let Some(clic) = self.clic.as_mut() {
+            if let Some(off) = clic.offset(addr) {
+                clic.write(off, size, value);
+                return Ok(());
+            }
+        }
+        self.note_store(addr, size);
         match size {
             1 => bus.write_u8(u64::from(addr), value as u8),
             2 => bus.write_u16(u64::from(addr), value as u16),
@@ -883,8 +1246,9 @@ impl RiscV {
     }
 
     /// Aggregate an ADDI/back-branch loop only inside an already-vetted fetch
-    /// window. Decode anew each batch: no promoted block can outlive a guest
-    /// store or restored code. Cold/non-code/cross-window PCs stay interpreted.
+    /// window. Compare both live opcode words for cached decoding, including
+    /// after a guest store or restore. Cold/non-code/cross-window PCs stay
+    /// interpreted.
     fn try_spin_window(&mut self, bus: &dyn Bus, budget: u32) -> u32 {
         if budget < 8
             // An armed trigger must see every access and fetch individually.
@@ -906,23 +1270,37 @@ impl RiscV {
             return 0;
         };
         let word = u32::from_le_bytes(first.try_into().unwrap());
+        // A store or branch at batch entry cannot start an ADDI pair.
+        // Leave full instruction validation to the decoder below.
+        if word & 0x707f != 0x13 && word & 0xe003 != 0x0001 {
+            return 0;
+        }
         let length = if word & 3 == 3 { 4 } else { 2 };
-        let (reg, addend) = match decode_rv32(word) {
-            Instruction::Addi { rd, rs1, imm } if rd != 0 && rd == rs1 => (rd, imm),
-            Instruction::CAddi { rd, imm } if rd != 0 => (rd, imm),
-            _ => return 0,
-        };
         let Some(second) = bytes.get(length..length + 4) else {
             return 0;
         };
         let branch = u32::from_le_bytes(second.try_into().unwrap());
-        let displacement = match decode_rv32(branch) {
-            Instruction::Jal { rd: 0, imm } | Instruction::CJ { imm } => imm,
-            _ => return 0,
+        let words = u64::from(word) | (u64::from(branch) << 32);
+        let SpinWindowDecode { reg, addend, .. } = match self.spin_window_decode {
+            Some(decoded) if decoded.words == words => decoded,
+            _ => {
+                let (reg, addend) = match decode_rv32(word) {
+                    Instruction::Addi { rd, rs1, imm } if rd != 0 && rd == rs1 => (rd, imm),
+                    Instruction::CAddi { rd, imm } if rd != 0 => (rd, imm),
+                    _ => return 0,
+                };
+                let displacement = match decode_rv32(branch) {
+                    Instruction::Jal { rd: 0, imm } | Instruction::CJ { imm } => imm,
+                    _ => return 0,
+                };
+                if (length as u32).wrapping_add(displacement as u32) != 0 {
+                    return 0;
+                }
+                let decoded = SpinWindowDecode { words, reg, addend };
+                self.spin_window_decode = Some(decoded);
+                decoded
+            }
         };
-        if (length as u32).wrapping_add(displacement as u32) != 0 {
-            return 0;
-        }
         let retired = budget & !1;
         let delta = addend.wrapping_mul((retired / 2) as i32) as u32;
         self.write_reg(reg, self.read_reg(reg).wrapping_add(delta));
@@ -1094,6 +1472,67 @@ impl RiscV {
         if offset >= bytes.len() {
             return 0;
         }
+        let cached = self.store_spin_decode.as_ref().and_then(|(plan, raw)| {
+            let prefix = plan.prefix(offset)?;
+            let live = bytes.get(plan.head_off..plan.head_off + raw.len())?;
+            (live == raw).then_some((*plan, prefix))
+        });
+        let (plan, prefix) = match cached {
+            Some(hit) => hit,
+            None => {
+                let Some((plan, prefix)) = Self::decode_store_spin(bytes, offset) else {
+                    return 0;
+                };
+                // A short window may execute but must not cache a partial key.
+                self.store_spin_decode = bytes
+                    .get(plan.head_off..plan.head_off + 12)
+                    .and_then(|live| live.try_into().ok())
+                    .map(|raw| (plan, raw));
+                (plan, prefix)
+            }
+        };
+        let StoreSpinDecode {
+            head_off,
+            base_reg,
+            store_reg,
+            store_imm,
+            add_reg,
+            addend,
+            ..
+        } = plan;
+        if budget < prefix + 3 {
+            return 0;
+        }
+
+        let addr = self.read_reg(base_reg).wrapping_add(store_imm);
+        let iterations = (budget - prefix) / 3;
+        let retired = prefix + iterations * 3;
+        let prefix_adds = u32::from(prefix == 2);
+        let initial_add = self.read_reg(add_reg);
+        let final_store = if store_reg == add_reg {
+            initial_add
+                .wrapping_add(addend.wrapping_mul((prefix_adds + iterations - 1) as i32) as u32)
+        } else {
+            self.read_reg(store_reg)
+        };
+        // The bus decides whether the loop's stores may collapse into one
+        // (PMS, observers, flat-RAM window) and, only if so, commits the final
+        // value and the full RAM write count. A capability, not a downcast to
+        // `SystemBus`; a refusal has changed nothing on either side.
+        if !bus.commit_ram_store_spin(addr, final_store, u64::from(iterations)) {
+            return 0;
+        }
+        self.write_reg(
+            add_reg,
+            initial_add.wrapping_add(addend.wrapping_mul((prefix_adds + iterations) as i32) as u32),
+        );
+        self.pc = self.fetch_base.wrapping_add(head_off as u32);
+        self.reservation = None;
+        self.update_mtime_after_elapsed_cycles(u64::from(retired));
+        retired
+    }
+
+    fn decode_store_spin(bytes: &[u8], offset: usize) -> Option<(StoreSpinDecode, u32)> {
         let decode_at = |off: usize| -> Option<(Instruction, usize)> {
             let low = u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?);
             let len = if low & 3 == 3 { 4 } else { 2 };
@@ -1108,7 +1547,6 @@ impl RiscV {
         // store/add/back-edge block containing it. `prefix` is the number of
         // instructions from this phase to the store-headed phase: add needs
         // add+branch (2), branch needs branch (1), store needs none.
-        let mut recognized = None;
         for back in [0usize, 2, 4, 6, 8] {
             let Some(head_off) = offset.checked_sub(back) else {
                 continue;
@@ -1145,54 +1583,21 @@ impl RiscV {
             if (branch_off as u32).wrapping_add(displacement as u32) != head_off as u32 {
                 continue;
             }
-            let prefix = if offset == head_off {
-                0
-            } else if offset == add_off {
-                2
-            } else if offset == branch_off {
-                1
-            } else {
-                continue;
+            let plan = StoreSpinDecode {
+                head_off,
+                add_off,
+                branch_off,
+                base_reg,
+                store_reg,
+                store_imm,
+                add_reg,
+                addend,
             };
-            recognized = Some((
-                head_off, base_reg, store_reg, store_imm, add_reg, addend, prefix,
-            ));
-            break;
+            if let Some(prefix) = plan.prefix(offset) {
+                return Some((plan, prefix));
+            }
         }
-        let Some((head_off, base_reg, store_reg, store_imm, add_reg, addend, prefix)) = recognized
-        else {
-            return 0;
-        };
-        if budget < prefix + 3 {
-            return 0;
-        }
-
-        let addr = self.read_reg(base_reg).wrapping_add(store_imm);
-        let iterations = (budget - prefix) / 3;
-        let retired = prefix + iterations * 3;
-        let prefix_adds = u32::from(prefix == 2);
-        let initial_add = self.read_reg(add_reg);
-        let final_store = if store_reg == add_reg {
-            initial_add
-                .wrapping_add(addend.wrapping_mul((prefix_adds + iterations - 1) as i32) as u32)
-        } else {
-            self.read_reg(store_reg)
-        };
-        // The bus decides whether the loop's stores may collapse into one
-        // (PMS, observers, flat-RAM window) and, only if so, commits the final
-        // value and the full RAM write count. A capability, not a downcast to
-        // `SystemBus`; a refusal has changed nothing on either side.
-        if !bus.commit_ram_store_spin(addr, final_store, u64::from(iterations)) {
-            return 0;
-        }
-        self.write_reg(
-            add_reg,
-            initial_add.wrapping_add(addend.wrapping_mul((prefix_adds + iterations) as i32) as u32),
-        );
-        self.pc = self.fetch_base.wrapping_add(head_off as u32);
-        self.reservation = None;
-        self.update_mtime_after_elapsed_cycles(u64::from(retired));
-        retired
+        None
     }
 
     fn invalidate_fetch_window(&mut self) {
@@ -1215,31 +1620,66 @@ impl RiscV {
         }
     }
 
+    // IDF riscv/csr.h (PMA), rv_utils.h (MHCR, PCMR), RISC-V privileged
+    // specification (mcounteren, pmpcfg, pmpaddr). Keep C3 behavior intact.
+    fn hp_config_csr(&self, csr: u16) -> bool {
+        self.core_profile == RiscVCoreProfile::EspressifHp
+            && matches!(csr, 0x306 | 0x3A0..=0x3A3 | 0x3B0..=0x3BF | 0x7C1 | 0x7E1 | 0xBC0..=0xBDF)
+    }
+
     fn read_csr(&self, csr: u16) -> Option<u32> {
+        if self.hp_config_csr(csr) {
+            return Some(*self.hp_config.get(&csr).unwrap_or(&0));
+        }
+
         Some(match csr {
             // The ESP32-C3 ROM clears ustatus during reset. This emulator runs
             // only in machine mode, so no user-status bits can become active.
-            0x000 if self.core_profile == RiscVCoreProfile::Esp32C3 => 0,
+            0x000 if self.core_profile.is_espressif() => 0,
             // Undocumented vendor ROM-init CSRs observed in the ESP32-C3 mask
             // ROM. The observed writes discard the old values; any silicon
             // side effects are not modeled.
-            0x800 | 0x801 if self.core_profile == RiscVCoreProfile::Esp32C3 => 0,
+            0x800 | 0x801 if self.core_profile.is_espressif() => 0,
             // WCH QingKe V2 INTSYSCR (CH32V003/V005/V006 are the RV32E chips):
             // the vendor startup writes HWSTKEN|INESTEN before `mret` to main.
             // With a PFIC attached, HWSTKEN drives the hardware prologue and
             // INESTEN is stored only. Without one it reads as zero.
             0x804 if self.pfic.is_some() => self.intsyscr,
             0x804 if self.core_profile == RiscVCoreProfile::Rv32e => 0,
-            // This emulator exposes one hart, whose architectural ID is zero.
-            0xF14 => 0,
+            // mhartid: 0 on a single-hart chip, the hart's index in an SMP
+            // cluster.
+            0xF14 => self.hart_id,
+            // CLIC CSRs (IDF `riscv/csr_clic.h`, INTTHRESH_STANDARD): mtvt,
+            // mintthresh and the read-only mintstatus (mil in bits 31:24).
+            0x307 if self.clic.is_some() => self.clic.as_ref().map_or(0, |c| c.mtvt),
+            0x347 if self.clic.is_some() => {
+                self.clic.as_ref().map_or(0, |c| u32::from(c.mintthresh()))
+            }
+            0xFB1 if self.clic.is_some() => {
+                self.clic.as_ref().map_or(0, |c| u32::from(c.mil) << 24)
+            }
+            // In CLIC mode mcause.mpie (bit 27) and mcause.mpp (bits 29:28)
+            // are aliases of mstatus.MPIE and mstatus.MPP.
+            0x342 if self.clic_mode() => {
+                (self.mcause & !MCAUSE_CLIC_ALIASES)
+                    | ((self.mstatus >> 7) & 1) << 27
+                    | ((self.mstatus >> 11) & 3) << 28
+            }
+            // Espressif coprocessor CSRs (ESP-IDF riscv/vectors.S, csr_hwlp.h,
+            // csr_pie.h): EXT_ILL reason bits, HWLP state, loop registers,
+            // and the PIE state, which hart 0 hard-wires Off.
+            0x7F0 if self.has_esp_coproc() => self.ext_ill,
+            0x7F1 if self.has_esp_coproc() => self.hwlp_state,
+            0x7C6..=0x7CB if self.has_esp_coproc() => self.hwlp_regs[usize::from(csr - 0x7C6)],
+            0x7F2 if self.has_esp_coproc() => 0,
             // Debug trigger module (hardware breakpoints / watchpoints).
-            0x7A0..=0x7A5 if self.core_profile == RiscVCoreProfile::Esp32C3 => {
+            0x7A0..=0x7A5 if self.core_profile.is_espressif() => {
                 return self.triggers.read_csr(csr)
             }
             0x300 => self.mstatus,
             // medeleg / mideleg — M-mode only emulator; esp_intr_alloc on C6
             // does `csrrc mideleg` when binding CPU ints. Accept as RAZ/WI.
-            0x302 | 0x303 if self.core_profile == RiscVCoreProfile::Esp32C3 => 0,
+            0x302 | 0x303 if self.core_profile.is_espressif() => 0,
             0x304 => self.mie,
             0x344 => self.mip,
             0x305 => self.mtvec,
@@ -1252,12 +1692,16 @@ impl RiscV {
             // Espressif Physical Memory Attributes (PMA) — CSR_PMACFG0=0xBC0,
             // CSR_PMAADDR0=0xBD0 (riscv/csr.h). esp_cpu_configure_invalid_regions
             // on C6 writes these during early init; side effects are not modelled.
-            0xBC0..=0xBDF if self.core_profile == RiscVCoreProfile::Esp32C3 => 0,
+            0xBC0..=0xBDF if self.core_profile.is_espressif() => 0,
             // QingKe V4 CORECFGR: see `RiscVCoreProfile::QingkeV4`.
-            0xBC0 if self.core_profile == RiscVCoreProfile::QingkeV4 => self.corecfgr,
+            0xBC0 if self.core_profile.is_qingke_v4() => self.corecfgr,
+            // RV32F fflags / frm / fcsr; illegal while mstatus.FS is Off.
+            0x001 if self.core_profile.has_fpu() && self.fp_enabled() => self.fcsr & 0x1F,
+            0x002 if self.core_profile.has_fpu() && self.fp_enabled() => (self.fcsr >> 5) & 0x7,
+            0x003 if self.core_profile.has_fpu() && self.fp_enabled() => self.fcsr & 0xFF,
             // Timer CSR stubs (Standard RISC-V shadow non-privileged? No, these are machine mode)
-            0xB00 => (self.mtime & 0xFFFFFFFF) as u32,
-            0xB80 => (self.mtime >> 32) as u32,
+            0xB00 => self.mtime.wrapping_add(self.mcycle_offset) as u32,
+            0xB80 => (self.mtime.wrapping_add(self.mcycle_offset) >> 32) as u32,
             // The ESP32-C3 exposes its free-running counter at the custom
             // machine PCCR CSR 0x7E2, not at standard RISC-V cycle CSR 0xC00.
             //
@@ -1267,17 +1711,19 @@ impl RiscV {
             // by), so they read `mtime` directly. Firmware converts them with
             // the chip clock (e.g. Arduino `pulseIn` timeouts, `ets_delay_us`),
             // so any other rate would skew those against `micros()`.
-            0x7E0..=0x7E2 | 0x802 if self.core_profile == RiscVCoreProfile::Esp32C3 => {
+            0x7E0..=0x7E2 | 0x802 if self.core_profile.is_espressif() => {
                 (self.mtime & 0xFFFFFFFF) as u32
             }
             // The requested RV32E profile shares the baseline profile's cycle
             // CSR behavior; this profile choice is separate from register count.
+            0xC00 | 0xC80 if self.has_esp_coproc() => return self.read_csr(csr - 0x100),
             0xC00
                 if matches!(
                     self.core_profile,
                     RiscVCoreProfile::StandardRv32
                         | RiscVCoreProfile::Rv32e
                         | RiscVCoreProfile::QingkeV4
+                        | RiscVCoreProfile::QingkeV4F
                 ) =>
             {
                 (self.mtime & 0xFFFFFFFF) as u32
@@ -1288,6 +1734,7 @@ impl RiscV {
                     RiscVCoreProfile::StandardRv32
                         | RiscVCoreProfile::Rv32e
                         | RiscVCoreProfile::QingkeV4
+                        | RiscVCoreProfile::QingkeV4F
                 ) =>
             {
                 (self.mtime >> 32) as u32
@@ -1297,20 +1744,55 @@ impl RiscV {
     }
 
     fn write_csr(&mut self, csr: u16, val: u32) -> bool {
+        if self.hp_config_csr(csr) {
+            self.hp_config.insert(csr, val);
+            return true;
+        }
         match csr {
             // See read_csr: accept the ROM's reset-time clear as a no-op.
-            0x000 if self.core_profile == RiscVCoreProfile::Esp32C3 => {}
+            0x000 if self.core_profile.is_espressif() => {}
             // See read_csr: accept the ROM-init writes and discard their values.
-            0x800 | 0x801 if self.core_profile == RiscVCoreProfile::Esp32C3 => {}
+            0x800 | 0x801 if self.core_profile.is_espressif() => {}
             // See read_csr: QingKe V2 INTSYSCR (HWSTKEN, INESTEN).
             0x804 if self.pfic.is_some() => self.intsyscr = val & 0x3,
             0x804 if self.core_profile == RiscVCoreProfile::Rv32e => {}
-            0x7A0..=0x7A5 if self.core_profile == RiscVCoreProfile::Esp32C3 => {
+            0x7F0 if self.has_esp_coproc() => self.ext_ill = val & 0xF,
+            // Only an executed loop instruction makes the state Dirty (3),
+            // and those trap here, so software writes Off/Initial/Clean.
+            0x7F1 if self.has_esp_coproc() => self.hwlp_state = (val & 3).min(2),
+            0x7C6..=0x7CB if self.has_esp_coproc() => {
+                self.hwlp_regs[usize::from(csr - 0x7C6)] = val
+            }
+            0x7F2 if self.has_esp_coproc() => {}
+            0x7A0..=0x7A5 if self.core_profile.is_espressif() => {
                 return self.triggers.write_csr(csr, val)
+            }
+            // mtvt is 64-byte aligned; mintstatus (0xFB1) is read-only, so a
+            // write to it traps.
+            0x307 if self.clic.is_some() => {
+                if let Some(c) = self.clic.as_mut() {
+                    c.mtvt = val & !0x3F;
+                }
+            }
+            0x347 if self.clic.is_some() => {
+                if let Some(c) = self.clic.as_mut() {
+                    c.set_mintthresh(val as u8);
+                }
+            }
+            0x342 if self.clic_mode() => {
+                self.mcause = val & !MCAUSE_CLIC_ALIASES;
+                self.mstatus = (self.mstatus & !(1 << 7 | 3 << 11))
+                    | ((val >> 27) & 1) << 7
+                    | ((val >> 28) & 3) << 11;
+            }
+            // With an FPU, mstatus also holds FS (QingKe V4 manual: FS at
+            // bits 14:13, no SD bit).
+            0x300 if self.core_profile.has_fpu() => {
+                self.mstatus = val & (0x0000_1888 | fpu::MSTATUS_FS)
             }
             0x300 => self.mstatus = val & 0x0000_1888, // Minimal mstatus (MIE, MPP)
             // See read_csr: medeleg/mideleg RAZ/WI on Esp32C3 profile.
-            0x302 | 0x303 if self.core_profile == RiscVCoreProfile::Esp32C3 => {}
+            0x302 | 0x303 if self.core_profile.is_espressif() => {}
             0x304 => self.mie = val,
             0x344 => {
                 // MEIP is read-only: the PLIC drives it.
@@ -1325,17 +1807,46 @@ impl RiscV {
             // Physical Memory Protection (PMP) configuration and address registers (stubs)
             0x3A0..=0x3A3 | 0x3B0..=0x3BF => {}
             // See read_csr: accept PMA cfg/addr writes as no-ops.
-            0xBC0..=0xBDF if self.core_profile == RiscVCoreProfile::Esp32C3 => {}
-            0xBC0 if self.core_profile == RiscVCoreProfile::QingkeV4 => self.corecfgr = val,
-            0x7E0..=0x7E2 | 0x802 if self.core_profile == RiscVCoreProfile::Esp32C3 => {}
+            0xBC0..=0xBDF if self.core_profile.is_espressif() => {}
+            0xBC0 if self.core_profile.is_qingke_v4() => self.corecfgr = val,
+            0x001..=0x003 if self.core_profile.has_fpu() && self.fp_enabled() => {
+                self.fcsr = match csr {
+                    0x001 => (self.fcsr & !0x1F) | (val & 0x1F),
+                    0x002 => (self.fcsr & !0xE0) | ((val & 0x7) << 5),
+                    _ => val & 0xFF,
+                };
+                self.fp_mark_dirty();
+            }
+            0xB00 | 0xB80 if self.has_esp_coproc() => {
+                let old = self.mtime.wrapping_add(self.mcycle_offset);
+                let shift = if csr == 0xB80 { 32 } else { 0 };
+                let new = (old & !(0xffff_ffffu64 << shift)) | ((val as u64) << shift);
+                self.mcycle_offset = new.wrapping_sub(self.mtime);
+            }
+            0x7E0..=0x7E2 | 0x802 if self.core_profile.is_espressif() => {}
             _ => return false,
         }
         true
     }
 
+    fn has_esp_coproc(&self) -> bool {
+        self.core_profile == RiscVCoreProfile::EspressifHp
+    }
+
+    /// Record an FPU reason in the Espressif EXT_ILL CSR for an illegal
+    /// instruction trap taken because `mstatus.FS` is Off.
+    pub(super) fn note_fpu_illegal(&mut self) {
+        if self.has_esp_coproc() {
+            self.ext_ill |= EXT_ILL_FPU;
+        }
+    }
+
     fn csr_read_or_trap(&mut self, csr: u16, opcode: u32) -> Option<u32> {
         let value = self.read_csr(csr);
         if value.is_none() {
+            if (0x001..=0x003).contains(&csr) {
+                self.note_fpu_illegal();
+            }
             self.mtval = opcode;
             self.handle_trap(2, self.pc);
         }
@@ -1346,13 +1857,24 @@ impl RiscV {
         if self.write_csr(csr, value) {
             true
         } else {
+            if (0x001..=0x003).contains(&csr) {
+                self.note_fpu_illegal();
+            }
             self.mtval = opcode;
             self.handle_trap(2, self.pc);
             false
         }
     }
 
+    fn wfi_wake_pending(&self, bus: &dyn Bus) -> bool {
+        if let Some(clic) = &self.clic {
+            return self.clic_mode() && clic.ready(true).is_some();
+        }
+        ((self.mip & self.mie) | bus.external_irq_lines()) != 0 || self.pfic_ready()
+    }
+
     fn handle_trap(&mut self, cause: u32, epc: u32) {
+        self.waiting_for_interrupt = false;
         if std::env::var("LABWIRED_TRAP_DEBUG").is_ok() {
             use std::sync::atomic::{AtomicU32, Ordering};
             static N: AtomicU32 = AtomicU32::new(0);
@@ -1382,7 +1904,14 @@ impl RiscV {
         // mtvec handling (Direct vs Vectored)
         let mode = self.mtvec & 3;
         let base = self.mtvec & !3;
-        if mode == 1 && (cause & 0x80000000) != 0 {
+        if self.clic_mode() {
+            // CLIC mode: mcause.mpil keeps the interrupted level, and every
+            // trap enters at the 64-byte-aligned mtvec base (a `shv`
+            // interrupt is redirected by `enter_clic_interrupt`).
+            let mil = self.clic.as_ref().map_or(0, |c| c.mil);
+            self.mcause = (cause & 0x8000_0FFF) | u32::from(mil) << 16;
+            self.pc = self.mtvec & !0x3F;
+        } else if mode == 1 && (cause & 0x80000000) != 0 {
             // Vectored interrupt
             let irq = cause & 0x7FFFFFFF;
             self.pc = base.wrapping_add(irq.wrapping_mul(4));
@@ -1438,6 +1967,16 @@ impl RiscV {
             | Instruction::AmoMaxW { rs1, .. }
             | Instruction::AmoMinuW { rs1, .. }
             | Instruction::AmoMaxuW { rs1, .. } => (self.read_reg(rs1), 4, LoadStore),
+            // Zcmp moves the register list as one block below the frame top.
+            Instruction::CmPush { rlist, .. } => {
+                let len = 4 * zcmp_regs(rlist).count() as u32;
+                (self.read_reg(2).wrapping_sub(len), len, Store)
+            }
+            Instruction::CmPop { rlist, spimm, .. } | Instruction::CmPopretz { rlist, spimm } => {
+                let len = 4 * zcmp_regs(rlist).count() as u32;
+                let top = self.read_reg(2).wrapping_add(zcmp_stack_adj(rlist, spimm));
+                (top.wrapping_sub(len), len, Load)
+            }
             _ => return None,
         };
         self.triggers
@@ -1518,13 +2057,16 @@ impl RiscV {
             if remaining == 0 {
                 break;
             }
-            if exact_clock {
-                if let Some(dl) = pending_schedule_deadline(bus) {
-                    let now = batch_start.wrapping_add(u64::from(already_retired + total_retired));
-                    if dl <= now {
-                        break;
-                    }
-                }
+            // Block lookup and decode only inspect code. No guest operation
+            // can enqueue an event between the entry and end-of-block checks.
+            let deadline = if exact_clock {
+                pending_schedule_deadline(bus)
+            } else {
+                None
+            };
+            let now = batch_start.wrapping_add(u64::from(already_retired + total_retired));
+            if deadline.is_some_and(|dl| dl <= now) {
+                break;
             }
 
             let pc = self.pc;
@@ -1585,13 +2127,8 @@ impl RiscV {
             if self.block_would_cross_irq(bus, block_len) {
                 break;
             }
-            if exact_clock {
-                if let Some(dl) = pending_schedule_deadline(bus) {
-                    let now = batch_start.wrapping_add(u64::from(already_retired + total_retired));
-                    if dl < now.saturating_add(u64::from(block_len)) {
-                        break;
-                    }
-                }
+            if deadline.is_some_and(|dl| dl < now.saturating_add(u64::from(block_len))) {
+                break;
             }
 
             // Idle fast-forward recognizes a SYSTIMER busy-poll at its
@@ -1608,16 +2145,6 @@ impl RiscV {
             let has_store = (meta.flags & FLAG_HAS_STORE) != 0;
             let is_self_loop = (meta.flags & FLAG_SELF_LOOP) != 0;
 
-            // Temporarily move `block_cache` out or copy the tiny block slice
-            // (<= 32 steps) onto the stack so `self` is free for `load`/`store`.
-            let mut local_steps = [super::riscv_block_cache::DecodedStep {
-                inst: Instruction::Fence,
-                pc: 0,
-                next_pc: 0,
-            }; MAX_BLOCK_LEN];
-            local_steps[..meta.len].copy_from_slice(self.block_cache.steps(meta));
-            let steps = &local_steps[..meta.len];
-
             // Self-loop tight execution (from `mikroverk/esp32sim` EX265):
             // repeat the decoded block without re-indexing the cache table
             // while it jumps back to `meta.tag_pc`, budget permits, and no
@@ -1626,7 +2153,16 @@ impl RiscV {
             loop {
                 let mut next_pc = meta.tag_pc;
                 let mut broke_early = false;
-                for (idx, step) in steps.iter().enumerate() {
+                for idx in 0..meta.len {
+                    // Copy only the instruction we are about to execute. If
+                    // a store invalidated writable code, resume at its successor
+                    // with a fresh decode and charge only the retired prefix.
+                    let Some(step) = self.block_cache.step_at(meta, idx) else {
+                        self.pc = next_pc;
+                        streak_retired += idx as u32;
+                        broke_early = true;
+                        break;
+                    };
                     self.pc = step.pc;
                     next_pc = step.next_pc;
 
@@ -2088,7 +2624,7 @@ impl RiscV {
     fn jit_gate_allows(&self, bus: &dyn Bus, observers: &[Arc<dyn SimulationObserver>]) -> bool {
         // Compiled blocks access memory through the bus; they would miss the
         // core-decoded CLINT and PLIC windows.
-        if !observers.is_empty() || self.decodes_core_mmio() {
+        if !observers.is_empty() || self.decodes_core_mmio() || self.interpret_only() {
             return false;
         }
         if bus.logic_tap().is_some_and(|t| t.push_armed()) {
@@ -2182,6 +2718,11 @@ impl RiscV {
                 bus.publish_cycle(batch_start + retired as u64);
             }
             let pc = self.pc as u64;
+            if self.waiting_for_interrupt {
+                self.step(bus, observers, config)?;
+                retired += 1;
+                continue;
+            }
             match engine.observe(pc) {
                 Lookup::Ready => {
                     let n = engine.ready_instr_count(pc).unwrap_or(0);
@@ -2281,9 +2822,26 @@ impl RiscV {
 
 impl Cpu for RiscV {
     fn reset(&mut self, _bus: &mut dyn Bus) -> SimResult<()> {
-        self.pc = 0;
+        self.waiting_for_interrupt = false;
+        self.pc = self.reset_vector;
         self.invalidate_fetch_window();
         Ok(())
+    }
+
+    fn halt(&mut self) {
+        self.halted = true;
+    }
+
+    fn unhalt(&mut self) {
+        self.halted = false;
+    }
+
+    fn secondary_execution_state(&self) -> crate::SecondaryExecutionState {
+        if self.halted {
+            crate::SecondaryExecutionState::ResetHeld
+        } else {
+            crate::SecondaryExecutionState::Active
+        }
     }
 
     /// Mirror the RV32IMC JIT engine's counters into the feature-agnostic
@@ -2307,7 +2865,13 @@ impl Cpu for RiscV {
     ) -> SimResult<()> {
         self.systimer_poll_anchor = None;
         self.systimer_poll_plan = None;
-        self.waiting_for_interrupt = false;
+        // A hart held in reset retires nothing.
+        if self.halted {
+            return Ok(());
+        }
+        if self.waiting_for_interrupt {
+            return self.finish_cycle(bus, &[], self.pc, 0, 0, self.pc);
+        }
         let opcode = self.fetch_opcode_u32(bus)?;
 
         let retired_pc = self.pc;
@@ -2335,6 +2899,11 @@ impl Cpu for RiscV {
             {
                 if let Some(xw) = decode_qingke_xw(opcode as u16) {
                     instruction = xw;
+                }
+            }
+            if self.core_profile.has_zb_zc() && matches!(instruction, Instruction::Unknown(_)) {
+                if let Some(zb_zc) = decode_zb_zc(opcode) {
+                    instruction = zb_zc;
                 }
             }
             if _config.decode_cache_enabled {
@@ -2582,9 +3151,7 @@ impl Cpu for RiscV {
                 // No-op in single threaded core model
             }
             Instruction::Wfi => {
-                // Wait-for-interrupt: implemented as a no-op busy-wait. The step
-                // loop already polls pending interrupts every instruction, so
-                // the idle task's WFI spin wakes as soon as a line asserts.
+                // Save the resume PC now. Only interrupt sampling runs until wake.
                 self.waiting_for_interrupt = true;
             }
             Instruction::Ecall | Instruction::Ebreak => {
@@ -2611,12 +3178,25 @@ impl Cpu for RiscV {
                         }
                     }
                 }
+                if self.clic_mode() {
+                    // CLIC: the interrupted level comes back from mcause.mpil.
+                    let mpil = (self.mcause >> 16) as u8;
+                    if let Some(c) = self.clic.as_mut() {
+                        c.mil = mpil;
+                    }
+                }
                 let mpie = (self.mstatus >> 7) & 1;
                 self.mstatus &= !(1 << 3); // clear MIE
                 self.mstatus |= mpie << 3; // MIE <- MPIE
                 self.mstatus |= 1 << 7; // MPIE <- 1
                 self.triggers.on_mret();
-                return Ok(());
+                if !self.clic_mode() {
+                    return Ok(());
+                }
+                // CLIC: lowering mil can make a pending interrupt eligible.
+                // Fall through to the interrupt check with mepc = the return
+                // PC, so it traps before the instruction there retires.
+                next_pc = self.pc;
             }
             Instruction::Csrrw { rd, rs1, csr } => {
                 let Some(old) = self.csr_read_or_trap(csr, opcode) else {
@@ -2841,12 +3421,22 @@ impl Cpu for RiscV {
                 let val = bus.read_u32(addr as u64)?;
                 self.write_reg(rd, val);
                 self.reservation = Some(addr);
+                if let Some(r) = &self.shared_reservations {
+                    r.reserve(self.hart_id, addr);
+                }
             }
             Instruction::ScW { rd, rs1, rs2 } => {
                 let addr = self.read_reg(rs1);
-                let store_ok = self.reservation == Some(addr);
+                let store_ok = self.reservation == Some(addr)
+                    && self
+                        .shared_reservations
+                        .as_ref()
+                        .is_none_or(|r| r.holds(self.hart_id, addr));
+                if let Some(r) = &self.shared_reservations {
+                    r.clear(self.hart_id);
+                }
                 if store_ok {
-                    bus.write_u32(addr as u64, self.read_reg(rs2))?;
+                    self.amo_write(bus, addr, self.read_reg(rs2))?;
                     self.invalidate_fetch_if_store_overlaps(addr, 4);
                     self.write_reg(rd, 0); // success
                 } else {
@@ -2857,7 +3447,7 @@ impl Cpu for RiscV {
             Instruction::AmoSwapW { rd, rs1, rs2 } => {
                 let addr = self.read_reg(rs1);
                 let old = bus.read_u32(addr as u64)?;
-                bus.write_u32(addr as u64, self.read_reg(rs2))?;
+                self.amo_write(bus, addr, self.read_reg(rs2))?;
                 self.invalidate_fetch_if_store_overlaps(addr, 4);
                 self.write_reg(rd, old);
                 self.reservation = None;
@@ -2865,7 +3455,7 @@ impl Cpu for RiscV {
             Instruction::AmoAddW { rd, rs1, rs2 } => {
                 let addr = self.read_reg(rs1);
                 let old = bus.read_u32(addr as u64)?;
-                bus.write_u32(addr as u64, old.wrapping_add(self.read_reg(rs2)))?;
+                self.amo_write(bus, addr, old.wrapping_add(self.read_reg(rs2)))?;
                 self.invalidate_fetch_if_store_overlaps(addr, 4);
                 self.write_reg(rd, old);
                 self.reservation = None;
@@ -2873,7 +3463,7 @@ impl Cpu for RiscV {
             Instruction::AmoXorW { rd, rs1, rs2 } => {
                 let addr = self.read_reg(rs1);
                 let old = bus.read_u32(addr as u64)?;
-                bus.write_u32(addr as u64, old ^ self.read_reg(rs2))?;
+                self.amo_write(bus, addr, old ^ self.read_reg(rs2))?;
                 self.invalidate_fetch_if_store_overlaps(addr, 4);
                 self.write_reg(rd, old);
                 self.reservation = None;
@@ -2881,7 +3471,7 @@ impl Cpu for RiscV {
             Instruction::AmoOrW { rd, rs1, rs2 } => {
                 let addr = self.read_reg(rs1);
                 let old = bus.read_u32(addr as u64)?;
-                bus.write_u32(addr as u64, old | self.read_reg(rs2))?;
+                self.amo_write(bus, addr, old | self.read_reg(rs2))?;
                 self.invalidate_fetch_if_store_overlaps(addr, 4);
                 self.write_reg(rd, old);
                 self.reservation = None;
@@ -2889,7 +3479,7 @@ impl Cpu for RiscV {
             Instruction::AmoAndW { rd, rs1, rs2 } => {
                 let addr = self.read_reg(rs1);
                 let old = bus.read_u32(addr as u64)?;
-                bus.write_u32(addr as u64, old & self.read_reg(rs2))?;
+                self.amo_write(bus, addr, old & self.read_reg(rs2))?;
                 self.invalidate_fetch_if_store_overlaps(addr, 4);
                 self.write_reg(rd, old);
                 self.reservation = None;
@@ -2899,7 +3489,7 @@ impl Cpu for RiscV {
                 let old = bus.read_u32(addr as u64)?;
                 let rhs = self.read_reg(rs2);
                 let new = (old as i32).min(rhs as i32) as u32;
-                bus.write_u32(addr as u64, new)?;
+                self.amo_write(bus, addr, new)?;
                 self.invalidate_fetch_if_store_overlaps(addr, 4);
                 self.write_reg(rd, old);
                 self.reservation = None;
@@ -2909,7 +3499,7 @@ impl Cpu for RiscV {
                 let old = bus.read_u32(addr as u64)?;
                 let rhs = self.read_reg(rs2);
                 let new = (old as i32).max(rhs as i32) as u32;
-                bus.write_u32(addr as u64, new)?;
+                self.amo_write(bus, addr, new)?;
                 self.invalidate_fetch_if_store_overlaps(addr, 4);
                 self.write_reg(rd, old);
                 self.reservation = None;
@@ -2918,7 +3508,7 @@ impl Cpu for RiscV {
                 let addr = self.read_reg(rs1);
                 let old = bus.read_u32(addr as u64)?;
                 let new = old.min(self.read_reg(rs2));
-                bus.write_u32(addr as u64, new)?;
+                self.amo_write(bus, addr, new)?;
                 self.invalidate_fetch_if_store_overlaps(addr, 4);
                 self.write_reg(rd, old);
                 self.reservation = None;
@@ -2927,107 +3517,89 @@ impl Cpu for RiscV {
                 let addr = self.read_reg(rs1);
                 let old = bus.read_u32(addr as u64)?;
                 let new = old.max(self.read_reg(rs2));
-                bus.write_u32(addr as u64, new)?;
+                self.amo_write(bus, addr, new)?;
                 self.invalidate_fetch_if_store_overlaps(addr, 4);
                 self.write_reg(rd, old);
                 self.reservation = None;
             }
 
+            Instruction::Zb { op, rd, rs1, rs2 } => {
+                let v = op.eval(self.read_reg(rs1), self.read_reg(rs2));
+                self.write_reg(rd, v);
+            }
+            Instruction::ZbImm { op, rd, rs1, imm } => {
+                let v = op.eval(self.read_reg(rs1), u32::from(imm));
+                self.write_reg(rd, v);
+            }
+            Instruction::CmPush { rlist, spimm } => {
+                let sp = self.read_reg(2);
+                let mut addr = sp;
+                for r in zcmp_regs(rlist) {
+                    addr = addr.wrapping_sub(4);
+                    self.store(bus, addr, 4, self.read_reg(r as u8))?;
+                    self.invalidate_fetch_if_store_overlaps(addr, 4);
+                }
+                self.reservation = None;
+                self.write_reg(2, sp.wrapping_sub(zcmp_stack_adj(rlist, spimm)));
+            }
+            Instruction::CmPop { rlist, spimm, .. } | Instruction::CmPopretz { rlist, spimm } => {
+                let new_sp = self.read_reg(2).wrapping_add(zcmp_stack_adj(rlist, spimm));
+                let mut addr = new_sp;
+                for r in zcmp_regs(rlist) {
+                    addr = addr.wrapping_sub(4);
+                    let v = self.load(bus, addr, 4)?;
+                    self.write_reg(r as u8, v);
+                }
+                self.write_reg(2, new_sp);
+                if matches!(instruction, Instruction::CmPopretz { .. }) {
+                    self.write_reg(10, 0);
+                }
+                if matches!(
+                    instruction,
+                    Instruction::CmPop { ret: true, .. } | Instruction::CmPopretz { .. }
+                ) {
+                    next_pc = self.read_reg(1) & !1;
+                }
+            }
+            Instruction::CmMvsa01 { r1s, r2s } => {
+                let (a0, a1) = (self.read_reg(10), self.read_reg(11));
+                self.write_reg(r1s, a0);
+                self.write_reg(r2s, a1);
+            }
+            Instruction::CmMva01s { r1s, r2s } => {
+                let (v1, v2) = (self.read_reg(r1s), self.read_reg(r2s));
+                self.write_reg(10, v1);
+                self.write_reg(11, v2);
+            }
             Instruction::Unknown(inst) => {
-                tracing::error!("Unknown instruction {:#x} at {:#x}", inst, self.pc);
-                return Err(crate::SimulationError::DecodeError(self.pc as u64));
-            }
-        }
-
-        // Timer update (Internal minimal CLINT)
-        self.update_mtime_after_elapsed_cycles(1);
-
-        // Check for interrupts. On the ESP32-C3 the custom interrupt controller
-        // exposes its 31 sources as CPU interrupt lines 1..31 directly in
-        // mip/mie (no standard MEIP/MSIP/MTIP semantics); the bus drives those
-        // lines level-sensitively via `external_irq_lines()` after routing
-        // asserted sources through the interrupt matrix. OR them into the local
-        // mip view so a line stays asserted only while its source does.
-        if (self.mstatus & (1 << 3)) != 0 {
-            if let Some(irq) = self.pfic.as_ref().and_then(QingKePfic::next_irq) {
-                if !observers.is_empty() {
-                    crate::emit_trace_event(
-                        observers,
-                        labwired_hw_trace::TraceEvent::InstructionRetired {
-                            pc: retired_pc,
-                            opcode,
-                        },
-                    );
-                }
-                // As below: mepc is the next instruction.
-                return self.enter_pfic_interrupt(bus, irq, next_pc);
-            }
-            // Standard machine sources are masked by `mie`; ESP32-C3 external
-            // lines arrive already gated (enable + priority/threshold) by the
-            // bus, so they bypass `mie` (which the C3 firmware leaves at 0).
-            let pending = (self.mip & self.mie) | bus.external_irq_lines();
-            if pending != 0 {
-                // Standard machine interrupts keep their spec priority
-                // (External > Software > Timer); any other set bit is an ESP
-                // interrupt-matrix line, taken highest-line-first.
-                let irq = if (pending & (1 << 11)) != 0 {
-                    11
-                } else if (pending & (1 << 3)) != 0 {
-                    3
-                } else if (pending & (1 << 7)) != 0 {
-                    7
+                // The integer decoder leaves RV32F / RV32FC encodings
+                // Unknown; a core with an FPU executes them here.
+                let outcome = if self.core_profile.has_fpu() {
+                    self.execute_fp(bus, opcode, inst_len)?
                 } else {
-                    31 - pending.leading_zeros()
+                    fpu::FpOutcome::NotFp
                 };
-
-                if irq != 0xFFFFFFFF {
-                    // Per RISC-V privileged spec §3.1.17, an async interrupt
-                    // must save the address of the *next* instruction into
-                    // mepc so MRET resumes forward. self.pc is still pointing
-                    // at the instruction we just finished executing — passing
-                    // it would cause MRET to re-execute, doubling side effects
-                    // (ADDI counted twice, stores applied twice, etc).
-                    if !observers.is_empty() {
-                        crate::emit_trace_event(
-                            observers,
-                            labwired_hw_trace::TraceEvent::InstructionRetired {
-                                pc: retired_pc,
-                                opcode,
-                            },
-                        );
+                match outcome {
+                    fpu::FpOutcome::Retired => {}
+                    fpu::FpOutcome::Trapped => return Ok(()),
+                    // Fail closed: a disabled Espressif coprocessor opcode
+                    // takes the architectural illegal-instruction trap.
+                    fpu::FpOutcome::NotFp
+                        if self.has_esp_coproc() && is_esp_coproc_opcode(inst) =>
+                    {
+                        self.mtval = inst;
+                        self.handle_trap(2, self.pc);
+                        return Ok(());
                     }
-                    self.handle_trap(0x80000000 | irq, next_pc);
-                    // Trap taken, next instruction will be handled in trap handler
-                    return Ok(());
+                    fpu::FpOutcome::NotFp => {
+                        tracing::error!("Unknown instruction {:#x} at {:#x}", inst, self.pc);
+                        return Err(crate::SimulationError::DecodeError(self.pc as u64));
+                    }
                 }
             }
         }
 
-        self.pc = next_pc;
-
-        // Building the register snapshot is pure waste when nothing observes it,
-        // and this runs on every instruction. Gate it on having observers.
-        if !observers.is_empty() {
-            let mut registers = [0u32; 34];
-            registers[..32].copy_from_slice(&self.x);
-            // Standard trailer (see `SimulationObserver`): SP then PC. On
-            // RISC-V the stack pointer is x2 by ABI convention.
-            registers[32] = self.x[2];
-            registers[33] = self.pc;
-
-            crate::emit_trace_event(
-                observers,
-                labwired_hw_trace::TraceEvent::InstructionRetired {
-                    pc: retired_pc,
-                    opcode,
-                },
-            );
-            for obs in observers {
-                obs.on_step_end(inst_len, &registers);
-            }
-        }
-
-        Ok(())
+        self.finish_cycle(bus, observers, retired_pc, opcode, inst_len, next_pc)
     }
 
     fn step_batch(
@@ -3037,6 +3609,14 @@ impl Cpu for RiscV {
         config: &crate::SimulationConfig,
         max_count: u32,
     ) -> SimResult<u32> {
+        // A hart held in reset spends the window retiring nothing, as
+        // `step` does once per instruction slot.
+        if self.halted {
+            return Ok(max_count);
+        }
+        // Exact windows must return immediately after a watched store or
+        // device access. Compiled and folded blocks cannot stop mid-block.
+        let stop_armed = bus.batch_stop_armed();
         // ── Chunk H JIT fast-path ─────────────────────────────────────────
         // When the RV32IMC wasm-JIT is opted in AND nothing needs
         // per-instruction visibility, drive this batch through the JIT
@@ -3053,6 +3633,7 @@ impl Cpu for RiscV {
         {
             self.jit_enabled = config.riscv_jit_enabled;
             if self.jit_enabled
+                && !stop_armed
                 && max_count > 1
                 && !self.triggers.armed()
                 && self.jit_gate_allows(bus, observers)
@@ -3092,7 +3673,12 @@ impl Cpu for RiscV {
         #[allow(unused_mut)]
         let mut limit = max_count;
         let mut i = 0u32;
-        if config.decode_cache_enabled && observers.is_empty() && tap.is_none() {
+        if !stop_armed
+            && config.decode_cache_enabled
+            && observers.is_empty()
+            && tap.is_none()
+            && !self.interpret_only()
+        {
             #[cfg(feature = "event-scheduler")]
             if exact_clock {
                 if let Some(deadline) = bus.earliest_pending_deadline() {
@@ -3124,8 +3710,16 @@ impl Cpu for RiscV {
         // at most three instructions and retry as each following PC comes into
         // view. Once the loop head is reached the fast path consumes the rest
         // of the batch; non-poll code pays only three cold decode probes.
-        let mut masked_poll_probes = 3u8;
-        let block_cache_ok = config.decode_cache_enabled && observers.is_empty() && tap.is_none();
+        let mut masked_poll_probes = if stop_armed || self.interpret_only() {
+            0
+        } else {
+            3u8
+        };
+        let block_cache_ok = !stop_armed
+            && config.decode_cache_enabled
+            && observers.is_empty()
+            && tap.is_none()
+            && !self.interpret_only();
         while i < limit {
             if i != 0 && masked_poll_probes != 0 && limit - i >= 4 {
                 masked_poll_probes -= 1;
@@ -3173,6 +3767,9 @@ impl Cpu for RiscV {
             }
             self.step(bus, observers, config)?;
             i += 1;
+            if stop_armed && bus.batch_stop_hit() {
+                return Ok(i);
+            }
             if config.idle_fast_forward_enabled
                 && (self.idle_fast_forward_budget(bus).is_some() || self.poll_loop_anchor_ready())
             {
@@ -3203,6 +3800,7 @@ impl Cpu for RiscV {
     fn set_pc(&mut self, val: u32) {
         self.systimer_poll_anchor = None;
         self.systimer_poll_plan = None;
+        self.waiting_for_interrupt = false;
         self.pc = val;
     }
     fn get_pc(&self) -> u32 {
@@ -3216,6 +3814,11 @@ impl Cpu for RiscV {
         // which on a chip with a PFIC is its interrupt number and on a chip
         // with a PLIC is its source ID. Without either the
         // line pends a generic, sticky machine external interrupt.
+        // A CLIC hart's lines arrive through the interrupt matrix
+        // (`Bus::pending_cpu_irqs`), never as raw numbers.
+        if self.clic.is_some() {
+            return;
+        }
         if let Some(pfic) = self.pfic.as_mut() {
             pfic.raise(exception_num);
         } else if let Some(plic) = self.plic.as_mut() {
@@ -3227,11 +3830,18 @@ impl Cpu for RiscV {
     }
 
     fn idle_fast_forward_budget(&self, bus: &dyn Bus) -> Option<u64> {
-        if !self.waiting_for_interrupt {
+        if !self.waiting_for_interrupt || self.halted || self.wfi_wake_pending(bus) {
             return None;
         }
-        if ((self.mip & self.mie) | bus.external_irq_lines()) != 0 || self.pfic_ready() {
-            return None;
+        if let Some(clic) = &self.clic {
+            // CLIC replaces the standard mip path (including MTIP). Even
+            // masked edges must be sampled and latched by a real cycle.
+            return clic
+                .sample_unchanged(bus.pending_cpu_irqs(self.hart_id as u8))
+                .then_some(u64::MAX);
+        }
+        if self.mie & (1 << 7) == 0 {
+            return Some(u64::MAX);
         }
         match self.cycles_until_mtip()? {
             u64::MAX => Some(u64::MAX),
@@ -3274,6 +3884,8 @@ impl Cpu for RiscV {
     fn invalidate_code_caches(&mut self) {
         self.invalidate_fetch_window();
         self.decode_cache.fill(None);
+        self.spin_window_decode = None;
+        self.store_spin_decode = None;
         #[cfg(feature = "jit")]
         if let Some(jit) = self.jit_engine.as_mut() {
             jit.invalidate_blocks();
@@ -3284,7 +3896,7 @@ impl Cpu for RiscV {
         if id < 32 {
             self.write_reg(id, val);
         } else if id == 32 {
-            self.pc = val;
+            self.set_pc(val);
         }
     }
 
@@ -3303,6 +3915,13 @@ impl Cpu for RiscV {
             mtime: self.mtime,
             mtimecmp: self.mtimecmp,
             triggers: Some(self.triggers.snapshot()),
+            fp: self
+                .core_profile
+                .has_fpu()
+                .then(|| crate::snapshot::RiscVFpSnapshot {
+                    registers: self.f.to_vec(),
+                    fcsr: self.fcsr,
+                }),
         })
     }
 
@@ -3330,11 +3949,21 @@ impl Cpu for RiscV {
                 Some(t) => self.triggers.restore(t),
                 None => self.triggers = trigger::TriggerModule::default(),
             }
+            self.f = [0; 32];
+            self.fcsr = 0;
+            if let Some(fp) = &s.fp {
+                for (slot, &val) in self.f.iter_mut().zip(&fp.registers) {
+                    *slot = val;
+                }
+                self.fcsr = fp.fcsr;
+            }
         }
     }
 
     fn runtime_snapshot(&self) -> Option<(crate::runtime_snapshot::CpuKind, Vec<u8>)> {
-        use crate::runtime_snapshot::{RiscVRuntimeSnapshot, RiscVRuntimeSnapshotV2};
+        use crate::runtime_snapshot::{
+            RiscVRuntimeSnapshot, RiscVRuntimeSnapshotV2, RiscVRuntimeSnapshotV3,
+        };
         let base = RiscVRuntimeSnapshot {
             x: self.x,
             pc: self.pc,
@@ -3354,7 +3983,16 @@ impl Cpu for RiscV {
             base,
             triggers: self.triggers.snapshot(),
         };
-        let bytes = bincode::serialize(&snap).expect("bincode serialize RiscVRuntimeSnapshot");
+        let bytes = if self.core_profile.has_fpu() {
+            bincode::serialize(&RiscVRuntimeSnapshotV3 {
+                v2: snap,
+                f: self.f,
+                fcsr: self.fcsr,
+            })
+        } else {
+            bincode::serialize(&snap)
+        }
+        .expect("bincode serialize RiscVRuntimeSnapshot");
         Some((crate::runtime_snapshot::CpuKind::RiscV, bytes))
     }
 
@@ -3363,7 +4001,9 @@ impl Cpu for RiscV {
         kind: crate::runtime_snapshot::CpuKind,
         bytes: &[u8],
     ) -> SimResult<()> {
-        use crate::runtime_snapshot::{CpuKind, RiscVRuntimeSnapshot, RiscVRuntimeSnapshotV2};
+        use crate::runtime_snapshot::{
+            CpuKind, RiscVRuntimeSnapshot, RiscVRuntimeSnapshotV2, RiscVRuntimeSnapshotV3,
+        };
         if kind != CpuKind::RiscV {
             return Err(crate::SimulationError::NotImplemented(format!(
                 "apply_runtime_snapshot: kind {kind:?} given to RiscV"
@@ -3373,7 +4013,14 @@ impl Cpu for RiscV {
         // it decodes exactly as the bare V1 layout. A V1 blob carries no
         // trigger state, so the module comes back at reset — what a machine
         // that never programmed a trigger has.
-        let (snap, triggers) = match bincode::deserialize::<RiscVRuntimeSnapshotV2>(bytes) {
+        // The V3 layout (FPU cores) is the longest, so it is tried first.
+        let v3 = bincode::deserialize::<RiscVRuntimeSnapshotV3>(bytes).ok();
+        (self.f, self.fcsr) = v3.as_ref().map_or(([0; 32], 0), |v3| (v3.f, v3.fcsr));
+        let v2 = match v3 {
+            Some(v3) => Ok(v3.v2),
+            None => bincode::deserialize::<RiscVRuntimeSnapshotV2>(bytes),
+        };
+        let (snap, triggers) = match v2 {
             Ok(v2) => (v2.base, Some(v2.triggers)),
             Err(_) => {
                 let v1: RiscVRuntimeSnapshot = bincode::deserialize(bytes).map_err(|e| {
@@ -3435,3 +4082,15 @@ mod rv32e_tests;
 #[cfg(test)]
 #[path = "riscv_ch32v003_tests.rs"]
 mod ch32v003_tests;
+
+#[cfg(test)]
+#[path = "riscv_fpu_tests.rs"]
+mod fpu_tests;
+
+#[cfg(test)]
+#[path = "riscv_zb_zc_tests.rs"]
+mod zb_zc_tests;
+
+#[cfg(test)]
+#[path = "riscv_clic_tests.rs"]
+mod clic_tests;

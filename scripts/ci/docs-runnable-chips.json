@@ -57,6 +57,10 @@
       "how": "needs-build",
       "why": "New CH32V203 descriptor on this branch; the installed LabWired CLI v0.25.0 does not ship it yet. Committed ELFs under tests/fixtures run with a source build."
     },
+    "ch32v307vct6": {
+      "how": "needs-build",
+      "why": "New CH32V307 descriptor and RV32F core support on this branch; the installed LabWired CLI does not ship them yet. Committed ELFs under examples/ch32v307vct6/ch32fun run with a source build."
+    },
     "dspic33fj32mc204": {
       "how": "committed",
       "firmware": "examples/dspic33fj32mc204/firmware/dspic33fj32mc204-uart-smoke.elf",
@@ -130,6 +134,10 @@
     "esp32s2-arduino": {
       "how": "needs-build",
       "why": "ESP32-S2 stock Arduino-ESP32 profile (genuine mask ROM, external flash through the S2 MMU) is newer than the installed CLI this gate checks. Its nine Arduino matrix sketches pass from source (validation/arduino-matrix/boards/esp32s2.yaml); they are PlatformIO builds, not committed ELFs. Switch this row after a release carries the profile."
+    },
+    "esp8266": {
+      "how": "needs-build",
+      "why": "ESP8266EX (Xtensa LX106 CALL0) descriptor, peripherals and Arduino-ESP8266 boot path are newer than the installed CLI this gate checks. The PlatformIO Arduino-ESP8266 smart-blinds sketch passes 10/10 assertions in examples/esp8266-blinds-arduino (with two failing negative controls) alongside 14 Rust integration tests in crates/core/tests/esp8266_lx106.rs; switch this row after a release carries ESP8266 support."
     },
     "stm32h723zg": {
       "how": "needs-build",
@@ -328,11 +336,23 @@
       "firmware": "tests/fixtures/kw41z-smoke.elf",
       "expect": "KW41Z_SMOKE_OK"
     },
+    "efr32mg22": {
+      "how": "needs-build",
+      "why": "examples/ci/arm-memory/efr32mg22.yaml requires target/arm-memory-zero.elf built from reset.S. The smoke checks RAM writes without a console marker."
+    },
     "efr32mg26": {
       "how": "committed",
       "firmware": "tests/fixtures/mg26-smoke.elf",
       "expect": "MG26 OK",
       "note": "Bare-metal uart-smoke image for BRD2709A. Same ELF the example builds."
+    },
+    "efr32mg24": {
+      "how": "needs-build",
+      "why": "Top-level EFR32MG24 (Series 2) descriptor is newer than the published CLI release checked by this gate and does not yet ship a committed top-level ELF fixture."
+    },
+    "sixg301": {
+      "how": "needs-build",
+      "why": "Top-level SiXG301 (Series 3) descriptor is newer than the published CLI release checked by this gate and does not yet ship a committed top-level ELF fixture."
     },
     "nrf52832": {
       "how": "committed",
@@ -373,6 +393,12 @@
       "firmware": "tests/fixtures/tier1/esp32s3.elf",
       "expect": "TIER1",
       "note": "Board variant of esp32s3; runs the same TIER1 image."
+    },
+    "esp32s3-feather-4m": {
+      "how": "example",
+      "script": "examples/adafruit-feather-esp32s3/rgb-smoke.yaml",
+      "expect": "1/1 checks",
+      "note": "Adafruit ESP32-S3 Feather product 5477 (4 MB flash / 2 MB PSRAM). The committed firmware smoke asserts RMT0 completion; the onboarding verifier separately checks the decoded red WS2812 frame."
     },
     "stm32f401cdu6": {
       "how": "committed",
@@ -439,6 +465,34 @@
       "how": "needs-build",
       "why": "Exact STM32L432KCU6 (NUCLEO-L432KC) descriptor added after the current released CLI. Its raw-register smoke (examples/nucleo-l432kc) and stock stm32duino Arduino matrix row are validated from this Core source tree; clean-install release-runner support starts with a release containing this chip model."
     },
+    "stm32h750zbt6": {
+      "how": "needs-build",
+      "why": "Build examples/stm32h750zbt6-smoke/firmware/build.sh for the bare-chip USART2 smoke."
+    },
+    "mps3-an547": {
+      "how": "needs-build",
+      "why": "examples/ci/arm-memory/mps3-an547.yaml requires target/arm-memory-zero.elf built from reset.S. The smoke checks RAM writes without a console marker."
+    },
+    "mps4-corstone320": {
+      "how": "needs-build",
+      "why": "examples/ci/arm-memory/mps4-corstone320.yaml requires target/arm-memory-zero.elf built from reset.S. The smoke checks RAM writes without a console marker."
+    },
+    "stm32n657x0": {
+      "how": "needs-build",
+      "why": "examples/ci/arm-memory/stm32n657x0.yaml requires target/arm-memory-n657.elf built from reset.S. The smoke checks RAM writes without a console marker."
+    },
+    "stm32h755zit6": {
+      "how": "needs-build",
+      "why": "Build examples/stm32h755zit6-smoke/firmware/build.sh for the bare-chip USART2 smoke."
+    },
+    "stm32l052r8h6": {
+      "how": "needs-build",
+      "why": "Build examples/stm32l052r8h6-smoke/firmware/build.sh for the bare-chip USART2 smoke."
+    },
+    "stm32l475vet6": {
+      "how": "needs-build",
+      "why": "Build examples/stm32l475vet6-smoke/firmware/build.sh for the bare-chip USART2 smoke."
+    },
     "stm32l073": {
       "how": "committed",
       "firmware": "tests/fixtures/tier1/stm32l073.elf",
@@ -466,6 +520,18 @@
       "how": "committed",
       "firmware": "tests/fixtures/nucleo-u545re-blinky.elf",
       "expect": "OK"
+    },
+    "atmega1284p": {
+      "how": "needs-build",
+      "why": "The dual-USART test needs the source core and its named RX injection harness. Run cargo test -p labwired-core --test avr avr_atmega1284p:: with the committed AVR-GCC images."
+    },
+    "atmega644p": {
+      "how": "needs-build",
+      "why": "The atmega644p ELF needs external input edges and UART injection from the source harness. Run cargo test -p labwired-core --test avr avr_mega_timer1::."
+    },
+    "atmega168": {
+      "how": "needs-build",
+      "why": "The atmega168 ELF needs external input edges and UART injection from the source harness. Run cargo test -p labwired-core --test avr avr_mega_timer1::."
     },
     "atmega1281": {
       "how": "example",
@@ -733,6 +799,10 @@
     "samd51-no-asf-simulation": {
       "how": "needs-build",
       "why": "Explicit authored software assembly requires a source-built no-ASF native image, selected RGBSET runtime profile and admitted synthetic calibration packets. The separate active native/WASM game campaign is pending; no clean-install firmware asset or installed CLI acceptance is claimed. See docs/engineering/samd-native-simulation-bundle.md."
+    },
+    "esp32s31": {
+      "how": "needs-build",
+      "why": "ESP32-S31 boots only with the out-of-tree Espressif rev0 ROM ELF and IDF app (see examples/esp32s31-mosaico-button-led), and its descriptor is newer than the installed CLI this gate checks."
     }
   }
 }

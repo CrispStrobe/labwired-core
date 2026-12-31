@@ -29,11 +29,47 @@ permissions:
 
 concurrency:
   group: core-python-release-${{ github.ref }}
-  cancel-in-progress: false
+  # Supersede PR revisions only. Preserve manual runs and release tags.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A release tag must name the workspace version. Check that before the
+  # cross-platform wheel matrix starts, so a tag that is not this version
+  # (for example a GitHub Action release tag) stops in seconds.
+  verify-tag:
+    name: verify release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Check tag matches the workspace version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk '
+            { sub(/\r$/, "") }
+            /^\[workspace\.package\]$/ { package_section = 1; next }
+            /^\[/ { package_section = 0 }
+            package_section && /^version[[:space:]]*=/ {
+              gsub(/"/, "", $3); print $3; exit
+            }
+          ' Cargo.toml)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cannot read the workspace release version from Cargo.toml."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag $GITHUB_REF_NAME disagrees with workspace version v$version; not a Python SDK release."
+            exit 1
+          fi
+
   wheels:
     name: wheel ${{ matrix.name }}
+    needs: verify-tag
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -137,6 +173,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Test the downloaded wheel against the real guest in isolation.
+          sparse-checkout: /tests/fixtures/uart-ok-thumbv7m.elf
+          sparse-checkout-cone-mode: false
 
       - uses: actions/setup-python@v5
         with:
@@ -169,6 +209,7 @@ jobs:
 
   sdist:
     name: sdist
+    needs: verify-tag
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -250,7 +291,7 @@ jobs:
 
   publish:
     name: publish to PyPI
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'w1ne/labwired-core' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [wheels, sdist, linux-arm64-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -303,6 +344,11 @@ jobs:
       - name: Delete workflow run wheel/sdist artifacts
         uses: actions/github-script@v7
         continue-on-error: true
+        # A missing runner anywhere in the matrix skips the ARM64 smoke.
+        # A failed-job retry reuses successful builds, so keep its input
+        # until the smoke passes or the one-day upload expires.
+        env:
+          KEEP_ARM64_INPUT: ${{ github.event_name == 'pull_request' && needs.linux-arm64-smoke.result != 'success' }}
         with:
           script: |
             const artifacts = await github.paginate(
@@ -318,6 +364,10 @@ jobs:
             let freedBytes = 0;
             for (const artifact of artifacts) {
               if (artifact.expired) continue;
+              if (process.env.KEEP_ARM64_INPUT === 'true' && artifact.name === 'wheel-linux-aarch64') {
+                core.info('Keeping the Linux ARM64 wheel for a smoke test retry.');
+                continue;
+              }
               try {
                 await github.rest.actions.deleteArtifact({
                   owner: context.repo.owner,

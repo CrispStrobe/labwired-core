@@ -299,7 +299,7 @@ fn check_adc() -> Result<(), &'static [u8]> {
     wr32(RCC_BASE + 0x18, rd32(RCC_BASE + 0x18) | (1 << 9)); // APB2ENR.ADC1EN
     wr32(ADC1_BASE + 0x08, 1); // CR2.ADON @ 0x08
     spin(100); // converter wake-up
-               // CR2: ADON + EXTSEL=SWSTART (0b111 << 17) + EXTTRIG, then SWSTART (bit 22).
+    // CR2: ADON + EXTSEL=SWSTART (0b111 << 17) + EXTTRIG, then SWSTART (bit 22).
     let cr2 = 1 | (0b111 << 17) | (1 << 20);
     wr32(ADC1_BASE + 0x08, cr2);
     wr32(ADC1_BASE + 0x08, cr2 | (1 << 22));
@@ -342,31 +342,43 @@ fn check_wdt() -> Result<(), &'static [u8]> {
     Ok(())
 }
 
-/// rtc: F1 RTC. No RCC peripheral-enable gate — the RTC lives in the backup
-/// domain, clock-enabled via RCC_BDCR.RTCEN (not an APB/AHB enable bit this
-/// model expresses), so it carries no `clock:` field. CRL.RTOFF (bit 5) stays
-/// asserted while idle, and the 32-bit counter round-trips through its
-/// CNTH/CNTL half-registers (RM0008 §18). CNT is writable only in
-/// configuration mode (RM0008 §18.3.4): wait RTOFF, set CRL.CNF, write,
-/// clear CNF, wait RTOFF. A write outside configuration mode is ignored.
+/// rtc: enable LSE in the backup domain, synchronize with the RTC, then
+/// verify that CNTH/CNTL accept writes only in configuration mode (RM0008 §18).
 fn check_rtc() -> Result<(), &'static [u8]> {
-    if rd32(RTC_BASE + 0x04) & 0x20 == 0 {
-        return Err(b"rtc-rtoff"); // CRL @ 0x04
+    const APB1ENR: u32 = RCC_BASE + 0x1C;
+    const BDCR: u32 = RCC_BASE + 0x20;
+    const PWR_CR: u32 = 0x4000_7000;
+    const CRL: u32 = RTC_BASE + 0x04;
+    const RSF: u32 = 1 << 3;
+    const CNF: u32 = 1 << 4;
+    const RTOFF: u32 = 1 << 5;
+
+    wr32(APB1ENR, rd32(APB1ENR) | (1 << 27) | (1 << 28)); // BKPEN | PWREN
+    wr32(PWR_CR, rd32(PWR_CR) | (1 << 8)); // DBP
+    wr32(BDCR, 1); // LSEON
+    if !(0..10_000).any(|_| rd32(BDCR) & (1 << 1) != 0) {
+        return Err(b"rtc-lserdy");
     }
-    wr32(RTC_BASE + 0x18, 0xBEEF); // CNTH @ 0x18, CNF clear: ignored
-    if rd32(RTC_BASE + 0x18) & 0xFFFF == 0xBEEF {
-        return Err(b"rtc-cnt-unlocked");
+    wr32(BDCR, 1 | (1 << 8) | (1 << 15)); // LSEON | RTCSEL=LSE | RTCEN
+    wr32(CRL, 0); // clear RSF and wait for the next synchronization
+    if !(0..10_000).any(|_| rd32(CRL) & RSF != 0) {
+        return Err(b"rtc-rsf");
     }
-    wr32(RTC_BASE + 0x04, 0x10); // CRL.CNF: enter configuration mode
-    wr32(RTC_BASE + 0x18, 0xBEEF); // CNTH @ 0x18
-    wr32(RTC_BASE + 0x1C, 0x1234); // CNTL @ 0x1C
-    wr32(RTC_BASE + 0x04, 0); // leave configuration mode; the write starts
-    let mut spins = 0u32;
-    while rd32(RTC_BASE + 0x04) & 0x20 == 0 {
-        spins += 1;
-        if spins > 1_000_000 {
-            return Err(b"rtc-rtoff-timeout");
-        }
+    if rd32(CRL) & RTOFF == 0 {
+        return Err(b"rtc-rtoff");
+    }
+
+    wr32(RTC_BASE + 0x18, 0xAAAA); // CNTH must ignore writes with CNF clear
+    if rd32(RTC_BASE + 0x18) & 0xFFFF != 0 {
+        return Err(b"rtc-unprotected");
+    }
+    wr32(CRL, RSF | CNF);
+    wr32(RTC_BASE + 0x0C, 0x7FFF); // PRLL: 32.768 kHz LSE divided to 1 Hz
+    wr32(RTC_BASE + 0x18, 0xBEEF); // CNTH
+    wr32(RTC_BASE + 0x1C, 0x1234); // CNTL
+    wr32(CRL, RSF); // leave configuration mode
+    if !(0..10_000).any(|_| rd32(CRL) & RTOFF != 0) {
+        return Err(b"rtc-commit");
     }
     if rd32(RTC_BASE + 0x18) & 0xFFFF != 0xBEEF {
         return Err(b"rtc-cnth");

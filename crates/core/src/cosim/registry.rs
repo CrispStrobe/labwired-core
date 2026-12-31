@@ -3,9 +3,11 @@ use crate::cosim::{
     CosimAdapter, CosimInputKind, CosimSignalValue, CosimSignals, CosimStep, CosimStepResult,
     ExternalProcessCosimAdapter, StaticCosimAdapter,
 };
+use crate::plugin::PartPackRegistry;
 use crate::{SimResult, SimulationError};
 use labwired_config::{CosimAdapter as ManifestCosimAdapter, CosimModelConfig};
 use serde_yaml::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub fn build_cosim_adapter(config: &CosimModelConfig) -> SimResult<Box<dyn CosimAdapter>> {
@@ -15,6 +17,15 @@ pub fn build_cosim_adapter(config: &CosimModelConfig) -> SimResult<Box<dyn Cosim
 pub fn build_cosim_adapter_with_base(
     config: &CosimModelConfig,
     base_dir: &Path,
+) -> SimResult<Box<dyn CosimAdapter>> {
+    build_cosim_adapter_with_base_and_registry(config, base_dir, &PartPackRegistry::empty())
+}
+
+/// Build an adapter with access to runtime plugin macro-models.
+pub fn build_cosim_adapter_with_base_and_registry(
+    config: &CosimModelConfig,
+    base_dir: &Path,
+    part_packs: &PartPackRegistry,
 ) -> SimResult<Box<dyn CosimAdapter>> {
     match config.adapter {
         ManifestCosimAdapter::Behavior => super::behavior::build_behavior_adapter(config),
@@ -54,11 +65,19 @@ pub fn build_cosim_adapter_with_base(
                 &program, &arg_refs,
             )?))
         }
+        ManifestCosimAdapter::Analog
+            if super::analog_ngspice::selects_ngspice(config)
+                .map_err(SimulationError::Other)? =>
+        {
+            super::analog_ngspice::build_native_analog_adapter(config, base_dir, part_packs)
+        }
         ManifestCosimAdapter::Analog => {
-            let adapter =
-                AnalogCosimAdapter::from_manifest_config(config, base_dir).map_err(|err| {
-                    SimulationError::Other(format!("analog co-sim model '{}': {err}", config.id))
-                })?;
+            let adapter = AnalogCosimAdapter::from_manifest_config_with_registry(
+                config, base_dir, part_packs,
+            )
+            .map_err(|err| {
+                SimulationError::Other(format!("analog co-sim model '{}': {err}", config.id))
+            })?;
             Ok(Box::new(adapter))
         }
         // The browser supplies its own solver callback (labwired-wasm); this
@@ -79,12 +98,40 @@ pub fn build_cosim_adapter_with_base(
 /// order, prefixed with `cosim_models[i]` the way
 /// [`labwired_config::SystemManifest::validate_cosim_models`] does.
 pub fn validate_analog_models(configs: &[CosimModelConfig], base_dir: &Path) -> Vec<String> {
+    validate_analog_models_with_registry(configs, base_dir, &PartPackRegistry::empty())
+}
+
+/// Validate analog models, resolving any named macro-models from `part_packs`.
+pub fn validate_analog_models_with_registry(
+    configs: &[CosimModelConfig],
+    base_dir: &Path,
+    part_packs: &PartPackRegistry,
+) -> Vec<String> {
     let mut issues = Vec::new();
     for (index, config) in configs.iter().enumerate() {
         if config.adapter != ManifestCosimAdapter::Analog {
             continue;
         }
-        if let Err(err) = AnalogCosimAdapter::from_manifest_config(config, base_dir) {
+        // A model on ngspice is checked by its translation, which also
+        // refuses what in-core refuses; no solver is started.
+        match super::analog_ngspice::selects_ngspice(config) {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Err(err) = super::analog_ngspice::translate_analog_model_with_registry(
+                    config, base_dir, part_packs,
+                ) {
+                    issues.push(format!("cosim_models[{index}]: {err}"));
+                }
+                continue;
+            }
+            Err(err) => {
+                issues.push(format!("cosim_models[{index}]: {err}"));
+                continue;
+            }
+        }
+        if let Err(err) =
+            AnalogCosimAdapter::from_manifest_config_with_registry(config, base_dir, part_packs)
+        {
             issues.push(format!("cosim_models[{index}] (id '{}'): {err}", config.id));
         }
     }
@@ -178,6 +225,10 @@ pub struct CosimRunnerModel {
     config: CosimModelConfig,
     adapter: Box<dyn CosimAdapter>,
     next_step_ns: u64,
+    /// No step is due until an input differs from `inputs_buf`.
+    asleep: bool,
+    /// Another model writes one of these outputs, so each step may restore it.
+    contested: bool,
     /// `(model input name, store path)`, resolved once from the manifest map.
     in_routes: Vec<(String, String)>,
     /// `(model output name, store path)`, sorted by model output name so the
@@ -207,6 +258,8 @@ impl CosimRunnerModel {
             config,
             adapter,
             next_step_ns,
+            asleep: false,
+            contested: false,
             in_routes,
             out_routes,
             inputs_buf: CosimSignals::new(),
@@ -229,6 +282,24 @@ impl CosimRunnerModel {
                     self.inputs_buf.remove(model_signal.as_str());
                 }
             }
+        }
+    }
+
+    /// Resume a sleeping model whose routed signals changed at `now_ns`, at its
+    /// first step boundary after that: the one that would have seen the change.
+    fn wake(&mut self, now_ns: u64, signals: &CosimSignals) {
+        let changed = |(name, path): &(String, String)| {
+            self.inputs_buf.get(name.as_str()) != signals.get(path.as_str())
+        };
+        let overwritten = |(name, path): &(String, String)| {
+            self.outputs_buf.get(name.as_str()) != signals.get(path.as_str())
+        };
+        if self.asleep
+            && (self.in_routes.iter().any(changed) || self.out_routes.iter().any(overwritten))
+        {
+            self.asleep = false;
+            let missed = (now_ns + self.config.step_ns).saturating_sub(self.next_step_ns);
+            self.next_step_ns += missed / self.config.step_ns * self.config.step_ns;
         }
     }
 
@@ -275,6 +346,8 @@ pub struct CosimRunner {
     record_routed: bool,
     /// Indices of the models due at the boundary being stepped.
     due_scratch: Vec<usize>,
+    /// End of the last routed step.
+    stepped_to_ns: u64,
 }
 
 impl CosimRunner {
@@ -286,15 +359,21 @@ impl CosimRunner {
         // cannot be computed by whoever wires the probe: the playground names a
         // scope channel `circuit.v_<net>` from the canvas alone, and adding a
         // second circuit must not rename the first one's channels under it.
+        let mut writers = BTreeMap::<String, usize>::new();
+        for (_, path) in models.iter().flat_map(|model| &model.out_routes) {
+            *writers.entry(path.clone()).or_default() += 1;
+        }
         for model in &mut models {
             let prefix = format!("{}.", model.config.id);
             model.adapter.attach_analog_trace(&handle, &prefix);
+            model.contested = model.out_routes.iter().any(|(_, path)| writers[path] > 1);
         }
         Self {
             models,
             analog_trace,
             record_routed: true,
             due_scratch: Vec::new(),
+            stepped_to_ns: 0,
         }
     }
 
@@ -316,6 +395,17 @@ impl CosimRunner {
     ) -> SimResult<Self> {
         Self::from_configs_with_factory(configs, |config| {
             build_cosim_adapter_with_base(config, base_dir)
+        })
+    }
+
+    /// Build a runner with runtime plugin macro-model lookup enabled.
+    pub fn from_configs_with_base_and_registry(
+        configs: &[CosimModelConfig],
+        base_dir: &Path,
+        part_packs: &PartPackRegistry,
+    ) -> SimResult<Self> {
+        Self::from_configs_with_factory(configs, |config| {
+            build_cosim_adapter_with_base_and_registry(config, base_dir, part_packs)
         })
     }
 
@@ -388,7 +478,7 @@ impl CosimRunner {
 
     /// Check numeric routes against the receiving adapter's known units.
     /// Boolean-to-voltage conversion remains an explicit adapter capability.
-    pub(crate) fn validate_numeric_input_units(
+    pub fn validate_numeric_input_units(
         &self,
         signals: &CosimSignals,
         units: &std::collections::BTreeMap<String, String>,
@@ -495,10 +585,7 @@ impl CosimRunner {
     /// rather than CPU pads. Every model sees its producers' actual initial
     /// outputs. Algebraic feedback requires an explicit initialization model;
     /// it must not silently become a missing-input zero.
-    pub(crate) fn prime_routed_with_signals(
-        &mut self,
-        signals: &mut CosimSignals,
-    ) -> SimResult<()> {
+    pub fn prime_routed_with_signals(&mut self, signals: &mut CosimSignals) -> SimResult<()> {
         let mut initialized = vec![false; self.models.len()];
         let mut remaining = initialized.len();
         while remaining > 0 {
@@ -555,6 +642,9 @@ impl CosimRunner {
         time_ns: u64,
         inputs: CosimSignals,
     ) -> SimResult<Vec<CosimModelStep>> {
+        for model in &mut self.models {
+            model.asleep = false;
+        }
         let mut results = Vec::new();
         while let Some(step_time) = next_due_time(&self.models, time_ns) {
             let mut due = Vec::new();
@@ -597,6 +687,10 @@ impl CosimRunner {
     ) -> SimResult<Vec<CosimRoutedModelStep>> {
         let mut results = Vec::new();
         let mut due = std::mem::take(&mut self.due_scratch);
+        // The caller moved the store at the time it last stepped to.
+        for model in &mut self.models {
+            model.wake(self.stepped_to_ns, signals);
+        }
         let outcome = (|| {
             while let Some(step_time) = next_due_time(&self.models, time_ns) {
                 due_models_at(&self.models, step_time, &mut due);
@@ -616,6 +710,9 @@ impl CosimRunner {
                     } = model;
                     adapter.step_into(step_time, dt_ns, inputs_buf, outputs_buf)?;
                     model.next_step_ns = next;
+                    model.asleep = !self.record_routed
+                        && !model.contested
+                        && model.adapter.acts_on_input_change_only();
                 }
                 for &index in &due {
                     let model = &self.models[index];
@@ -627,9 +724,13 @@ impl CosimRunner {
                     }
                 }
                 observe(step_time, signals);
+                for model in &mut self.models {
+                    model.wake(step_time, signals);
+                }
             }
             Ok(())
         })();
+        self.stepped_to_ns = time_ns;
         self.due_scratch = due;
         outcome.map(|()| results)
     }
@@ -638,6 +739,7 @@ impl CosimRunner {
 fn next_due_time(models: &[CosimRunnerModel], time_ns: u64) -> Option<u64> {
     models
         .iter()
+        .filter(|model| !model.asleep)
         .map(|model| model.next_step_ns)
         .filter(|&time| time <= time_ns)
         .min()
@@ -645,12 +747,9 @@ fn next_due_time(models: &[CosimRunnerModel], time_ns: u64) -> Option<u64> {
 
 fn due_models_at(models: &[CosimRunnerModel], time_ns: u64, due: &mut Vec<usize>) {
     due.clear();
-    due.extend(
-        models
-            .iter()
-            .enumerate()
-            .filter_map(|(index, model)| (model.next_step_ns == time_ns).then_some(index)),
-    );
+    due.extend(models.iter().enumerate().filter_map(|(index, model)| {
+        (!model.asleep && model.next_step_ns == time_ns).then_some(index)
+    }));
 }
 
 fn next_model_time(model: &CosimRunnerModel) -> SimResult<u64> {
@@ -666,4 +765,56 @@ fn next_model_time(model: &CosimRunnerModel) -> SimResult<u64> {
         .ok_or_else(|| {
             SimulationError::Other(format!("co-sim model {} time overflow", model.config.id))
         })
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::*;
+
+    /// A chain of behaviour models sleeping between input changes answers as
+    /// the same chain stepped at every boundary (`record_routed` disables sleep).
+    #[test]
+    fn a_sleeping_model_answers_at_the_boundary_that_would_have_seen_the_change() {
+        let run = |record: bool| {
+            let model = |id: &str, step: u64, input: &str| {
+                let yaml = format!(
+                    "{{id: {id}, adapter: behavior, step_ns: {step}, inputs: {{a: {input}}}, outputs: {{on: {id}.on}}, \
+                     config: {{behavior: {{primitive: gpio_device, states: [s], outputs: [on], pin_defaults: {{on: true}}, \
+                     rules: [{{on: {{input: a}}, do: [{{pin: on, level: 'input(a) == 0'}}]}}]}}}}}}"
+                );
+                let config: CosimModelConfig = serde_yaml::from_str(&yaml).unwrap();
+                let adapter = crate::cosim::build_cosim_adapter(&config).unwrap();
+                CosimRunnerModel::new(config, adapter)
+            };
+            let mut runner = CosimRunner::new(vec![
+                model("late", 700, "first.on"),
+                model("first", 1000, "pad"),
+            ]);
+            runner.set_record_routed(record);
+            let mut signals = CosimSignals::new();
+            signals.insert("pad".into(), CosimSignalValue::Bool(false));
+            runner.prime_routed_with_signals(&mut signals).unwrap();
+            let (mut seen, mut boundaries) = (Vec::new(), 0);
+            for (index, until) in [300u64, 1000, 2500, 6500, 6999, 7000, 9100, 20_000]
+                .into_iter()
+                .enumerate()
+            {
+                runner
+                    .step_until_with_signals_observed(until, &mut signals, |time, signals| {
+                        boundaries += 1;
+                        let now = (signals["first.on"].clone(), signals["late.on"].clone());
+                        if seen.last().map(|(_, last)| last) != Some(&now) {
+                            seen.push((time, now));
+                        }
+                    })
+                    .unwrap();
+                signals.insert("pad".into(), CosimSignalValue::Bool(index % 2 == 0));
+            }
+            (seen, boundaries)
+        };
+        let (slept, few) = run(false);
+        let (stepped, all) = run(true);
+        assert_eq!(slept, stepped);
+        assert!(slept.len() > 6 && few < all, "{few} of {all} boundaries");
+    }
 }

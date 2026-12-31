@@ -680,7 +680,10 @@ fn run_firmware_riscv_batched(
 /// `configure_xtensa_esp32` + ELF load + set_pc(entry) + set_sp + step loop.
 /// UART0 (0x3FF4_0000, STM32F1 layout, echo_stdout=true) carries the TIER1
 /// protocol lines to the tier1 harness via stdout.
-pub(crate) fn run_firmware_esp32(args: &RunArgs) -> ExitCode {
+pub(crate) fn run_firmware_esp32(
+    args: &RunArgs,
+    part_packs: &labwired_core::plugin::PartPackRegistry,
+) -> ExitCode {
     use labwired_core::bus::SystemBus;
     use labwired_core::system::xtensa::configure_xtensa_esp32;
     use labwired_core::SimulationError;
@@ -706,7 +709,51 @@ pub(crate) fn run_firmware_esp32(args: &RunArgs) -> ExitCode {
     };
 
     let mut bus = SystemBus::new();
-    let mut cpu = configure_xtensa_esp32(&mut bus);
+    if let Ok(chip_desc) = labwired_config::ChipDescriptor::from_file(args.chip_path()) {
+        if chip_desc.cpu_hz > 0 {
+            bus.cpu_hz = chip_desc.cpu_hz;
+        }
+    }
+    let mut cpu;
+
+    // Manifest-declared board devices (`--system`), attached through the same
+    // resolver as the ESP32-S3 path. Without this the LX6 path dropped the
+    // manifest silently and `--display-out` found no panel.
+    if let Some(sys_path) = &args.system {
+        let mut manifest = match labwired_config::SystemManifest::from_file(sys_path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("error: cannot read system manifest {sys_path:?}: {e}");
+                return ExitCode::from(EXIT_CONFIG_ERROR);
+            }
+        };
+        cpu = match labwired_core::system::xtensa::configure_xtensa_esp32_for_system(
+            &mut bus, &manifest,
+        ) {
+            Ok(cpu) => cpu,
+            Err(e) => {
+                eprintln!("error: ESP32 memory settings: {e}");
+                return ExitCode::from(EXIT_CONFIG_ERROR);
+            }
+        };
+        if let Err(e) = part_packs.add_to_system_manifest(&mut manifest) {
+            eprintln!("error: invalid plugin part packs: {e:#}");
+            return ExitCode::from(EXIT_CONFIG_ERROR);
+        }
+        if let Err(e) =
+            labwired_core::system::xtensa::attach_esp32_external_devices(&mut bus, &manifest)
+        {
+            eprintln!("error: cannot attach external devices from {sys_path:?}: {e:#}");
+            return ExitCode::from(EXIT_CONFIG_ERROR);
+        }
+        eprintln!(
+            "labwired-cli run: attached {} external device(s) from {:?}",
+            manifest.external_devices.len(),
+            sys_path
+        );
+    } else {
+        cpu = configure_xtensa_esp32(&mut bus);
+    }
 
     // Load ELF segments into bus memory (IRAM/DRAM/flash windows).
     for segment in &image.segments {
@@ -833,6 +880,7 @@ fn run_firmware_xtensa_batched(
 pub(crate) fn run_firmware(
     args: RunArgs,
     plugins: &[&dyn labwired_core::plugin::ChipPlugin],
+    part_packs: &labwired_core::plugin::PartPackRegistry,
     json: bool,
 ) -> ExitCode {
     use labwired_core::boot::esp32s3::{fast_boot, BootOpts};
@@ -844,7 +892,7 @@ pub(crate) fn run_firmware(
     // guarantees --system). With --chip present, `--system` keeps its
     // attach-the-manifest meaning for the chip paths (ESP32-S3).
     if args.chip.is_none() {
-        return super::run_system::run_firmware_with_system(&args, plugins, json);
+        return super::run_system::run_firmware_with_system(&args, plugins, part_packs, json);
     }
 
     if !args.stimulus.is_empty() {
@@ -915,6 +963,28 @@ pub(crate) fn run_firmware(
         return ExitCode::from(EXIT_CONFIG_ERROR);
     }
 
+    if let Ok(chip) = serde_yaml::from_str::<labwired_config::ChipDescriptor>(&chip_yaml) {
+        if chip.is_esp8266() {
+            let manifest = args
+                .system
+                .as_ref()
+                .map(labwired_config::SystemManifest::from_file)
+                .transpose()
+                .and_then(|m| {
+                    let mut m = m.unwrap_or_default();
+                    part_packs.add_to_system_manifest(&mut m)?;
+                    Ok(m)
+                });
+            return match manifest {
+                Ok(m) => super::run_system::run_esp8266(&args, &chip, &m, Vec::new(), json),
+                Err(e) => {
+                    eprintln!("error: ESP8266 system manifest: {e:#}");
+                    ExitCode::from(EXIT_CONFIG_ERROR)
+                }
+            };
+        }
+    }
+
     // Classic ESP32 (Xtensa LX6) fast-boot path. It now HAS a batched
     // orchestration — `run_firmware_esp32` hands off to
     // `run_firmware_xtensa_batched`, which drives `Machine::advance` at the
@@ -925,7 +995,7 @@ pub(crate) fn run_firmware(
     // that never executed. It is lifted only because the path is real, and
     // only for this chip.
     if chip_yaml.contains("xtensa-lx6") {
-        return run_firmware_esp32(&args);
+        return run_firmware_esp32(&args, part_packs);
     }
 
     if !chip_yaml.contains("xtensa-lx7") {
@@ -949,32 +1019,60 @@ pub(crate) fn run_firmware(
         }
     };
 
+    // Parse `--system` before configuring the bus so a manifest-level `cpu_hz:`
+    // override propagates into both `Esp32s3Opts` (SYSTIMER) and `bus.cpu_hz`.
+    let parsed_system: Option<(&std::path::PathBuf, labwired_config::SystemManifest)> =
+        if let Some(sys_path) = &args.system {
+            let mut manifest = match labwired_config::SystemManifest::from_file(sys_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: cannot read system manifest {sys_path:?}: {e}");
+                    return ExitCode::from(EXIT_CONFIG_ERROR);
+                }
+            };
+            if let Err(e) = part_packs.add_to_system_manifest(&mut manifest) {
+                eprintln!("error: invalid plugin part packs: {e:#}");
+                return ExitCode::from(EXIT_CONFIG_ERROR);
+            }
+            Some((sys_path, manifest))
+        } else {
+            None
+        };
+
     // Wire the bus + CPU.
     let mut bus = SystemBus::new();
     // One read of the descriptor for every property this path takes from it.
     let chip_desc = labwired_config::ChipDescriptor::from_file(args.chip_path()).ok();
     // `--rom-boot` runs the real ROM from reset, which programs the flash MMU;
     // select the MMU XIP model for it. Fast-boot uses identity per-window XIP.
-    let opts = Esp32s3Opts {
+    let mut opts = Esp32s3Opts {
         real_reset_boot: args.rom_boot,
-        // Size the flash backing from the chip descriptor, not the 4 MiB
-        // default: an N16R8 image puts data partitions well past 4 MiB (a WAD
-        // at 0x410000, say), and a short backing truncates them to 0xFF with no
-        // error — the partition table still reads fine, so it looks like a
-        // corrupt asset rather than a too-small model.
-        flash_size: chip_desc
-            .as_ref()
-            .map(|c| c.flash.size as u32)
-            .unwrap_or(Esp32s3Opts::default().flash_size),
-        // Same rule for the core clock: the YAML's `cpu_hz` is the one home,
-        // so the SYSTIMER divides the cycle stream by what this part actually
-        // runs at (`Esp32s3Opts::for_chip`).
-        ..chip_desc
-            .as_ref()
-            .map(Esp32s3Opts::for_chip)
-            .unwrap_or_default()
+        ..Esp32s3Opts::default()
     };
+    if let Some(chip) = &chip_desc {
+        opts.flash_size = chip.flash.size as u32;
+    }
+    if let Some((_, manifest)) = &parsed_system {
+        opts = match opts.try_with_system(chip_desc.as_ref(), manifest) {
+            Ok(opts) => opts,
+            Err(e) => {
+                eprintln!("error: invalid ESP32-S3 configuration: {e:#}");
+                return ExitCode::from(EXIT_CONFIG_ERROR);
+            }
+        };
+    } else if let Some(chip) = &chip_desc {
+        opts.cpu_clock_hz = match Esp32s3Opts::try_for_chip(chip) {
+            Ok(base) => base.cpu_clock_hz,
+            Err(e) => {
+                eprintln!("error: invalid ESP32-S3 chip clock configuration: {e:#}");
+                return ExitCode::from(EXIT_CONFIG_ERROR);
+            }
+        };
+    }
     let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+    if let Some(chip) = chip_desc.as_ref() {
+        bus.attach_chip_io_levels(chip);
+    }
     let boot_mode = wiring.boot_mode; // Copy before cpu is moved out of wiring
 
     // Install default tracing GPIO observer.
@@ -1001,16 +1099,9 @@ pub(crate) fn run_firmware(
     // builds the peripheral bank in Rust and never runs `from_config`'s
     // peripheral loop, so the external devices are attached here through the
     // same canonical resolver every other family uses.
-    if let Some(sys_path) = &args.system {
-        let manifest = match labwired_config::SystemManifest::from_file(sys_path) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("error: cannot read system manifest {sys_path:?}: {e}");
-                return ExitCode::from(EXIT_CONFIG_ERROR);
-            }
-        };
+    if let Some((sys_path, manifest)) = parsed_system.as_ref() {
         if let Err(e) =
-            labwired_core::system::xtensa::attach_esp32_external_devices(&mut bus, &manifest)
+            labwired_core::system::xtensa::attach_esp32_external_devices(&mut bus, manifest)
         {
             eprintln!("error: cannot attach external devices from {sys_path:?}: {e:#}");
             return ExitCode::from(EXIT_CONFIG_ERROR);
@@ -1584,15 +1675,11 @@ fn run_firmware_avr(
             return ExitCode::from(EXIT_CONFIG_ERROR);
         }
     };
-    let mut cpu = labwired_core::cpu::Avr::new();
+    let mut cpu = labwired_core::cpu::Avr::for_chip_name(&chip.name);
     cpu.load_program_image(&image);
     // SPI kits stay on the parking controller; SPDR clocks via
     // SystemBus::clock_parking_spi. I²C slaves move onto the CPU TWI model.
-    for name in ["i2c", "i2c0", "twi"] {
-        for dev in bus.take_i2c_slaves(name) {
-            cpu.push_i2c_slave(dev);
-        }
-    }
+    cpu.take_bus_i2c_slaves(&mut bus);
 
     let limit = args.max_steps.unwrap_or(u64::MAX);
     let mut machine = Machine::new(cpu, bus);
@@ -1728,6 +1815,7 @@ fn run_firmware_pic24(
 pub(crate) fn run_interactive(
     cli: Cli,
     plugins: &[&dyn labwired_core::plugin::ChipPlugin],
+    part_packs: &labwired_core::plugin::PartPackRegistry,
 ) -> ExitCode {
     info!("Starting LabWired Simulator");
 
@@ -1743,7 +1831,7 @@ pub(crate) fn run_interactive(
     };
 
     let system_path = cli.system.clone();
-    let resolved_system = match system_path
+    let mut resolved_system = match system_path
         .as_deref()
         .map(labwired_config::ResolvedSystem::from_manifest_file)
         .transpose()
@@ -1760,6 +1848,18 @@ pub(crate) fn run_interactive(
             return ExitCode::from(EXIT_CONFIG_ERROR);
         }
     };
+    if let Some(system) = &mut resolved_system {
+        if let Err(error) = part_packs.add_to_system_manifest(&mut system.manifest) {
+            emit_error(
+                cli.json,
+                "ConfigError",
+                format!("invalid plugin part packs: {error:#}"),
+                None,
+                EXIT_CONFIG_ERROR,
+            );
+            return ExitCode::from(EXIT_CONFIG_ERROR);
+        }
+    }
     let bus = match labwired_core::system::builder::build_system_bus_with_plugins(
         resolved_system.as_ref(),
         plugins,
@@ -2036,77 +2136,9 @@ pub(crate) fn run_firmware_arm(
         }
     };
 
-    // Multi-image flash composition (`--flash-image <path>@<hex-offset>`,
-    // repeatable): additional pieces (SoftDevice, bootloader, ...) placed at
-    // explicit absolute addresses alongside `--firmware`. Only touched when
-    // at least one `--flash-image` is given, so the single-image path above
-    // is completely unaffected when it is not.
-    if !args.flash_image.is_empty() {
-        use labwired_loader::multi_image::{
-            check_no_overlaps, elf_alloc_sections, load_flash_piece, parse_flash_image_arg,
-        };
-
-        // Re-derive the primary --firmware's own segments from its ELF
-        // section headers (SHF_ALLOC sections with real bytes) rather than
-        // the PT_LOAD-based `image.segments` from `load_elf` above: some
-        // toolchains (e.g. Adafruit's nRF52 core, whose linker scripts
-        // request 64KB PT_LOAD alignment for DFU) emit a PT_LOAD segment
-        // whose p_paddr is rounded down below the real code, backed on disk
-        // by nothing but ELF-header bytes and zero padding — loading that
-        // via p_paddr would plant that padding over a legitimately-owned
-        // range (e.g. the SoftDevice below the app). See
-        // `elf_alloc_sections` for the full rationale. Only applies when
-        // `--flash-image` is in play; the single-image path above is
-        // unaffected.
-        let firmware_bytes = match std::fs::read(&args.firmware) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!(
-                    "error: cannot re-read firmware ELF {:?}: {e}",
-                    args.firmware
-                );
-                return ExitCode::from(EXIT_CONFIG_ERROR);
-            }
-        };
-        image.segments = match elf_alloc_sections(&firmware_bytes) {
-            Ok(secs) => secs
-                .into_iter()
-                .map(|(addr, data)| labwired_core::memory::Segment {
-                    start_addr: addr,
-                    data,
-                })
-                .collect(),
-            Err(e) => {
-                eprintln!(
-                    "error: cannot extract ALLOC sections from firmware ELF {:?}: {e:#}",
-                    args.firmware
-                );
-                return ExitCode::from(EXIT_CONFIG_ERROR);
-            }
-        };
-
-        for arg in &args.flash_image {
-            let (path, offset) = match parse_flash_image_arg(arg) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("error: invalid --flash-image {arg:?}: {e:#}");
-                    return ExitCode::from(EXIT_CONFIG_ERROR);
-                }
-            };
-            let piece = match load_flash_piece(&path, offset) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("error: cannot load --flash-image {arg:?}: {e:#}");
-                    return ExitCode::from(EXIT_CONFIG_ERROR);
-                }
-            };
-            image.segments.extend(piece.segments);
-        }
-
-        if let Err(e) = check_no_overlaps(&image.segments) {
-            eprintln!("error: --flash-image composition failed: {e:#}");
-            return ExitCode::from(EXIT_CONFIG_ERROR);
-        }
+    if let Err(e) = compose_flash_images(args, &mut image) {
+        eprintln!("error: {e}");
+        return ExitCode::from(EXIT_CONFIG_ERROR);
     }
 
     if let Err(e) = machine.load_firmware(&image) {
@@ -3195,4 +3227,57 @@ pub(crate) fn run_interactive_xtensa(
 
     crate::report::report_metrics(cli.json, &machine.cpu, &metrics);
     ExitCode::from(EXIT_PASS)
+}
+
+/// Multi-image flash composition (`--flash-image <path>@<hex-offset>`,
+/// repeatable): additional pieces (SoftDevice, bootloader, ...) placed at
+/// explicit absolute addresses alongside `--firmware`. Does nothing when no
+/// `--flash-image` is given, so the single-image path is unaffected.
+///
+/// The primary `--firmware`'s own segments are re-derived from its ELF
+/// section headers (SHF_ALLOC sections with real bytes) rather than the
+/// PT_LOAD-based segments from `load_elf`: some toolchains (e.g. Adafruit's
+/// nRF52 core, whose linker scripts request 64KB PT_LOAD alignment for DFU)
+/// emit a PT_LOAD segment whose p_paddr is rounded down below the real code,
+/// backed on disk by nothing but ELF-header bytes and zero padding. Loading
+/// that via p_paddr would plant that padding over a legitimately-owned range
+/// (e.g. the SoftDevice below the app). See `elf_alloc_sections` for the full
+/// rationale.
+pub(super) fn compose_flash_images(
+    args: &RunArgs,
+    image: &mut labwired_core::memory::ProgramImage,
+) -> Result<(), String> {
+    use labwired_loader::multi_image::{
+        check_no_overlaps, elf_alloc_sections, load_flash_piece, parse_flash_image_arg,
+    };
+
+    if args.flash_image.is_empty() {
+        return Ok(());
+    }
+    let firmware_bytes = std::fs::read(&args.firmware)
+        .map_err(|e| format!("cannot re-read firmware ELF {:?}: {e}", args.firmware))?;
+    image.segments = elf_alloc_sections(&firmware_bytes)
+        .map_err(|e| {
+            format!(
+                "cannot extract ALLOC sections from firmware ELF {:?}: {e:#}",
+                args.firmware
+            )
+        })?
+        .into_iter()
+        .map(|(addr, data)| labwired_core::memory::Segment {
+            start_addr: addr,
+            data,
+        })
+        .collect();
+
+    for arg in &args.flash_image {
+        let (path, offset) = parse_flash_image_arg(arg)
+            .map_err(|e| format!("invalid --flash-image {arg:?}: {e:#}"))?;
+        let piece = load_flash_piece(&path, offset)
+            .map_err(|e| format!("cannot load --flash-image {arg:?}: {e:#}"))?;
+        image.segments.extend(piece.segments);
+    }
+
+    check_no_overlaps(&image.segments)
+        .map_err(|e| format!("--flash-image composition failed: {e:#}"))
 }

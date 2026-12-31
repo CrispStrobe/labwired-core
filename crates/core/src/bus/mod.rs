@@ -28,7 +28,8 @@ mod can_bridge_service;
 mod can_devices;
 mod construct;
 mod debug_watch;
-mod declarative_device;
+pub(crate) mod declarative_device;
+mod declarative_onewire_attach;
 mod device_hooks;
 pub(crate) mod embedded_descriptors;
 pub(crate) mod external_devices;
@@ -159,6 +160,15 @@ impl SystemBus {
     /// lose. Active non-scheduler legacy work blocks fast-forward until the
     /// normal tick path drains it.
     pub(crate) fn idle_fast_forward_legacy_safe(&self) -> bool {
+        // Scheduler-backed devices can also have outstanding tick_with_bus
+        // work (e.g. DMA). Only explicit bounded pollers may defer it.
+        if self
+            .bus_tick_indices
+            .iter()
+            .any(|&i| !self.peripherals[i].dev.idle_poll_bus_tick())
+        {
+            return false;
+        }
         self.legacy_walk_disabled
             || self
                 .peripherals
@@ -460,6 +470,8 @@ pub struct SystemBus {
     /// `memory_regions`. Checked after `ram`/`flash`, before peripherals.
     pub extra_mem: Vec<LinearMemory>,
     pub peripherals: Vec<PeripheralEntry>,
+    /// The lab's shared nRF air, also visible from members without a radio.
+    pub(crate) lab_nrf_air: Option<crate::peripherals::nrf52::radio::VirtualAirBus>,
     /// Debugger-only register schemas for NATIVE peripherals, keyed by
     /// peripheral name. Populated from a chip YAML's optional
     /// `config.debug_schema` path.
@@ -534,6 +546,8 @@ pub struct SystemBus {
     /// descriptor so `Machine::load_firmware` can relocate the reset vector
     /// past the stage-2 blob. See `ChipDescriptor::reset_vector_offset`.
     pub reset_vector_offset: u64,
+    /// Physical SPI NOR capacity for C6 fast boot, independent of the ELF window.
+    pub(crate) c6_flash_size: Option<u32>,
     /// Whether address `0x0` mirrors the flash image (the STM32-style boot
     /// alias). `true` for every chip that does not say otherwise. A chip whose
     /// low addresses are their own memory (i.MX RT: ITCM at `0x0`) sets
@@ -686,6 +700,9 @@ pub struct SystemBus {
     /// assigned when the port is attached (`rebuild_peripheral_ranges`). Edge
     /// sinks are addressed by it; `None` for everything else.
     pub(crate) pin_port_ids: Vec<Option<crate::pins::PortId>>,
+    /// The claims of every externally-driven part on a pad, for the pads where
+    /// more than one part can drive. See [`crate::pins::SharedPads`].
+    pub(crate) shared_pads: crate::pins::SharedPads,
     /// Cached index of the "rcc" peripheral, if one is registered. Recomputed in
     /// `rebuild_peripheral_ranges` (same staleness contract as `dport_idx`). Lets
     /// the clock-gate check on the hot read/write path resolve the RCC peripheral
@@ -832,6 +849,11 @@ pub struct SystemBus {
     ///
     /// [`service_gpio_devices`]: Self::service_gpio_devices
     pub gpio_devices: Vec<Box<dyn BusResidentDevice>>,
+    /// True while a bus pass holds `gpio_devices` via `std::mem::take`, so
+    /// nested physical-pad updates defer until the Vec is restored.
+    pub(crate) gpio_devices_borrowed: bool,
+    /// Set when a physical pad changed while `gpio_devices` was borrowed.
+    pub(crate) physical_pad_watchers_dirty: bool,
     /// **Tier-2 device output pins**: `outputs:` roles of declarative I²C / SPI
     /// parts, resolved to `(input-register address, bit)` at attach.
     ///
@@ -871,6 +893,8 @@ pub struct SystemBus {
     live_numeric: Option<Box<crate::live_numeric::LiveNumericCapture>>,
     /// Last simulator-cycle boundary applied to `motors`.
     motor_cycle_anchor: u64,
+    /// Cycle of the next controller-driven servo sample; `u64::MAX` = none.
+    servo_sample_due: u64,
     /// Last accepted complete external shaft/input frame, or unprimed.
     external_mechanical_frontier: Option<u64>,
     external_mechanical_inputs: Vec<(String, String)>,
@@ -951,6 +975,9 @@ pub struct SystemBus {
     /// per-cycle tick has any work at all (see `per_cycle_tick_is_trivial`)
     /// instead of scanning peripherals by name every cycle.
     gpio_edge_observers: bool,
+    /// Single GPIO observer, if there is exactly one. This makes its activity
+    /// check independent of the number of registered peripherals.
+    sole_gpio_edge_observer: Option<usize>,
     /// Set by `wire_stm32_timer_capture_pads` when at least one GPIO pad can
     /// feed a timer input, so the post-write hook drains timer-input edges
     /// only on buses that have any. One predictable false branch elsewhere.
@@ -1181,7 +1208,9 @@ impl ExternalDeviceDecl {
                 .config
                 .values()
                 .filter_map(|v| v.as_str())
-                .filter_map(crate::peripherals::components::h_bridge_motor::parse_device_output_ref)
+                .filter_map(
+                    crate::peripherals::components::declarative_h_bridge::parse_device_output_ref,
+                )
                 .collect(),
         }
     }

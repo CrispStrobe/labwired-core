@@ -20,7 +20,6 @@ models:
 - crates/core/src/decoder/riscv.rs
 - crates/core/src/peripherals/esp_uart.rs
 - crates/core/src/peripherals/esp32s3/usb_serial_jtag.rs
-- crates/core/src/peripherals/esp32s3/twai.rs
 - crates/core/src/peripherals/esp32/timg.rs
 - crates/core/src/peripherals/esp32c3/apb_saradc.rs
 - crates/core/src/peripherals/esp32c3/gpio.rs
@@ -63,3 +62,4 @@ models:
 - crates/core/src/peripherals/esp_systimer.rs
 - crates/core/src/peripherals/stub.rs
 - crates/core/src/peripherals/esp32c3/rmt.rs
+- crates/core/src/peripherals/esp_twai.rs

@@ -180,6 +180,7 @@ mod tests {
             uart_rx_bufs,
             arch: MachineFamily::CortexM,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -190,6 +191,96 @@ mod tests {
     const MOVS_R0_1: u16 = 0x2001;
     const MOVS_R0_7: u16 = 0x2007;
     const B_SELF: u16 = 0xE7FE;
+
+    #[test]
+    fn extended_exit_stops_wasm_stepping_across_calls() {
+        let code: &[u16] = &[
+            0x2020, // movs r0, #SYS_EXIT_EXTENDED
+            0xA102, // adr r1, exit_block
+            0xBEAB, // bkpt #0xab
+            0x2263, // movs r2, #99 (must never retire)
+            B_SELF, 0xBF00, // align exit_block to four bytes
+            0x0026, 0x0002, // ADP_Stopped_ApplicationExit
+            42, 0,
+        ];
+        // Cortex-M rewinds through the browser journal. Use a reconstructible
+        // machine and journal the debugger writes that install this program.
+        let mut sim = crate::lab_tools::tests::ring();
+        let base = 0x2000_0000;
+        let bytes: Vec<_> = code.iter().flat_map(|hw| hw.to_le_bytes()).collect();
+        sim.write_memory(base, &bytes).unwrap();
+        sim.set_register(15, base).unwrap();
+        sim.set_register(2, 0).unwrap();
+        let before: serde_json::Value =
+            serde_json::from_str(&sim.snapshot_save_s(None).unwrap()).unwrap();
+        assert_eq!(sim.firmware_exit_code().unwrap(), None);
+        assert!(sim.step_batch(1000).unwrap() > 0);
+        assert_eq!(sim.firmware_exit_code().unwrap(), Some(42));
+        assert_eq!(sim.get_pc().unwrap(), base + 6);
+        assert_eq!(sim.step_batch(1000).unwrap(), 0);
+        sim.step_single().unwrap();
+        sim.step(1000).unwrap();
+        assert_eq!(sim.get_pc().unwrap(), base + 6);
+        assert_eq!(sim.get_register(2).unwrap(), 0);
+        // A stopped guest must not enter the browser compiler or charge
+        // another scheduling quantum through the shared co-simulation path.
+        let stopped_at = sim.machine().total_cycles;
+        sim.set_jit_enabled(true);
+        assert!(sim.jit_browser_enabled);
+        assert_eq!(sim.step_batch(1000).unwrap(), 0);
+        assert!(sim.jit_browser_cache.is_none());
+        sim.set_jit_enabled(false);
+        let Ok(report) = sim.advance_machine_at_mechanical_frontier(AdvanceRequest::single())
+        else {
+            panic!("a stopped guest should report its exit");
+        };
+        assert_eq!(
+            report.stop,
+            labwired_core::AdvanceStop::FirmwareExit { code: 42 }
+        );
+        assert_eq!(report.fuel_consumed, 0);
+        assert_eq!(report.primary_steps, 0);
+        assert_eq!(report.secondary_steps, 0);
+        assert_eq!(report.elapsed_cycles, 0);
+        assert_eq!(report.cpu_batches, 0);
+        assert_eq!(sim.machine().total_cycles, stopped_at);
+        assert_eq!(sim.get_pc().unwrap(), base + 6);
+
+        sim.snapshot_restore_s(before["id"].as_u64().unwrap() as u32)
+            .unwrap();
+        assert_eq!(sim.firmware_exit_code().unwrap(), None);
+        assert_eq!(sim.get_pc().unwrap(), base);
+        sim.step(3).unwrap();
+        assert_eq!(sim.firmware_exit_code().unwrap(), Some(42));
+        assert_eq!(sim.get_pc().unwrap(), base + 6);
+    }
+
+    #[test]
+    fn firmware_exit_stops_legacy_ipi_before_handshake_and_jit() {
+        // Use the ARM semihost instruction to produce an actual latched exit
+        // and attach the same optional bridge used by the legacy ESP32 loop.
+        let mut sim = arm_with(&[0x2018, 0x2100, 0xBEAB, 0x2263, B_SELF]);
+        let addr = 0x2000_0010;
+        sim.esp32_ipi = Some(Esp32IpiBridge {
+            handshake_bytes: vec![addr],
+            ..Default::default()
+        });
+        sim.step_with_esp32_aids(8).unwrap();
+        assert_eq!(sim.read_memory(addr, 1).unwrap(), vec![1]);
+        assert_eq!(sim.firmware_exit_code().unwrap(), Some(1));
+        assert_eq!(sim.get_pc().unwrap(), 6);
+        assert_eq!(sim.get_register(2).unwrap(), 0);
+
+        sim.write_memory(addr, &[0x5a]).unwrap();
+        let stopped_at = sim.machine().total_cycles;
+        sim.set_jit_enabled(true);
+        assert!(sim.jit_browser_enabled);
+        sim.step_with_esp32_aids(1).unwrap();
+        assert_eq!(sim.read_memory(addr, 1).unwrap(), vec![0x5a]);
+        assert!(sim.jit_browser_cache.is_none());
+        assert_eq!(sim.machine().total_cycles, stopped_at);
+        assert_eq!(sim.firmware_exit_code().unwrap(), Some(1));
+    }
 
     #[test]
     fn a_memory_write_reads_back() {

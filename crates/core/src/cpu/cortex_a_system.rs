@@ -398,6 +398,10 @@ impl Cpu for ArmSystem {
             .position(|n| n.eq_ignore_ascii_case(name))
             .map(|n| n as u8)
     }
+    fn sleep_consumes_step(&self) -> bool {
+        // step_retired returns Ok(0) while tlib waits for an interrupt.
+        false
+    }
     fn is_parked_idle(&self) -> bool {
         self.waiting
     }

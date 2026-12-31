@@ -44,6 +44,29 @@ pub(super) fn build(
     req: BuildRequest<'_>,
     plugins: &[&dyn crate::plugin::ChipPlugin],
 ) -> anyhow::Result<BuiltMachine> {
+    if req.chip.is_esp8266() {
+        let (FirmwareSource::Elf(elf), BootMode::FastBoot) = (&req.firmware, req.boot) else {
+            anyhow::bail!("not supported: ESP8266 requires an ELF fast boot");
+        };
+        let (mut bus, cpu) = crate::boot::esp8266_arduino::boot_elf(req.chip, req.system, elf)?;
+        bus.attach_plugin_peripherals(req.chip, req.system, plugins)?;
+        let console = ConsoleCapture::for_manifest(req.system);
+        bus.attach_host_console_echo(
+            console.tapped(),
+            console.heard_sink(),
+            req.options.echo_uart_stdout,
+        )
+        .map_err(|e| anyhow!(e))?;
+        let rx = super::wire_host_streams(&mut bus, &req.options)?;
+        let cpu: Box<dyn Cpu> = Box::new(cpu);
+        return Ok(built(
+            Machine::new(cpu, bus),
+            console,
+            rx,
+            req.system,
+            elf.to_vec(),
+        ));
+    }
     if !req.chip.is_espressif_xtensa() {
         return build_generic(&req, plugins);
     }
@@ -190,7 +213,7 @@ fn build_esp32(
 
     let mut bus = SystemBus::new();
     bus.cpu_hz = manifest.cpu_hz.unwrap_or(req.chip.cpu_hz);
-    let cpu = crate::system::xtensa::configure_xtensa_esp32(&mut bus);
+    let cpu = crate::system::xtensa::configure_xtensa_esp32_for_system(&mut bus, manifest)?;
     bus.attach_chip_io_levels(req.chip);
     bus.attach_chip_analog_pins(req.chip);
     bus.attach_plugin_peripherals(req.chip, manifest, plugins)?;
@@ -273,15 +296,13 @@ fn build_esp32s3_flash(
             drom: drom.clone(),
         }),
         flash_image: Some(flash.to_vec()),
-        // Size the backing from the CHIP descriptor, never from the image's own
-        // byte count: the model publishes it as the JEDEC capacity, and
-        // esp_flash refuses to boot when that disagrees with the image header.
+        // Use the descriptor/image fallback unless the module specifies capacity.
         flash_size: esp32s3_flash_backing_size(chip.flash.size, flash.len()),
-        // Core clock from the same descriptor: the SYSTIMER divides the CPU
-        // cycle stream by it.
-        ..Esp32s3Opts::for_chip(chip)
-    };
+        ..Esp32s3Opts::default()
+    }
+    .try_with_system(Some(chip), manifest)?;
     let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+    bus.attach_chip_io_levels(chip);
     if wiring.boot_mode != Esp32s3BootMode::Faithful {
         return Err(anyhow!(
             "ESP32-S3 flash boot needs the real boot ROM, but the injected images did not resolve"
@@ -352,10 +373,12 @@ fn build_esp32s3(
     // Default XIP model (fast-boot identity) + the injected faithful ROM.
     let opts = Esp32s3Opts {
         rom_images,
-        // Core clock from the chip descriptor, the one home for `cpu_hz`.
-        ..Esp32s3Opts::for_chip(chip)
+        // Core clock from the manifest override or chip descriptor, the one
+        // home for `cpu_hz`.
+        ..Esp32s3Opts::try_for_system(chip, manifest)?
     };
     let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+    bus.attach_chip_io_levels(chip);
     bus.attach_chip_analog_pins(chip);
     bus.attach_plugin_peripherals(chip, manifest, plugins)?;
     let mut cpu = wiring.cpu;

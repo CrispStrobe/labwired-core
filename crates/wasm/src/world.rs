@@ -434,8 +434,19 @@ impl WasmWorld {
         for metadata in snapshot.peripherals.values_mut() {
             *metadata = js_safe_meta(metadata);
         }
-        serde_wasm_bindgen::to_value(&snapshot)
-            .map_err(|error| JsValue::from_str(&format!("node '{node_id}' snapshot: {error}")))
+        // Keep the existing CPU object and sorted peripheral Maps, while
+        // exposing node observations with the signal report's JSON shape.
+        let state = serde_wasm_bindgen::to_value(&snapshot)
+            .map_err(|error| JsValue::from_str(&format!("node '{node_id}' snapshot: {error}")))?;
+        let report = self
+            .world
+            .node_report(node_id)
+            .expect("validated node")
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(|error| JsValue::from_str(&format!("node '{node_id}' report: {error}")))?;
+        let target: &js_sys::Object = state.unchecked_ref();
+        let source: &js_sys::Object = report.unchecked_ref();
+        Ok(js_sys::Object::assign(target, source).into())
     }
 
     pub fn get_ssd1306_framebuffer(
@@ -488,10 +499,7 @@ impl WasmWorld {
     }
 
     pub fn air_trace_snapshot(&self) -> JsValue {
-        serde_wasm_bindgen::to_value(
-            &labwired_core::peripherals::nrf52::radio::virtual_air_trace_snapshot(),
-        )
-        .unwrap_or(JsValue::NULL)
+        serde_wasm_bindgen::to_value(&self.world.nrf_air_trace_snapshot()).unwrap_or(JsValue::NULL)
     }
 
     /// Hand the page's ESP32-C3 mask ROM (IROM 384 KiB, DROM 128 KiB) to the
@@ -522,11 +530,92 @@ impl WasmWorld {
             .map_err(|error| JsValue::from_str(&format!("BLE centrals: {error}")))
     }
 
+    /// Timed BLE transmissions in Wireshark PCAP format, oldest first.
+    pub fn ble_air_pcap(&self) -> Result<Vec<u8>, JsValue> {
+        self.world
+            .ble_air()
+            .ok_or_else(|| JsValue::from_str("world has no BLE air"))?
+            .pcap()
+            .map_err(JsValue::from_str)
+    }
+
     /// The world's BLE air, most recent first (at most 200 frames), each
     /// decoded: advertising, LL control, empty PDUs and ATT operations.
     pub fn ble_air_trace(&self) -> Result<JsValue, JsValue> {
         serde_wasm_bindgen::to_value(&self.ble_air_views())
             .map_err(|error| JsValue::from_str(&format!("BLE air trace: {error}")))
+    }
+
+    /// Generic mixed-fidelity radio endpoint on the existing World medium.
+    pub fn ieee802154_register_behavioral(
+        &mut self,
+        id: &str,
+        filter: JsValue,
+    ) -> Result<u32, JsValue> {
+        let filter = serde_wasm_bindgen::from_value(filter)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.world
+            .ieee802154_register_behavioral(id, filter)
+            .map(|i| i as u32)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn ieee802154_set_filter(&mut self, id: &str, filter: JsValue) -> Result<(), JsValue> {
+        let filter = serde_wasm_bindgen::from_value(filter)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.world
+            .ieee802154_set_filter(id, filter)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn ieee802154_add_interference_window(
+        &self,
+        channel: u32,
+        start_ns: f64,
+        end_ns: f64,
+    ) -> Result<(), JsValue> {
+        let valid = |t: f64| {
+            t.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(&t) && t.fract() == 0.0
+        };
+        if !valid(start_ns) || !valid(end_ns) {
+            return Err(JsValue::from_str("invalid interference time"));
+        }
+        self.world
+            .ieee802154_add_interference_window(channel, start_ns as u64, end_ns as u64)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn ieee802154_transmit(
+        &self,
+        id: &str,
+        channel: u32,
+        mpdu: Vec<u8>,
+    ) -> Result<f64, JsValue> {
+        self.world
+            .ieee802154_transmit(id, channel, mpdu)
+            .map(|t| t as f64)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn ieee802154_receive(&self, id: &str, listen_since_ns: f64) -> Result<JsValue, JsValue> {
+        if !listen_since_ns.is_finite()
+            || !(0.0..=9_007_199_254_740_991.0).contains(&listen_since_ns)
+        {
+            return Err(JsValue::from_str("invalid receive time"));
+        }
+        let frames = self
+            .world
+            .ieee802154_receive(id, listen_since_ns as u64)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_wasm_bindgen::to_value(&frames).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn ieee802154_report(&self) -> Result<JsValue, JsValue> {
+        let report = self
+            .world
+            .ieee802154_report()
+            .ok_or_else(|| JsValue::from_str("no IEEE 802.15.4 air"))?;
+        serde_wasm_bindgen::to_value(&report).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Whether this world runs a timed UART network (`uart_network`).
@@ -562,6 +651,15 @@ impl WasmWorld {
             .gpio_net_reports()
             .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
             .map_err(|error| JsValue::from_str(&format!("GPIO net report: {error}")))
+    }
+
+    /// Observations on tagged wires, the latest analog samples and a `nodes`
+    /// object keyed by id with gpio_transitions, gpio_truncated and motors.
+    pub fn world_signal_report(&self) -> Result<JsValue, JsValue> {
+        self.world
+            .world_signal_report()
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(|error| JsValue::from_str(&format!("world signal report: {error}")))
     }
 
     /// Every `can_bus`, manifest order, as
@@ -941,6 +1039,41 @@ interconnects:
             assert!(report.events.iter().any(|e| e.kind == kind), "no {kind:?}");
         }
         assert!(world.world_time_ns() >= 4_000_000);
+    }
+
+    #[test]
+    fn world_signals_use_resolved_inputs_and_batched_rounds() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/gpio-net-buses");
+        let env = EnvironmentManifest::from_file(root.join("env-signals.yaml")).unwrap();
+        let inputs = env
+            .nodes
+            .iter()
+            .map(|n| {
+                let system = root.join(&n.system);
+                let system_yaml = std::fs::read_to_string(&system).unwrap();
+                let manifest: SystemManifest = serde_yaml::from_str(&system_yaml).unwrap();
+                ResolvedNodeInput {
+                    id: n.id.clone(),
+                    system_yaml,
+                    chip_yaml: std::fs::read_to_string(
+                        system.parent().unwrap().join(manifest.chip),
+                    )
+                    .unwrap(),
+                    firmware: std::fs::read(root.join(&n.firmware)).unwrap(),
+                    blobs: HashMap::new(),
+                }
+            })
+            .collect();
+        let mut wrapper = WasmWorld::from_node_inputs(env, inputs).unwrap();
+        wrapper.step_batch(30_000).unwrap();
+        let report = wrapper.world.world_signal_report();
+        assert_eq!(report.spi.len(), 4);
+        assert_eq!(report.spi[3].miso, Some(0x84));
+        assert_eq!(report.i2c.len(), 19);
+        assert!(!report.i2c[18].ack);
+        assert_eq!(report.pwm.len(), 1);
+        assert_eq!(report.analog[0].mv, Some(2476));
     }
 
     /// The browser's world path runs the same GPIO nets as the native one: an

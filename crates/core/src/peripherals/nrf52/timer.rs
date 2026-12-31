@@ -788,6 +788,60 @@ mod tests {
         assert_eq!(t.prescaler_accum, 0);
     }
 
+    /// nRF52: 64 MHz CPU, 16 MHz TIMER base clock. Four CPU cycles make one
+    /// base tick; PRESCALER divides the base clock, not the CPU clock.
+    #[test]
+    fn peripheral_hz_divides_the_cpu_clock() {
+        let mut t = Nrf52Timer::new();
+        t.attach_cpu_hz(64_000_000);
+        t.set_peripheral_hz(16_000_000);
+        t.write_u32(OFF_BITMODE, 3).unwrap();
+        t.write_u32(OFF_PRESCALER, 4).unwrap(); // 1 MHz
+        t.write_u32(OFF_TASKS_START, 1).unwrap();
+        for _ in 0..(64 * 10 - 1) {
+            t.tick();
+        }
+        assert_eq!(t.counter, 9, "one cycle short of 10 us");
+        t.tick();
+        assert_eq!(t.counter, 10, "640 CPU cycles at 64 MHz = 10 us at 1 MHz");
+    }
+
+    #[test]
+    fn next_compare_is_counted_in_cpu_cycles() {
+        let mut t = Nrf52Timer::new();
+        t.attach_cpu_hz(64_000_000);
+        t.set_peripheral_hz(16_000_000);
+        t.write_u32(OFF_BITMODE, 3).unwrap();
+        t.write_u32(OFF_CC0, 10).unwrap();
+        t.write_u32(OFF_TASKS_START, 1).unwrap();
+        assert_eq!(t.cycles_until_next_compare(), Some(40));
+        // One CPU cycle leaves a quarter base tick in the residue.
+        let _ = t.advance_cycles(1);
+        assert_eq!(t.cycles_until_next_compare(), Some(39));
+        let r = t.advance_cycles(39);
+        assert_eq!(t.counter, 10);
+        assert_eq!(
+            t.events_compare[0], 1,
+            "compare lands on the predicted cycle"
+        );
+        assert!(!r.irq, "INTEN clear");
+    }
+
+    /// No `peripheral_hz`, or no `cpu_hz` on the bus: one cycle per base tick.
+    #[test]
+    fn clock_ratio_needs_both_clocks() {
+        let mut t = Nrf52Timer::new();
+        t.set_peripheral_hz(16_000_000);
+        t.write_u32(OFF_TASKS_START, 1).unwrap();
+        t.tick();
+        assert_eq!(t.counter, 1, "cpu_hz 0: ratio off");
+        let mut u = Nrf52Timer::new();
+        u.attach_cpu_hz(64_000_000);
+        u.write_u32(OFF_TASKS_START, 1).unwrap();
+        u.tick();
+        assert_eq!(u.counter, 1, "no peripheral_hz: ratio off");
+    }
+
     // TIMER compare is evaluated on the incremented counter, before any
     // event's CLEAR shortcut changes it (nRF52840 PS, TIMER/Compare/SHORTS).
     #[test]
@@ -886,59 +940,5 @@ mod tests {
         assert_eq!(t.counter, 0);
         assert!(!t.running);
         assert!(t.take_scheduled_events().is_empty());
-    }
-
-    /// nRF52: 64 MHz CPU, 16 MHz TIMER base clock. Four CPU cycles make one
-    /// base tick; PRESCALER divides the base clock, not the CPU clock.
-    #[test]
-    fn peripheral_hz_divides_the_cpu_clock() {
-        let mut t = Nrf52Timer::new();
-        t.attach_cpu_hz(64_000_000);
-        t.set_peripheral_hz(16_000_000);
-        t.write_u32(OFF_BITMODE, 3).unwrap();
-        t.write_u32(OFF_PRESCALER, 4).unwrap(); // 1 MHz
-        t.write_u32(OFF_TASKS_START, 1).unwrap();
-        for _ in 0..(64 * 10 - 1) {
-            t.tick();
-        }
-        assert_eq!(t.counter, 9, "one cycle short of 10 us");
-        t.tick();
-        assert_eq!(t.counter, 10, "640 CPU cycles at 64 MHz = 10 us at 1 MHz");
-    }
-
-    #[test]
-    fn next_compare_is_counted_in_cpu_cycles() {
-        let mut t = Nrf52Timer::new();
-        t.attach_cpu_hz(64_000_000);
-        t.set_peripheral_hz(16_000_000);
-        t.write_u32(OFF_BITMODE, 3).unwrap();
-        t.write_u32(OFF_CC0, 10).unwrap();
-        t.write_u32(OFF_TASKS_START, 1).unwrap();
-        assert_eq!(t.cycles_until_next_compare(), Some(40));
-        // One CPU cycle leaves a quarter base tick in the residue.
-        let _ = t.advance_cycles(1);
-        assert_eq!(t.cycles_until_next_compare(), Some(39));
-        let r = t.advance_cycles(39);
-        assert_eq!(t.counter, 10);
-        assert_eq!(
-            t.events_compare[0], 1,
-            "compare lands on the predicted cycle"
-        );
-        assert!(!r.irq, "INTEN clear");
-    }
-
-    /// No `peripheral_hz`, or no `cpu_hz` on the bus: one cycle per base tick.
-    #[test]
-    fn clock_ratio_needs_both_clocks() {
-        let mut t = Nrf52Timer::new();
-        t.set_peripheral_hz(16_000_000);
-        t.write_u32(OFF_TASKS_START, 1).unwrap();
-        t.tick();
-        assert_eq!(t.counter, 1, "cpu_hz 0: ratio off");
-        let mut u = Nrf52Timer::new();
-        u.attach_cpu_hz(64_000_000);
-        u.write_u32(OFF_TASKS_START, 1).unwrap();
-        u.tick();
-        assert_eq!(u.counter, 1, "no peripheral_hz: ratio off");
     }
 }

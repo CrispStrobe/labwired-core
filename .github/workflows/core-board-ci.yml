@@ -1,12 +1,7 @@
 name: Core Board CI
 
-# Scheduled runs are gated to this repository: every job below carries
-# `if: github.event_name != 'schedule' || github.repository == 'w1ne/labwired-core'`.
-# GitHub attributes a cron run to whoever last edited the schedule, so a fork
-# with Actions enabled mails this workflow's failures to a maintainer here,
-# about a run they can neither see nor stop. Pushes and manual dispatch are
-# untouched — a fork still gets the configured push and manual lanes.
 on:
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   push:
     branches: [main]
     paths:
@@ -24,8 +19,6 @@ on:
   # Lean PR gate (2026-11-13): no pull_request trigger. This lane runs on
   # push to main (and on demand via workflow_dispatch, e.g.
   # `gh workflow run core-board-ci.yml --ref <branch>` for a PR that needs it).
-  schedule:
-    - cron: "0 3 * * 0"
   workflow_dispatch:
 
 concurrency:

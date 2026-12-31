@@ -182,6 +182,13 @@ impl SystemBus {
             .map_or(requested, |cap| requested.min(cap.get()))
     }
 
+    /// Both peripheral passes must be idle to skip ticks. Bus-assisted work
+    /// (e.g. nRF52 TWIM) runs even when the legacy walk is disabled.
+    #[inline]
+    pub(crate) fn peripheral_ticks_idle(&self) -> bool {
+        self.legacy_walk_disabled && self.bus_tick_indices.is_empty()
+    }
+
     /// True when the per-cycle tick (`tick_peripherals_fully`) has no orchestration
     /// work beyond the NVIC scan: the legacy peripheral walk is deleted, no
     /// bus-aware peripheral needs a pre-tick pass, no Nordic GPIO/GPIOTE service
@@ -214,15 +221,14 @@ impl SystemBus {
     ///
     /// The cost is bounded: only buses that host a per-cycle resident give up
     /// the fast path. Buttons and the membrane keypad deliberately do NOT —
-    /// their levels are applied at the stimulus point (`sync_button_inputs` /
-    /// `flush_gpio_device_inputs`) and on MMIO edges, so either alone never
+    /// their levels are applied at the stimulus point
+    /// (`flush_gpio_device_inputs`) and on MMIO edges, so either alone never
     /// costs a bus its fast path.
     #[inline]
     pub fn per_cycle_tick_is_trivial(&self) -> bool {
         // Without the scheduler every model is on the per-cycle walk.
-        cfg!(feature = "event-scheduler")
-            && self.legacy_walk_disabled
-            && self.bus_tick_indices.is_empty()
+        crate::cycle_clock::event_scheduler_enabled()
+            && self.peripheral_ticks_idle()
             && self
                 .irq_fabric
                 .per_cycle_aggregation_free(self.legacy_walk_disabled)
@@ -232,27 +238,30 @@ impl SystemBus {
             && self.can_bridges.is_empty()
             && self.no_gpio_device_needs_service()
             // A Tier-2 part with an `outputs:` pin needs the per-tick pass that
-            // drains its queue onto the pad. Without this line the walk-free
+            // drains its queue onto pads and device inputs. Without it the walk-free
             // fast path would silently un-wire every declarative INT line —
             // exactly the shape of bug `no_gpio_device_needs_service` exists
             // for, arriving through the other door.
-            && self.device_pin_pads.is_empty()
-            // The same per-tick pass delivers device-to-device output links
-            // (`device-output://`, e.g. an expander driving an H-bridge), which
-            // allocate no MCU pad and so are absent from `device_pin_pads`.
-            && self.device_output_observers.is_empty()
+            && !self.has_device_pin_destinations()
     }
 
     /// Whether the hosted CLI may widen its instruction window.
     ///
-    /// Event-driven GPIO hooks permit the bus's walk-free tick, but that does
-    /// not qualify a complete hosted execution loop for wider windows. Keep
-    /// GPIO edge consumers and Nordic ports on the established instruction-sized
-    /// hosted windows independently of the bus-level batching permission.
+    /// Keep bare Nordic ports and unqualified edge consumers on single
+    /// instructions. With observers, every consumer must provide exact
+    /// delivery, including on buses with more than one edge consumer.
     pub fn hosted_tick_window_is_trivial(&self) -> bool {
-        self.per_cycle_tick_is_trivial()
-            && !self.gpio_edge_observers
-            && self.find_peripheral_index_by_name("gpio0").is_none()
+        if !self.per_cycle_tick_is_trivial() {
+            return false;
+        }
+        if self.gpio_edge_observers {
+            return !self.irq_fabric.esp32c3.routing
+                && self
+                    .peripherals
+                    .iter()
+                    .all(|p| !p.dev.observes_gpio_edges() || p.dev.hosted_gpio_edges_scheduled());
+        }
+        self.find_peripheral_index_by_name("gpio0").is_none()
             && self.find_peripheral_index_by_name("gpio1").is_none()
     }
 
@@ -260,10 +269,8 @@ impl SystemBus {
     /// — i.e. skipping [`service_gpio_devices`](Self::service_gpio_devices)
     /// changes nothing observable.
     ///
-    /// A [`Button`](crate::peripherals::components::button::Button) is exempt:
-    /// its level is applied when the contact is driven, not per cycle, so a
-    /// canvas that adds a push button keeps the walk-free fast path. Every
-    /// other device is scanned or sampled per tick and does need it.
+    /// Declarative passive contacts apply their levels at the stimulus point.
+    /// Adding a push button to a canvas keeps the walk-free fast path.
     ///
     /// Vacuously true on an empty list, which is what preserves the fast path
     /// for the overwhelmingly common bus that hosts no such device at all.

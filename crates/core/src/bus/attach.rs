@@ -1278,15 +1278,8 @@ impl SystemBus {
     /// mis-assigns half the board. The group is also truncated at the top: GP28
     /// is `spi1_rx` and GP29 is `spi1_ss_n`, with no sclk/tx above GP27.
     ///
-    /// SCK / MOSI / CSn ONLY. The SVD also names eight `spi*_rx` pads (GP0, 4,
-    /// 8, 12, 16, 20, 24, 28) and binding them was tempting and wrong: nothing
-    /// in the engine drives MISO — `Rp2040Spi` has no attached devices and
-    /// clocks in the idle level `0x00` — so a routed RX pad would report a
-    /// confident constant level, including while an attached flash or display
-    /// was supposedly answering. That is worse than the SIO-latch fallback it
-    /// would replace, because it looks authoritative. Same call as
-    /// [`Self::wire_rp2040_uart_pads`]'s TX-only rationale. RX joins the table
-    /// when something drives it, not before.
+    /// The RX pads are inputs: they show what a selected attached device
+    /// answered once one has, and what is outside the pad until then.
     ///
     /// CSn IS bound, because the SSP really does drive it whenever firmware
     /// hands the pad over — arduino-pico's `SPIClassRP2040::begin(true)` calls
@@ -1853,6 +1846,12 @@ impl SystemBus {
         }
     }
 
+    fn first_pad_peripheral_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.peripherals
+            .iter_mut()
+            .find_map(|p| p.dev.as_any_mut()?.downcast_mut::<T>())
+    }
+
     /// Wire S3 IO_MUX per-pad controls into S3 GPIO after both models have
     /// been constructed — the S3 counterpart of
     /// [`Self::wire_esp32c3_pad_controls`]. The IO_MUX owns the shared
@@ -1860,32 +1859,34 @@ impl SystemBus {
     /// `INPUT_PULLUP`. Without this the S3's per-pad words were write-only
     /// storage and a released `INPUT_PULLUP` pin read 0. No-op on any bus
     /// without both S3 peripherals.
+    fn wire_esp_pad_controls<M: 'static, G: 'static, C>(
+        &mut self,
+        controls_of: fn(&mut M) -> C,
+        bind: fn(&mut G, C),
+    ) {
+        let Some(controls) = self.first_pad_peripheral_mut::<M>().map(controls_of) else {
+            return;
+        };
+        if let Some(gpio) = self.first_pad_peripheral_mut::<G>() {
+            bind(gpio, controls);
+        }
+    }
+
     pub(crate) fn wire_esp32s3_pad_controls(&mut self) {
         use crate::peripherals::esp32s3::gpio::Esp32s3Gpio;
         use crate::peripherals::esp32s3::io_mux::Esp32s3IoMux;
 
-        // Two type-scans rather than index-then-downcast: the concrete type
-        // decides identity either way, and this adds no new immutable-any call
-        // site (see `tests::downcast_ratchet` — remediation row 6.5). Scanning
-        // by type rather than by peripheral id keeps the wiring alive if the
-        // S3 tables ever rename `io_mux`/`gpio`; a silent no-op there would be
-        // invisible exactly the way the missing `wire_esp32s3_i2c_pads` call
-        // was.
-        let Some(controls) = self
-            .peripherals
-            .iter_mut()
-            .find_map(|p| p.dev.as_any_mut()?.downcast_mut::<Esp32s3IoMux>())
-            .map(|io_mux| io_mux.pad_controls())
-        else {
-            return;
-        };
-        if let Some(gpio) = self
-            .peripherals
-            .iter_mut()
-            .find_map(|p| p.dev.as_any_mut()?.downcast_mut::<Esp32s3Gpio>())
-        {
-            gpio.set_pad_controls(controls);
-        }
+        self.wire_esp_pad_controls(
+            |io_mux: &mut Esp32s3IoMux| io_mux.pad_controls(),
+            Esp32s3Gpio::set_pad_controls,
+        );
+    }
+
+    pub(crate) fn wire_esp32_pad_controls(&mut self) {
+        use crate::peripherals::esp32::gpio::Esp32Gpio;
+        use crate::peripherals::esp32::io_mux::Esp32IoMux;
+
+        self.wire_esp_pad_controls(Esp32IoMux::pad_controls, Esp32Gpio::set_pad_controls);
     }
 
     /// Bind peer MMIO controllers that share physical analog input pads (e.g.
@@ -2362,6 +2363,7 @@ impl SystemBus {
             let port = self.pad_claim_links.ports[k];
             self.deliver_wire_input_edges(port);
         }
+        self.service_physical_pad_watchers();
     }
 
     /// Wire the STM32 SPI bit engines' live SCK/MOSI/MISO levels into the
@@ -4730,15 +4732,30 @@ impl SystemBus {
     /// Same D/C semantics as [`Self::maybe_latch_dc`] — generic for any SPI
     /// device that declares a `dc_source`, not panel-specific.
     pub fn clock_parking_spi(&mut self, mosi: u8) -> u8 {
+        self.clock_parking_spi_where(None, mosi)
+    }
+
+    /// [`Self::clock_parking_spi`] limited to the parking controller named
+    /// `controller` (a CPU with two SPI units keeps each unit's kits apart).
+    /// Returns 0 when no such controller exists.
+    pub fn clock_parking_spi_on(&mut self, controller: &str, mosi: u8) -> u8 {
+        match self.find_peripheral_index_by_name(controller) {
+            Some(idx) => self.clock_parking_spi_where(Some(idx), mosi),
+            None => 0,
+        }
+    }
+
+    fn clock_parking_spi_where(&mut self, only: Option<usize>, mosi: u8) -> u8 {
         let indices: Vec<usize> = self
             .peripherals
             .iter()
             .enumerate()
-            .filter(|(_, entry)| {
-                entry
-                    .dev
-                    .spi_attached_devices()
-                    .is_some_and(|devs| !devs.is_empty())
+            .filter(|(i, entry)| {
+                only.is_none_or(|o| o == *i)
+                    && entry
+                        .dev
+                        .spi_attached_devices()
+                        .is_some_and(|devs| !devs.is_empty())
             })
             .map(|(i, _)| i)
             .collect();
@@ -4800,7 +4817,7 @@ impl SystemBus {
     ///
     /// Soft-SPI and bit-banged CS on AVR never touch a controller's NSS, so the
     /// parking kits only see CS through this walk, after every PORT mirror
-    /// write even with hardware SPI enabled. Returns whether any pin rose.
+    /// write even with hardware SPI enabled. Returns whether any device was released.
     pub fn sync_parking_spi_cs(&mut self) -> bool {
         let mut released = false;
         let indices: Vec<usize> = self
@@ -4833,18 +4850,11 @@ impl SystemBus {
                     })
                     .collect()
             };
+            let watch = self.spi_cs_watch_index(idx);
+            let outputs = &mut self.spi_cs_watches[watch].parking_outputs;
             if let Some(devs) = self.peripherals[idx].dev.spi_attached_devices_mut() {
-                for (device, level) in devs.iter_mut().zip(levels) {
-                    let Some(high) = level else { continue };
-                    let selected = device.cs_selected_at(high);
-                    match (device.is_selected(), selected) {
-                        (false, true) => device.cs_select(),
-                        (true, false) => {
-                            device.cs_release();
-                            released = true;
-                        }
-                        _ => {}
-                    }
+                for (i, (device, level)) in devs.iter_mut().zip(levels).enumerate() {
+                    released |= outputs.sync(i, device.as_mut(), level);
                 }
             }
         }

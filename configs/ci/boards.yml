@@ -133,6 +133,45 @@ boards:
     kind: sim-validate
     path: examples/adafruit-feather-esp32-v2
     gate: true
+  # Demand-rank 1 ESP32 family: Adafruit Feather ESP32-S3, 4 MB flash / 2 MB
+  # PSRAM SKU. The smoke decodes GPIO33 after firmware raises GPIO21 power enable.
+  - id: adafruit-feather-esp32s3-rgb
+    kind: sim-validate
+    path: examples/adafruit-feather-esp32s3
+    gate: true
+  # Demand-rank 1 ESP32 family depth: Adafruit ESP32-S3 Reverse TFT Feather
+  # PID 5691. The smoke validates the onboard ST7789 SPI framebuffer and has
+  # a wrong-D/C negative control; glass crop and board power remain unclaimed.
+  - id: adafruit-feather-esp32s3-reverse-tft
+    kind: sim-validate
+    path: examples/adafruit-feather-esp32s3-reverse-tft
+    gate: true
+  # Demand-rank 1 ESP32 family depth: LilyGO T-Display (classic ESP32,
+  # 4 MB [Q224]). The smoke validates the onboard ST7789 on SPI3/VSPI and has
+  # a wrong-D/C negative control; glass crop and backlight remain unclaimed.
+  - id: lilygo-t-display-esp32
+    kind: sim-validate
+    path: examples/lilygo-t-display-esp32
+    gate: true
+  # Rank-1 ESP32 family depth: M5Stack ATOM Lite (ESP32-PICO-D4) decodes one
+  # SK6812 pixel from RMT0 on G27; negative control moves the LED to G26.
+  - id: m5stack-atom-lite-esp32
+    kind: sim-validate
+    path: examples/m5stack-atom-lite
+    gate: true
+  # Rank-1 ESP32 family depth: M5Stack AtomS3U (ESP32-S3FN8) decodes one
+  # WS2812 pixel from RMT0 on G35; negative control moves the LED to G36.
+  - id: m5stack-atoms3u
+    kind: sim-validate
+    path: examples/m5stack-atoms3u
+    gate: true
+  # Rank-1 ESP32 family depth: Adafruit QT Py ESP32-S3 (PID 5426) reads a
+  # BME280 on the STEMMA QT port through I2C1 (GPIO41/40) and decodes one
+  # WS2812 pixel from RMT0 on GPIO39; negative control moves both off-pad.
+  - id: adafruit-qtpy-esp32s3
+    kind: sim-validate
+    path: examples/adafruit-qtpy-esp32s3
+    gate: true
   # Rank-1 ESP32 family depth: DevKitM-1 reads the BME280 chip ID on I2C0.
   - id: esp32-devkitm-1-bme280
     kind: sim-validate
@@ -387,4 +426,11 @@ boards:
   - id: wch-ch32v003evt
     kind: sim-validate
     path: examples/wch-ch32v003evt
+    gate: true
+  # WeAct BluePill Plus (CH32V203C8T6): committed, digest-checked RV32IMAC
+  # template ELF; USART1 banner, PB2 LED rate and the PA0 KEY, with the
+  # edge spacing measured by check-blink-rate.py. No USB/PLL claim.
+  - id: weact-bluepill-plus-ch32v203
+    kind: sim-validate
+    path: examples/weact-bluepill-plus-ch32v203
     gate: true

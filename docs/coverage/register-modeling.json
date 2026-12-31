@@ -1,6 +1,6 @@
 {
   "esp32": {
-    "modeled": 2694,
+    "modeled": 2693,
     "total": 2997
   },
   "esp32c3": {
@@ -12,7 +12,7 @@
     "total": 3944
   },
   "esp32s3": {
-    "modeled": 3333,
+    "modeled": 3311,
     "total": 4283
   },
   "nrf52832": {
@@ -20,7 +20,7 @@
     "total": 1690
   },
   "nrf52840": {
-    "modeled": 917,
+    "modeled": 964,
     "total": 2142
   },
   "rp2040": {
@@ -79,7 +79,7 @@
     "total": 799
   },
   "stm32wba52": {
-    "modeled": 244,
+    "modeled": 259,
     "total": 1713
   }
 }

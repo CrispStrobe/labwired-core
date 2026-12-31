@@ -163,6 +163,11 @@ fn nrf52840_gpio_in_single_step_matches_batched_run() {
     let mut stepped = machine();
     let mut batched = machine();
     let interval = batched.bus.max_safe_tick_interval();
+    assert_eq!(
+        batched.bus.hosted_tick_window_is_trivial(),
+        labwired_core::cycle_clock::event_scheduler_enabled(),
+        "wired GPIO and GPIOTE support exact scheduler windows"
+    );
     if interval > 1 {
         assert!(
             interval >= 1024,

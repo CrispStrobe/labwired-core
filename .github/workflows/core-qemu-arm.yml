@@ -1,6 +1,7 @@
 name: Native QEMU-derived ARM core
 
 on:
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     # Lean PR gate (2026-11-13): on pull requests this lane runs only when
@@ -30,10 +31,6 @@ on:
       - "tools/cosim/**"
       - "examples/smart-basket-power/**"
       - ".github/workflows/core-qemu-arm.yml"
-  # CI cut O11: no push-to-main run (25 min each merge); nightly instead.
-  # PRs touching the lane's own paths still run it.
-  schedule:
-    - cron: "30 3 * * *"
   workflow_dispatch:
     inputs:
       linux_acceptance:
@@ -167,6 +164,14 @@ jobs:
         run: |
           cargo build --locked --profile native-system -p labwired-cli --features qemu-arm-system,event-scheduler
           target/native-system/labwired test --script examples/kv260-r5/zephyr-hello.yaml --output-dir out/boards/kv260-r5/zephyr-hello --no-uart-stdout
+          python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+          result = json.loads(Path("out/boards/kv260-r5/zephyr-hello/result.json").read_text())
+          steps = result["steps_executed"]
+          if result["cycles"] != 60_000_000 or not 0 < steps < 2_000_000 or result["instructions"] != steps:
+              raise SystemExit(f"Unexpected KV260 WFI accounting: {steps=} cycles={result['cycles']} instructions={result['instructions']}")
+          PYTHON
           target/native-system/labwired test --script examples/kv260-r5/zephyr-sync.yaml --output-dir out/boards/kv260-r5/zephyr-sync --no-uart-stdout
           target/native-system/labwired test --script examples/kv260-r5/zephyr-kernel-common.yaml --output-dir out/boards/kv260-r5/zephyr-kernel-common --no-uart-stdout
 

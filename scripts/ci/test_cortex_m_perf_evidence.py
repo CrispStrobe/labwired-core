@@ -680,14 +680,11 @@ class CollectorOwnershipControls(unittest.TestCase):
         assert_collector_early_parent_exit(self,self.module,self.module.collect,self.path)
 
 
-def load_tests(loader, tests, pattern):
-    # This file is named by the existing hosted lane; no new workflow/default.
-    from test_cortex_m_perf_diagnostics import DiagnosticsControls
-    tests.addTests(loader.loadTestsFromTestCase(DiagnosticsControls))
-    from test_cortex_m_raw_profiles import RawProfileControls
-    tests.addTests(loader.loadTestsFromTestCase(RawProfileControls))
-    return tests
-
-
 if __name__ == "__main__":
+    # Core Identity runs this file directly. Its unittest.main() needs all
+    # three suites in the main module. Core CI names each module explicitly,
+    # so importing the sibling cases at module scope would run them twice.
+    from test_cortex_m_perf_diagnostics import DiagnosticsControls
+    from test_cortex_m_raw_profiles import RawProfileControls
+
     unittest.main()

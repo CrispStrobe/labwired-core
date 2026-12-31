@@ -35,8 +35,8 @@ fn enable_l476_uarts(bus: &mut SystemBus) {
     const RCC: u64 = 0x4002_1000;
     bus.write_u32(RCC + 0x60, 1 << 14).unwrap(); // APB2ENR: USART1EN
     bus.write_u32(RCC + 0x58, 1 << 17).unwrap(); // APB1ENR1: USART2EN
-                                                 // The upstream STM32v2 model also requires CR1.UE and CR1.TE, as real
-                                                 // firmware does. Clocks alone must not authorize a disabled transmitter.
+
+    // The STM32v2 transmitter also requires CR1.UE and CR1.TE.
     for base in [0x4001_3800, 0x4000_4400] {
         bus.write_u32(base, (1 << 0) | (1 << 3)).unwrap(); // CR1: UE | TE
     }
@@ -95,6 +95,70 @@ fn attach_uart_stream_by_id_rejects_unknown_and_non_uart() {
     assert!(bus
         .attach_uart_stream_by_id("spi1", Box::new(Recorder(Arc::new(Mutex::new(Vec::new())))))
         .is_err());
+}
+
+/// A classic ESP32's `uart1` is linkable. The world binds a cross-link through
+/// the UART-stream capability, and the classic `Esp32Uart` did not offer it, so
+/// an ESP32 DevKit in a world failed with "peripheral 'uart1' is not a UART".
+#[test]
+fn a_classic_esp32_uart1_accepts_a_cross_link_endpoint() {
+    let mut bus = SystemBus::new();
+    let _cpu = labwired_core::system::xtensa::configure_xtensa_esp32(&mut bus);
+    bus.attach_uart_stream_by_id(
+        "uart1",
+        Box::new(Recorder(Arc::new(Mutex::new(Vec::new())))),
+    )
+    .expect("classic ESP32 uart1 hosts a link endpoint");
+    // Negative control: the capability check still refuses a non-UART.
+    let err = bus
+        .attach_uart_stream_by_id("spi2", Box::new(Recorder(Arc::new(Mutex::new(Vec::new())))))
+        .expect_err("spi2 is not a UART");
+    assert!(format!("{err}").contains("is not a UART"), "{err}");
+}
+
+/// A board may name its link UART as its console. The link still owns those
+/// bytes: the named-console path used to re-attach the sink through the
+/// concrete-model arm, so the protocol byte reached both the peer and the
+/// console.
+#[test]
+fn a_named_console_never_captures_a_uart_that_hosts_a_link() {
+    struct Wire(Arc<Mutex<Vec<u8>>>);
+    impl UartStreamDevice for Wire {
+        fn poll(&mut self, _elapsed_us: u32) -> Option<u8> {
+            None
+        }
+        fn on_tx_byte(&mut self, byte: u8) {
+            self.0.lock().unwrap().push(byte);
+        }
+        fn carries_protocol_octets(&self) -> bool {
+            true
+        }
+    }
+    use labwired_core::console::HostConsole;
+
+    let mut bus = l476_bus();
+    enable_l476_uarts(&mut bus);
+    let link = Arc::new(Mutex::new(Vec::new()));
+    bus.attach_uart_stream_by_id("uart2", Box::new(Wire(link.clone())))
+        .unwrap();
+    let console = Arc::new(Mutex::new(Vec::new()));
+    bus.attach_host_console(&HostConsole::Uart("uart2".into()), console.clone())
+        .expect("the name resolves");
+    bus.write_u32(0x4000_4428, 0x99).unwrap(); // uart2 TDR
+    assert_eq!(*link.lock().unwrap(), vec![0x99], "the peer hears the byte");
+    assert!(
+        console.lock().unwrap().is_empty(),
+        "protocol octets are not console text"
+    );
+
+    // Control: the same named-console call on a UART with no link captures.
+    let mut bus = l476_bus();
+    enable_l476_uarts(&mut bus);
+    let console = Arc::new(Mutex::new(Vec::new()));
+    bus.attach_host_console(&HostConsole::Uart("uart2".into()), console.clone())
+        .unwrap();
+    bus.write_u32(0x4000_4428, 0x41).unwrap();
+    assert_eq!(*console.lock().unwrap(), vec![0x41]);
 }
 
 // Folded in from the former tests/uart_binary_framing.rs so this suite adds no extra test
@@ -451,5 +515,57 @@ mod real_baud_host {
         assert!(!labwired_core::fidelity::take()
             .approximations
             .contains_key(labwired_core::fidelity::UART_BAUD_MISMATCH));
+    }
+}
+
+// Catalog UART parts on a UART model other than the generic `Uart`: the i.MX
+// RT LPUART hosts stream peers (`UartStreamHost`), so a declarative
+// `uart_device` attaches to it; an RS-485 transceiver is refused with the
+// reason, since the LPUART has no transceiver gate.
+mod lpuart_peers {
+    use labwired_core::bus::SystemBus;
+
+    fn teensy41_bus(external_devices: &str) -> anyhow::Result<SystemBus> {
+        let chip_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../configs/chips/mimxrt1062-teensy41.yaml"
+        );
+        let chip = labwired_config::ChipDescriptor::from_file(chip_path).unwrap();
+        let manifest: labwired_config::SystemManifest = serde_yaml::from_str(&format!(
+            "name: lpuart-peers\nchip: ignored\nexternal_devices:\n{external_devices}"
+        ))
+        .unwrap();
+        SystemBus::from_config(&chip, &manifest)
+    }
+
+    #[test]
+    fn a_declarative_uart_device_attaches_to_an_imxrt_lpuart() {
+        let mut bus =
+            match teensy41_bus("  - { id: bt, type: hc-05, connection: lpuart4, config: {} }\n") {
+                Ok(bus) => bus,
+                Err(error) => panic!("{error:#}"),
+            };
+        let idx = bus.find_peripheral_index_by_name("lpuart4").unwrap();
+        let host = bus.peripherals[idx]
+            .dev
+            .as_uart_stream_host()
+            .expect("lpuart4 hosts stream peers");
+        assert_eq!(host.peer_ids(), vec!["bt".to_string()]);
+    }
+
+    #[test]
+    fn a_transceiver_on_an_imxrt_lpuart_is_refused_with_the_reason() {
+        let error = match teensy41_bus(
+            "  - { id: xcvr, type: max485, connection: lpuart4, config: { de: high, re: low } }\n",
+        ) {
+            Ok(_) => panic!("max485 attached to an LPUART that has no transceiver gate"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains(
+                "max485 'xcvr': UART 'lpuart4': this UART model has no RS-485 transceiver gate"
+            ),
+            "{error}"
+        );
     }
 }

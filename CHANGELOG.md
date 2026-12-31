@@ -7,7 +7,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-26
+
+See the [release notes](docs/releases/v0.28.0.md) for installation and migration.
+
 ### Added
+- ESP32-S31 (`esp32s31`): two RV32 harts with CLIC and dual interrupt
+  matrices, Zba/Zbb/Zbs, Zcb, Zcmp and RV32F. The
+  [ESP-Mosaico example](examples/esp32s31-mosaico-button-led/README.md) boots
+  Espressif's unmodified button and LED app. The ROM and app ELFs are supplied
+  by the user. Radio and PIE execution are not modeled (#2596, #2598, #2599,
+  #2600).
+- ATmega168, ATmega644P and ATmega1284P chip descriptors, on extended classic
+  AVR peripherals (#2591, #2593).
+- nRF54L15 firmware can transmit legacy BLE 1M advertising through the secure
+  RADIO. Reception, connections, 2M and Coded PHY are not modeled (#2615).
+- A World can run several classic ESP32 nodes with `profile: arduino-esp32`
+  (#2594). DAC voltages propagate to other nodes (#2585). Environment results
+  include `world_signals`, with timed GPIO transitions and motor observations
+  (#2584, #2587).
+- A part pack can carry its behavior as a WebAssembly module with the
+  [`wasm_block`](docs/part-packs.md#parts-that-are-code) primitive on Flex I2C,
+  SPI and UART buses (#2635). Only the I2C path has its own tests.
+- Flex SPI buses accept a chip-select pad (`cs_signal`). Buses can name their
+  pads, so transfers appear as SCK/MOSI/MISO, SDA/SCL or TX levels in the
+  digital trace (#2639, #2640).
+- `supply_mv` rescales ratiometric Flex analog parts, and
+  `WasmFlexRuntime.device_artifacts` exposes display pixels to the browser
+  (#2627, #2630).
+- `result.json` records hobby servo pulses in `analog_series` as
+  `servo.<id>.pulse_us` (#2626).
+- ARM semihosting `SYS_EXIT_EXTENDED` ends native and browser runs with the
+  firmware's exit code (#2621).
+- `labwired_core::telemetry` defines one frame format for logic, analog and
+  serial observations. See the [contract](docs/telemetry-contract.md) (#2618,
+  #2619).
+- VL53L0X supports back-to-back and timed ranging (#2636, #2638).
+
+### Changed
+- **Skipped sleep cycles now count toward `max_steps`.** A script whose firmware
+  sleeps can stop earlier than on v0.27.0. If it ends on `max_cycles`, set
+  `max_steps` above `max_cycles` (#2604).
+- Sleeping ARM, RISC-V and Xtensa cores skip to the next event (#2604).
+  GPIO devices that only use timers are serviced at their deadlines (#2608).
+- ESP32-C3 ADC conversions use the selected attenuation. Raw counts at 0, 2.5
+  and 6 dB change. Raw counts at 12 dB, the Arduino default, do not (#2629).
+- A World rejects a UART cross-link that shares a port with a timed UART
+  network. Rust callers that build UART link records with struct literals must
+  add four new fields (#2586).
+
+### Removed
+- 7,810 repository files: old run logs, finished plans and unused scripts. They
+  remain available in the v0.27.0 tag (#2633).
+
+### Fixed
+- nRF52 EGU, TIMER, TEMP, RTC, SAADC, GPIO, SPI chip select and legacy UART
+  receive wake; the SAMD SPI clock; AVR software SPI chip-select release; and
+  Cortex-M `SYSRESETREQ` readback and `ICSR.RETTOBASE`. Most of these fixes
+  come from CrispStrobe and Oussama Kallel (#2621).
+- RP2040 and RP2350 route a GPIO chip select to SPI devices (#2620). RP2040 I2C
+  follows the SCL rate (#2610), and USB CDC requests reach the interface the
+  device declares (#2617). RP2350 SPI and I2C edges appear on the pads at the
+  cycles they occupy (#2641).
+- Classic ESP32 Arduino sketches that call `WiFi.softAP()` reach `setup()`
+  output (#2616). Wi-Fi radio traffic is not modeled.
+- ESP32-C3 `analogReadMilliVolts` returns calibrated values at every
+  attenuation (#2629). C3 boot snapshots keep SHA state (#2611).
+- Serial sensors on ESP UARTs accept stimulus inputs, and an unconnected data
+  pin no longer passes bytes (#2625).
+- ST7789 and tri-color e-paper displays keep their data when firmware raises
+  chip select between bytes (#2642, #2645). WS2812 strips show a frame when
+  every LED has its data (#2597).
+- STM32 inputs no longer follow a stale output latch (#2612). Analog inputs
+  keep the divider gain (#2613).
+- A Flex device input at its default value is no longer treated as a drive. An
+  INA219 with both inputs bound now reports the applied current (#2624).
+
+## [0.27.0] - 2026-12-15
+
+See the [release notes](docs/releases/v0.27.0.md) for installation and migration.
+
+### Added
+- `World::from_resolved_with_machines` schedules prebuilt machines alongside
+  resolved firmware nodes. Supply each node once and give every participant
+  a positive clock frequency. Boot profiles apply only to resolved nodes (#2575).
+- World can observe SPI, I2C and PWM on GPIO nets and sample a DAC or GPIO
+  output at another node's ADC (#2573). ESP32 TWAI controllers can exchange
+  timed CAN frames with STM32H563 FDCAN (#2569).
+- The [IEEE 802.15.4 replay](tools/network-packet-replay/README.md) models
+  60,000 sleeping sensors, 25 routers and 10 virtual hours. It records lost
+  samples, retries and delivery latency. The [CC2538 fixture](tests/fixtures/ieee802154-mixed/README.md)
+  tests firmware separately against a behavioral endpoint (#2349).
+- `labwired test` can export SPI and I2C byte events with `--bus-trace-out`
+  (#2011). Environment results include timed CAN frames and optional GPIO
+  captures selected by `--world-gpio NODE:PERIPHERAL:PIN` (#2393).
+- Flex runs portable WebAssembly firmware against shared device and circuit
+  models (#2021). Use `inputs.flex` for portable tests and `inputs.system`
+  or `inputs.chip` for target instructions. The [Flex UART](docs/flex-uart.md)
+  transports 8N1 bytes and supports explicit console input.
+- Native and browser hosts can run supported analog models through
+  `config.solver: ngspice` (#2526). The [solver guide](docs/cosimulation_plugins.md)
+  describes host dependencies, time limits and snapshot restrictions.
+- ESP8266EX profiles cover NodeMCU v2/v3, D1 mini and ESP-01 (#2574).
+  The [NodeMCU example](examples/esp8266-blinds-arduino/README.md) exercises
+  GPIO sequencing and EEPROM persistence across a software restart.
+- New firmware examples exercise [CH32V203C8T6](examples/ch32v203c8t6/README.md)
+  GPIO, USART, SPI DMA, PWM, ADC and I2C, plus the [Arduino Nano 33 BLE Rev2](examples/arduino-nano-33-ble-bme280/README.md)
+  USB CDC console with a BME280 sensor. CH32V003 adds I2C and SPI controller
+  tests (#2201, #2218). ESP32-C3, C5, C6, C61 and S3 profiles add ADC pin
+  mappings (#2248, #2264, #2255, #2251).
 - The in-core/ngspice device differential now covers coupled inductors (`K`), a PNP stage, a CMOS inverter (PMOS against NMOS) and a P-channel JFET follower. Measured with ngspice-42 as a fraction of full scale: transformer 5.9·10⁻⁴ %, PNP follower 8.0·10⁻⁵ %, CMOS inverter 2.6·10⁻³ %, PJF follower 6.1·10⁻⁵ %. The PJF case fails by 21 % of full scale under the old `VTO` convention below, so it is also the negative control for that fix.
 - The generic Beta NTC divider and Shockley diode load line that 16 board examples share now have a native ngspice reference variant on NUCLEO-F401RE: `examples/nucleo-f401re/analog-ntc-diode-ngspice.yaml` with `ntc-beta.cir` and `diode-load-line.cir`. `ngspice_solves_the_generic_ntc_and_diode_decks_the_in_core_engine_solves` compares the routed `board.analog.pa0_volts` and `pa1_volts` at 0, 25 and 60 °C. Measured with ngspice-42: the NTC route agrees to 4.4·10⁻¹⁶ V and the diode route to 2.1·10⁻⁷ V once the deck pins `.options temp=26.85 tnom=26.85` to the in-core engine's 300.00 K; ngspice's 27 °C default alone moves the diode by 0.3 mV. This extends replacement coverage beyond the Flex fixtures; it is one deck shape, not board-parity evidence.
 - The source-pinned HeyPCB ESP32-S3 LDR sensor-network Flex project has the same reference-solver variant: `system-ngspice.yaml` with `ldr.cir` solves the U4/R6/C7 divider and transient on ngspice through the same `labwired test --script` workflow and named ports. `labwired_test_runs_the_heypcb_ldr_network_deck_on_ngspice` requires the same ADC counts and instrument counts as the in-core manifest, the `source.sha256` netlist pin, and the 0 / 0.5 / 100000 lx range stop on both engines. Measured: bright deviation 4·10⁻⁷ V at 3.95 ms and transient sample 3.6·10⁻³ V (in-core backward-Euler lag); the dim case is still 1.2·10⁻⁴ V from settling and reads the same ADC count.
@@ -15,8 +123,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ngspice models declare their input domain: `config.input_ranges` (`min`, `max`, `unit`) on an `adapter: ngspice` model. The shared latch refuses a boundary outside it on both the native host and the browser callback, so a deck taken from one datasheet row no longer extrapolates. The committed LDR example declares 1-100 lx, and `cosim_ngspice::a_photoresistor_deck_matches_the_in_core_curve_within_its_range` proves the behavioural deck matches the in-core `photoresistors` curve at 1, 10 and 100 lx and refuses 150 lx on both engines.
 - The second bounded element also has an ngspice deck: [`examples/cosim-ngspice-ntc`](examples/cosim-ngspice-ntc/README.md) writes the NCP18XH103F03RB beta curve as a behavioural current and declares 10-60 °C. `cosim_ngspice::a_thermistor_deck_matches_the_in_core_curve_within_its_range` proves it matches the in-core `thermistors` curve at 10, 25 and 60 °C and refuses 61 °C on both engines; `cosim_ngspice::flex_ntc_divider_runs_on_native_ngspice` runs the same network through `FlexRuntime` with its named ports, oscilloscope channel, source pin and range stop.
 - Flex run reports pin the circuit they solved: each model whose adapter loaded a SPICE netlist carries `source.kind`, `origin`, `bytes`, `sha256` and, for a file, `path`. Editing an `adapter: ngspice` `model:` file now changes the report even when the manifest is unchanged.
+- `labwired test --vcd` on a Flex project now writes one waveform file for both instruments: the logic-analyzer edges under scope `flex` and the oscilloscope samples under scope `analog`, each analog variable named for its port and unit. Previously the VCD held only digital edges, so opening it for an analog project showed no sensor voltage; `--analog-trace` still writes the analog-only export. A dropped analog capture is marked in a VCD comment and has no value before its oldest retained sample, matching the digital gap rule.
+
+### Fixed
+- Reprogramming the nRF52 RTC or rearming a single UART wake no longer
+  leaves superseded events queued. Independent channels retain their events.
+- Device output changes reach direct device-to-device wires. Releasing
+  chip select on AVR discards partial software SPI bytes across GPIO ports.
+- ESP8266 A0 and TOUT share the modeled external ADC channel. The model
+  assumes an ideal 0–1 V input at the chip pin and excludes board dividers.
+- Cortex-M now installs SysTick if the descriptor omits its register window.
+  Explicit clock and calibration values remain in force (#2525, #2528).
+- Linked ESP32 UARTs keep protocol bytes separate from console output
+  (#2566, #2567). A one-way UART link retains its direction after a bus
+  reset (#2563).
+- The loader rejects flash offset and segment-end overflow before placement
+  (#2537).
+- A Flex manifest accepts `config.trace_samples` on an `adapter: analog` model, as the analog adapter and the oscilloscope documentation already promised. Flex refused the key as unknown, so a project could not raise its 20,000-sample capture depth. The value must be a positive u32; the ring is shared by every analog model and never shrinks below its default.
 
 ### Changed
+- Set the optional `uart_cross_link` direction to `a_to_b` or `b_to_a` for a
+  one-way connection. Omitting it preserves two-way traffic (#2562).
+- Part packs that declare `pwm_servo` must provide `defaults`. Unknown
+  calibration keys now fail validation. Presets may still override individual
+  values from the defaults (#2412).
+- Rust callers constructing configuration structs directly must account for
+  new fields. To retain previous behavior, set `BoardIoBinding.emission`,
+  `SystemManifest.max_peripheral_tick_interval` and the `GpioNetConfig` fields
+  `protocol`, `bus`, `role`, `mode` and `lsb_first` to `None`. YAML manifests
+  can omit these fields.
 - **P-channel JFET `VTO` follows SPICE**: a `PJF` card's `VTO` is now read in the channel's own frame, as ngspice reads it, so a depletion PJF has `VTO < 0` and the default is -2 V for both `NJF` and `PJF`. Before, the in-core engine expected `VTO > 0` for `PJF` and negated it, so a vendor PJF card copied from a SPICE library was a different device in-core (measured: 2.53 V disagreement with ngspice on a source follower). Decks that wrote `PJF(VTO=+2)` for the old convention must now write `VTO=-2`.
 - **CH32V003 pads read a driven voltage**: the F4P6 descriptor and its three package variants declare `io_voltage_v: 3.3` and the datasheet's affine `gpio_input_thresholds` (WCH CH32V003DS0 V1.8, Table 3-16). A co-simulation model that drives PC4/PC3 through `board.gpio_in` now binds and sets the pin, instead of refusing the deck with `NoInputThresholds`.
 - **BMP280 is drivable**: `pressure` (hPa) and `temperature` (°C) SimInput channels. The raw ADC words are the exact inverse of Bosch's integer compensation at the part's calibration block (same derived-program path as BME280), so firmware running the standard Bosch math reads the stimulus back. Defaults 25 °C / 1013.25 hPa (was the constant raw word 0x80000).

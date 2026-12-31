@@ -14,24 +14,33 @@
   "target_triple": "thumbv7em-none-eabi",
   "script": "examples/renode-onboarding/focaltech_ft9001-smoke.yaml",
   "system": "configs/systems/onboarding/focaltech_ft9001.yaml",
+  "descriptor_fingerprint": {
+    "sha256": "62e77a162b4c806cd52bb435160ecc89927e56d844637ed1ffb711f67bb0ea6f",
+    "files": [
+      "configs/chips/onboarding/focaltech_ft9001.yaml",
+      "configs/systems/onboarding/focaltech_ft9001.yaml"
+    ]
+  },
   "profile": "release",
-  "started_at_utc": "2026-11-19T17:54:25Z",
-  "finished_at_utc": "2026-11-19T17:54:27Z",
-  "elapsed_seconds": 2,
-  "elapsed_ms": 1678,
+  "cli_source": "source-build",
+  "cli_artifact_sha256": null,
+  "started_at_utc": "2026-12-08T21:25:20Z",
+  "finished_at_utc": "2026-12-08T21:25:28Z",
+  "elapsed_seconds": 9,
+  "elapsed_ms": 8341,
   "failure_stage": "",
   "first_error_signature": "",
   "failure_hint": "",
   "threshold_seconds": 3600,
   "threshold_met": true,
   "stages_seconds": {
-    "build_cli": 0.423,
-    "build_firmware": 0.275,
-    "run_smoke": 0.934
+    "build_cli": 2.476,
+    "build_firmware": 0.862,
+    "run_smoke": 4.962
   },
   "stages_ms": {
-    "build_cli": 423,
-    "build_firmware": 275,
-    "run_smoke": 934
+    "build_cli": 2476,
+    "build_firmware": 862,
+    "run_smoke": 4962
   }
 }

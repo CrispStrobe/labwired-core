@@ -8,7 +8,7 @@
 //! a SystemManifest, drive the firmware with the generic `Machine` loop, and
 //! apply `--stimulus` entries through the shared `StimulusTrack`.
 //!
-//! Supports Cortex-M and the optional native Cortex-A7 CPU adapter. RISC-V and Xtensa boot
+//! Supports Cortex-M, ESP8266 and the optional native Cortex-A7 adapter. Other Xtensa and RISC-V boot
 //! preparation lives in the test runner and is an explicit follow-up; an
 //! unsupported arch fails fast instead of running a partially-booted system.
 
@@ -31,6 +31,7 @@ const RUN_BATCH_CAP: u64 = 10_000;
 pub(crate) fn run_firmware_with_system(
     args: &RunArgs,
     plugins: &[&dyn labwired_core::plugin::ChipPlugin],
+    part_packs: &labwired_core::plugin::PartPackRegistry,
     json: bool,
 ) -> ExitCode {
     let Some(system_path) = args.system.as_deref() else {
@@ -105,7 +106,7 @@ pub(crate) fn run_firmware_with_system(
         }
     };
 
-    let manifest = match SystemManifest::from_file(system_path) {
+    let mut manifest = match SystemManifest::from_file(system_path) {
         Ok(m) => m,
         Err(e) => {
             emit_error(
@@ -121,6 +122,16 @@ pub(crate) fn run_firmware_with_system(
             return ExitCode::from(EXIT_CONFIG_ERROR);
         }
     };
+    if let Err(error) = part_packs.add_to_system_manifest(&mut manifest) {
+        emit_error(
+            json,
+            "ConfigError",
+            format!("invalid plugin part packs: {error:#}"),
+            None,
+            EXIT_CONFIG_ERROR,
+        );
+        return ExitCode::from(EXIT_CONFIG_ERROR);
+    }
     // Resolve the chip the way every other manifest consumer does: a bare id
     // through the built-in registry (then plugins), a path-shaped spec against
     // the manifest's directory. Joining the spec as a file path first refused
@@ -145,13 +156,15 @@ pub(crate) fn run_firmware_with_system(
             return ExitCode::from(EXIT_CONFIG_ERROR);
         }
     };
+    if chip.is_esp8266() {
+        return run_esp8266(args, &chip, &manifest, specs, json);
+    }
     if chip.arch != Arch::Arm {
         emit_error(
             json,
             "ConfigError",
             format!(
-                "run --system currently supports ARM manifests only; got arch {:?} from chip '{}' \
-                 (RISC-V and Xtensa boot paths are a follow-up)",
+                "run --system supports ARM and ESP8266 manifests, got arch {:?} from chip '{}'",
                 chip.arch, manifest.chip
             ),
             None,
@@ -186,7 +199,7 @@ pub(crate) fn run_firmware_with_system(
     let uart_sink = Arc::new(Mutex::new(Vec::<u8>::new()));
     bus.attach_uart_tx_sink(uart_sink, !json);
 
-    let program = match labwired_loader::load_elf(&args.firmware) {
+    let mut program = match labwired_loader::load_elf(&args.firmware) {
         Ok(p) => p,
         Err(e) => {
             emit_error(
@@ -199,6 +212,10 @@ pub(crate) fn run_firmware_with_system(
             return ExitCode::from(EXIT_CONFIG_ERROR);
         }
     };
+    if let Err(e) = super::run::compose_flash_images(args, &mut program) {
+        emit_error(json, "ConfigError", e, None, EXIT_CONFIG_ERROR);
+        return ExitCode::from(EXIT_CONFIG_ERROR);
+    }
     use labwired_core::system::arch_policy::{machine_family, MachineFamily};
     let family = match machine_family(&chip) {
         Ok(family) => family,
@@ -287,8 +304,65 @@ pub(crate) fn run_firmware_with_system(
         return ExitCode::from(EXIT_RUNTIME_ERROR);
     }
 
-    if let Err(errors) = validate_stimuli(&specs, &mut machine.bus) {
-        let available = inventory(&mut machine.bus);
+    drive_system(args, machine, specs, max_steps, json)
+}
+
+pub(super) fn run_esp8266(
+    args: &RunArgs,
+    chip: &ChipDescriptor,
+    manifest: &SystemManifest,
+    specs: Vec<StimulusSpec>,
+    json: bool,
+) -> ExitCode {
+    let build = || -> anyhow::Result<_> {
+        anyhow::ensure!(!args.rom_boot, "ESP8266 supports ELF fast boot only");
+        let bytes = std::fs::read(&args.firmware)?;
+        let (mut bus, cpu) =
+            labwired_core::boot::esp8266_arduino::boot_elf(chip, manifest, &bytes)?;
+        let console = labwired_core::console::ConsoleCapture::for_manifest(manifest);
+        bus.attach_host_console_echo(console.tapped(), console.heard_sink(), !json)
+            .map_err(anyhow::Error::msg)?;
+        let cpu: Box<dyn Cpu> = Box::new(cpu);
+        Ok(Machine::new(cpu, bus))
+    };
+    let mut machine = match build() {
+        Ok(m) => m,
+        Err(e) => {
+            emit_error(
+                json,
+                "LoadError",
+                format!("ESP8266 boot: {e:#}"),
+                None,
+                EXIT_CONFIG_ERROR,
+            );
+            return ExitCode::from(EXIT_CONFIG_ERROR);
+        }
+    };
+    crate::log_ts::set_hz(machine.bus.cpu_hz);
+    machine.config.host_time_mode = args.time_mode;
+    machine.config.idle_fast_forward_enabled =
+        std::env::var("LABWIRED_IDLE_FAST_FORWARD").as_deref() != Ok("0");
+    if args.batched {
+        machine.set_peripheral_tick_interval(machine.bus.max_safe_tick_interval());
+    }
+    drive_system(
+        args,
+        machine,
+        specs,
+        args.max_steps.unwrap_or(u64::MAX),
+        json,
+    )
+}
+
+fn drive_system(
+    args: &RunArgs,
+    mut machine: Machine<Box<dyn Cpu>>,
+    specs: Vec<StimulusSpec>,
+    max_steps: u64,
+    json: bool,
+) -> ExitCode {
+    if let Err(errors) = validate_stimuli(&specs, &mut machine) {
+        let available = inventory(&mut machine);
         let message = errors
             .iter()
             .filter_map(|e| e["error"].as_str())
@@ -406,7 +480,7 @@ fn parse_all_stimuli(raw: &[String]) -> Result<Vec<StimulusSpec>, (usize, String
 /// anything. Returns all failures so one message can list them.
 fn validate_stimuli(
     specs: &[StimulusSpec],
-    bus: &mut SystemBus,
+    machine: &mut Machine<Box<dyn Cpu>>,
 ) -> Result<(), Vec<serde_json::Value>> {
     let mut errors = Vec::new();
     for (i, s) in specs.iter().enumerate() {
@@ -420,7 +494,7 @@ fn validate_stimuli(
             }));
             continue;
         };
-        match bus.resolve_input(target.component.as_deref(), &target.channel) {
+        match machine.resolve_input(target.component.as_deref(), &target.channel) {
             Ok(ch) => {
                 let value = s.value();
                 if !value.is_finite() || value < ch.min || value > ch.max {
@@ -454,8 +528,9 @@ fn validate_stimuli(
 
 /// The `{component, channel}` drive points the firmware's board exposes, for
 /// agent self-correction on validation failures.
-fn inventory(bus: &mut SystemBus) -> Vec<serde_json::Value> {
-    bus.list_inputs()
+fn inventory(machine: &mut Machine<Box<dyn Cpu>>) -> Vec<serde_json::Value> {
+    machine
+        .list_inputs()
         .into_iter()
         .map(|(component, ch)| {
             serde_json::json!({

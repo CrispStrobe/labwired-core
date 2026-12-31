@@ -4,7 +4,7 @@ name: Core Perf (simulator throughput)
 #
 # The gate measures host instructions retired per simulated CPU step, per
 # board, under callgrind — see scripts/perf/board_perf.py for why that metric
-# and not wall clock. Main pushes and nightly runs keep the full unchanged
+# and not wall clock. Main pushes and full manual runs keep the full unchanged
 # gate. Owned-repository PRs affecting the engine's hot paths, build settings
 # or perf inputs run the same gate before merge; docs-only PRs pay only the
 # cheap selection check. A main regression is tracked in a single issue, so a
@@ -16,13 +16,7 @@ name: Core Perf (simulator throughput)
 # changes, so a regression that sits unfixed for a week is one issue with one
 # body — not one comment per push to main. When the gate goes green the issue
 # is closed automatically, which is also the only thing that ever closed it.
-#
-# Scheduled runs are gated to this repository. GitHub attributes a cron run to
-# whoever last edited the schedule, so a fork with Actions enabled mails this
-# workflow's failures to a maintainer here, about a run they can neither see
-# nor stop. Pushes and manual dispatch are untouched — a fork still gets this
-# workflow on its own changes.
-#
+
 # PR selection uses the actual tested merge's first-parent diff, including
 # runtime deletions and renames. Source-admission or Git failures fail the
 # scope job instead of turning into a silent skip. `perf-verdict` is the
@@ -30,6 +24,7 @@ name: Core Perf (simulator throughput)
 # full run is skipped/fails. Make `perf-verdict` (not `board-throughput`) the
 # required check if this lane should block merges.
 on:
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   push:
     branches:
       - main
@@ -58,12 +53,11 @@ on:
   # The cheap scope job selects runtime/build/perf changes and preserves the
   # existing owned upstream-sync branch admission. Other PRs skip the build.
   pull_request:
-    types: [opened, synchronize, reopened, labeled, ready_for_review]
+    # Admission depends on the tested merge, never on labels. A label event
+    # would repeat the full matrix for the same source and compete for runners.
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
-  schedule:
-    # Nightly, after core-ci's 02:30 slot.
-    - cron: "45 3 * * *"
   workflow_dispatch:
     inputs:
       samd_profile_only:
@@ -76,8 +70,7 @@ on:
         default: ''
 
 concurrency:
-  # Unrelated labels must not cancel an existing measurement.
-  group: core-perf-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'perf' && '-other-label' || '' }}
+  group: core-perf-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -101,6 +94,12 @@ jobs:
           # PR event bases can precede the tested merge's first parent by
           # multiple commits; ancestry admission needs that complete history.
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
+          # Commit headers and a no-renames path diff need history and trees,
+          # but only the selector and its tests need checked-out file contents.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/perf/pr_hotpath_gate.py
+            /scripts/perf/test_pr_hotpath_gate.py
           persist-credentials: false
       - name: Test path and source-history admission
         run: python3 scripts/perf/test_pr_hotpath_gate.py
@@ -212,6 +211,7 @@ jobs:
           git checkout -- scripts/perf/rtf_baselines.json
 
       - name: Require real time on every chip
+        id: rtx
         run: |
           set -o pipefail
           python3 scripts/perf/board_rtx.py --min-rtx 1.0 \
@@ -225,6 +225,9 @@ jobs:
       # never hide whether the product actually meets real time.
       - name: Measure per-board throughput
         id: perf
+        # A failed real-time gate still fails this job. Collect independent
+        # instruction counts on the same build instead of needing a second run.
+        if: ${{ !cancelled() && (steps.rtx.outcome == 'success' || steps.rtx.outcome == 'failure') }}
         env:
           # Use the held producer's existing retention interface for the same
           # full required measurements; do not change measurement or gate logic.
@@ -234,6 +237,23 @@ jobs:
           python3 scripts/perf/board_perf.py --require-all \
             --status-json perf-status.json 2>&1 | tee -a perf-report.txt
 
+      - name: Retain measurement summaries and source identity
+        if: always() && hashFiles('perf-status.json', 'rtx-status.json') != ''
+        run: |
+          # Read raw parent headers even on a depth-one checkout.
+          git rev-parse HEAD > measured-source.txt
+          git cat-file commit HEAD | sed -n '/^$/q; /^tree /p; /^parent /p' >> measured-source.txt
+          sha256sum scripts/perf/{board_perf.py,board_rtx.py,board_rtf.py,baselines.json,rtf_baselines.json} >> measured-source.txt
+          for report in perf-status.json rtx-status.json; do
+            if test -f "$report"; then sha256sum "$report" >> measured-source.txt; fi
+          done
+          {
+            echo '### Measurement source and status hashes'
+            echo '```'
+            cat measured-source.txt
+            echo '```'
+            python3 scripts/perf/measurement_summary.py
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@v5
@@ -241,6 +261,7 @@ jobs:
           retention-days: 2
           name: board-throughput-report
           path: |
+            measured-source.txt
             perf-report.txt
             perf-status.json
             rtx-report.txt
@@ -412,8 +433,13 @@ jobs:
             echo "perf-scope did not succeed ($SCOPE_RESULT)" >&2
             exit 1
           fi
-          if [[ "$REQUIRED" == true && "$BOARD_RESULT" != success ]]; then
-            echo "required board-throughput did not succeed ($BOARD_RESULT)" >&2
+          case "$REQUIRED" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) echo "Invalid perf-scope output '$REQUIRED'" >&2; exit 1 ;;
+          esac
+          if [[ "$BOARD_RESULT" != "$expected" ]]; then
+            echo "Expected board-throughput=$expected, got '$BOARD_RESULT'" >&2
             exit 1
           fi
           echo "perf admission complete: required=$REQUIRED board=$BOARD_RESULT"

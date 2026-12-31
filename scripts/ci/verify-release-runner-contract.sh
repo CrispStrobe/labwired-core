@@ -11,7 +11,7 @@ workflow=.github/workflows/core-release.yml
 python_release_workflow=.github/workflows/core-python-release.yml
 native_archive_smoke=scripts/ci/release-artifact-smoke.py
 core_ci_workflow=.github/workflows/core-ci.yml
-backfill_workflow=.github/workflows/core-backfill-runner-image.yml
+core_nightly_workflow=.github/workflows/core-nightly.yml
 dockerfile=Dockerfile.ci
 action=.github/actions/labwired-test/action.yml
 renderer=.github/actions/labwired-test/render_report.py
@@ -86,7 +86,7 @@ require_file "$workflow"
 require_file "$python_release_workflow"
 require_file "$native_archive_smoke"
 require_file "$core_ci_workflow"
-require_file "$backfill_workflow"
+require_file "$core_nightly_workflow"
 require_file "$dockerfile"
 require_file "$action"
 require_file "$renderer"
@@ -117,9 +117,9 @@ core_integrity_block=$(awk '
   $0 == "  integrity:" { inside = 1; next }
   inside && $0 ~ /^  [[:alnum:]_-]+:$/ { exit }
   inside { print }
-' "$core_ci_workflow")
+' "$core_nightly_workflow")
 if [[ -z "$core_integrity_block" ]]; then
-  fail 'core-integrity job is present in Core CI'
+  fail 'core-integrity job is present in Core Nightly'
 fi
 # Docker runner smoke lives in a separate non-required job so PR integrity
 # stays lean (CI roast 2026-07-23). Still forbid registry publish from integrity.
@@ -131,9 +131,9 @@ ci_runner_image_block=$(awk '
   $0 == "  ci-runner-image:" { inside = 1; next }
   inside && $0 ~ /^  [[:alnum:]_-]+:$/ { exit }
   inside { print }
-' "$core_ci_workflow")
+' "$core_nightly_workflow")
 if [[ -z "$ci_runner_image_block" ]]; then
-  fail 'ci-runner-image job is present in Core CI'
+  fail 'ci-runner-image job is present in Core Nightly'
 fi
 require_block_literal "$ci_runner_image_block" 'docker build --pull' 'ci-runner-image builds the runner image from fresh base layers'
 require_block_literal "$ci_runner_image_block" '--file Dockerfile.ci' 'ci-runner-image uses the CI runner Dockerfile'
@@ -264,7 +264,7 @@ python_publish_block=$(awk '
   inside && $0 ~ /^  [[:alnum:]_-]+:$/ { exit }
   inside { print }
 ' "$python_release_workflow")
-require_block_literal "$python_publish_block" "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" 'Python SDK publication rejects manual dispatch, including a tag ref'
+require_block_literal "$python_publish_block" "if: github.repository == 'w1ne/labwired-core' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" 'Python SDK publication rejects manual dispatch, including a tag ref'
 require_block_literal "$python_publish_block" 'needs: [wheels, sdist, linux-arm64-smoke]' 'Python publication waits for the native ARM64 wheel smoke'
 python_arm64_smoke_block=$(awk '
   $0 == "  linux-arm64-smoke:" { inside = 1; next }
@@ -280,6 +280,26 @@ require_block_literal "$python_arm64_smoke_block" 'cd "$RUNNER_TEMP"' 'ARM64 whe
 require_block_literal "$python_arm64_smoke_block" 'assert platform.machine() == "aarch64"' 'ARM64 wheel smoke asserts native execution'
 require_block_literal "$python_arm64_smoke_block" 'with labwired.Sim(sys.argv[1], chip="ci-fixture-cortex-m3-uart1") as sim:' 'ARM64 wheel smoke boots the packaged simulator'
 require_block_literal "$python_arm64_smoke_block" 'assert sim.expect("OK", timeout="1ms").text == "OK"' 'ARM64 wheel smoke requires the firmware UART result'
+
+# A release tag that is not the workspace version (for example the GitHub
+# Action's own vX.Y.Z tag) must stop before the cross-platform wheel matrix,
+# not in the publish job after every wheel has been built.
+python_release_job_block() {
+  awk -v job="$1" '
+    $0 == "  " job ":" { inside = 1; next }
+    inside && $0 ~ /^  [[:alnum:]_-]+:$/ { exit }
+    inside { print }
+  ' "$python_release_workflow"
+}
+python_verify_tag_block=$(python_release_job_block verify-tag)
+if [[ -z "$python_verify_tag_block" ]]; then
+  fail 'Python release declares the verify-tag job'
+fi
+require_block_literal "$python_verify_tag_block" '/^\[workspace\.package\]$/ { package_section = 1; next }' 'Python release tag gate reads the workspace version from Cargo.toml'
+require_block_literal "$python_verify_tag_block" '[[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]' 'Python release tag gate fires only for a tag that disagrees with the workspace version'
+require_block_absent_literal "$python_verify_tag_block" 'needs:' 'Python release tag gate runs first, without waiting for another job'
+require_block_literal "$(python_release_job_block wheels)" '    needs: verify-tag' 'Python wheel matrix waits for the release tag gate'
+require_block_literal "$(python_release_job_block sdist)" '    needs: verify-tag' 'Python sdist build waits for the release tag gate'
 
 # macOS 14 GitHub Actions runners retired on 2026-11-02. A queued release
 # matrix leg using that label is rejected before any build step starts.
@@ -397,7 +417,7 @@ if [[ -f "$dockerignore" ]]; then
   done
 fi
 
-require_literal "$action" 'default: "v0.26.0"' 'core action defaults to the supported public release'
+require_literal "$action" 'default: "v0.28.0"' 'core action defaults to the supported public release'
 action_inputs=$(awk '
   /^inputs:$/ { inside = 1; next }
   inside && /^[^[:space:]]/ { exit }
@@ -508,23 +528,6 @@ fi
 require_literal "$environment_smoke_manifest" 'id: alpha' 'release smoke environment includes alpha'
 require_literal "$environment_smoke_manifest" 'id: beta' 'release smoke environment includes beta'
 
-require_literal "$backfill_workflow" 'workflow_dispatch:' 'runner backfill workflow requires explicit manual dispatch'
-require_literal "$backfill_workflow" 'required: true' 'runner backfill requires an explicit release version'
-require_literal "$backfill_workflow" 'type: string' 'runner backfill version is a string input'
-require_literal "$backfill_workflow" '[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]' 'runner backfill validates a semver release tag'
-require_literal "$backfill_workflow" 'ref: ${{ inputs.version }}' 'runner backfill checks out the exact released source tag'
-require_literal "$backfill_workflow" 'path: source' 'runner backfill keeps released source in a dedicated directory'
-require_literal "$backfill_workflow" 'path: release-tools' 'runner backfill keeps current release tooling in a dedicated directory'
-require_literal "$backfill_workflow" 'context: ./source' 'runner backfill builds the exact released source context'
-require_literal "$backfill_workflow" 'file: ./release-tools/Dockerfile.ci' 'runner backfill uses current CI runner packaging instructions'
-require_literal "$backfill_workflow" 'ghcr.io/w1ne/labwired:${{ inputs.version }}' 'runner backfill publishes the requested immutable image tag'
-require_absent_literal "$backfill_workflow" 'ghcr.io/w1ne/labwired:latest' 'runner backfill never overwrites the moving latest tag'
-require_literal "$backfill_workflow" 'docker logout ghcr.io || true' 'runner backfill verifies a public anonymous pull'
-require_literal "$backfill_workflow" 'docker pull "ghcr.io/w1ne/labwired:${{ inputs.version }}"' 'runner backfill pulls the immutable tag after publication'
-require_literal "$backfill_workflow" '--user "$(id -u):$(id -g)"' 'runner backfill preserves host ownership for bind-mounted artifacts'
-require_literal "$backfill_workflow" 'examples/ci/dummy-max-steps.yaml' 'runner backfill uses the deterministic CI smoke script'
-require_literal RELEASE_PROCESS.md 'core-backfill-runner-image.yml' 'release process documents the one-time runner image backfill workflow'
-require_literal RELEASE_PROCESS.md 'v0.18.0' 'release process documents the initial v0.18.0 runner image backfill'
 
 safe_action_sha=64ed5d9723e2d9f5f4a851a81a3468025671d94e
 safe_action_version=v0.23.0
@@ -647,9 +650,16 @@ require_literal docs/configuration_reference.md 'including `{}` and `null`' 'con
 require_literal docs/configuration_reference.md 'stop_when_assertions_pass' 'configuration reference documents world assertion completion'
 require_literal examples/egress-demo/README.md 'config` is a closed mapping' 'egress example documents its closed config mapping'
 require_literal examples/egress-demo/README.md 'positive integer' 'egress example documents buffer_max type validation'
-require_literal Cargo.toml 'version = "0.26.0"' 'workspace metadata uses the current release version'
-require_literal CHANGELOG.md '## [0.26.0] - 2026-11-15' 'changelog records the current release version'
-require_literal README.md 'LABWIRED_VERSION=v0.26.0' 'public README pins the current release version'
+# The public CLI pin is intentionally unchanged during release-candidate
+# preparation. Validate the workspace semver and candidate notes separately.
+if ! python3 -B scripts/ci/test_release_workspace_version.py; then
+  fail 'release workspace version contract controls pass'
+fi
+if ! python3 -B scripts/ci/check-release-workspace-version.py "$documented_cli_version"; then
+  fail 'workspace version is current or a newer candidate with tracked release notes'
+fi
+require_literal CHANGELOG.md '## [0.28.0] - 2026-12-26' 'changelog records the current release version'
+require_literal README.md 'LABWIRED_VERSION=v0.28.0' 'public README pins the current release version'
 require_absent_literal README.md 'LABWIRED_VERSION=v0.20.0' 'public README does not retain the superseded release version'
 
 if (( failures > 0 )); then

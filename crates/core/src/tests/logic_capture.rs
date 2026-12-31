@@ -424,6 +424,31 @@ mod logic_capture_tests {
         assert_eq!(second.dropped, 0, "acknowledged edges must not overflow");
     }
 
+    /// Edges held back for a transfer still on the wire never cost the reader
+    /// one, and a long hold gives way before the ring fills.
+    #[test]
+    fn withheld_edges_are_never_lost() {
+        let mut cap = LogicCapture::new();
+        cap.install(&[Some(LogicSource::pad(0, 0))], &[Some(false)], &[false]);
+        let held = LOGIC_RING_CAPACITY as u64 / 4;
+        let mut cycle = 0;
+        let mut run = |cap: &mut LogicCapture, edges: u64| {
+            for _ in 0..edges {
+                cycle += 1;
+                cap.sample(cycle, |_| Some(cycle % 2 == 1));
+            }
+        };
+        run(&mut cap, held);
+        assert!(cap.read_edges_before(0, 1).edges.is_empty(), "held back");
+        run(&mut cap, LOGIC_RING_CAPACITY as u64);
+        let batch = cap.read_edges_before(0, 1);
+        assert_eq!(batch.dropped, 0);
+        assert_eq!(batch.edges.len() as u64, held + LOGIC_RING_CAPACITY as u64);
+        run(&mut cap, held);
+        let next = cap.read_edges(batch.cursor);
+        assert_eq!((next.edges.len() as u64, next.dropped), (held, 0));
+    }
+
     /// A pad that reads back as unknown (`None`) records no edges for that
     /// channel, even across many samples.
     #[test]
@@ -602,5 +627,55 @@ mod logic_capture_tests {
         for k in ["pin", "mode", "func", "output", "input", "pad", "drive"] {
             assert!(v.get(k).is_some(), "missing key {k}: {v}");
         }
+    }
+
+    /// #4603: a fast line (bus clock) must not evict a slow line's (50 Hz servo
+    /// PWM) history over a multi-second run. Draining into the per-channel-fair
+    /// accumulator keeps every slow edge, bounds the fast channel to its own
+    /// budget, and keeps `dropped` equal to the per-channel losses.
+    #[test]
+    fn accumulator_keeps_slow_channel_when_fast_channel_floods_ring() {
+        use crate::logic_capture::LogicEdgeAccumulator;
+        let mut cap = LogicCapture::new();
+        cap.install(
+            &[Some(LogicSource::pad(0, 0)), Some(LogicSource::pad(0, 1))],
+            &[Some(false), Some(false)],
+            &[false, false],
+        );
+        let per_channel = 1000usize;
+        let mut acc = LogicEdgeAccumulator::new(per_channel);
+        let samples = 3 * LOGIC_RING_CAPACITY;
+        let mut slow = false;
+        let mut slow_edges = 0u64;
+        for i in 0..samples {
+            let fast = i % 2 == 0;
+            if i % 1000 == 0 {
+                slow = !slow;
+                slow_edges += 1;
+            }
+            let s = slow;
+            cap.sample(i as u64 + 1, |src| match src {
+                LogicSource::Pad { pin: 0, .. } => Some(fast),
+                _ => Some(s),
+            });
+            if cap.retained_edges() >= LOGIC_RING_CAPACITY / 2 {
+                let b = cap.read_edges(acc.cursor());
+                acc.absorb(b);
+            }
+        }
+        let b = cap.read_edges(acc.cursor());
+        acc.absorb(b);
+        let counts = cap.channel_edge_counts().to_vec();
+        let out = acc.finish();
+        let slow_kept = out.edges.iter().filter(|e| e.ch == 1).count() as u64;
+        let fast_kept = out.edges.iter().filter(|e| e.ch == 0).count() as u64;
+        assert_eq!(counts[1], slow_edges);
+        assert_eq!(slow_kept, slow_edges, "slow channel loses nothing");
+        assert_eq!(fast_kept, per_channel as u64, "fast channel bounded");
+        assert_eq!(out.dropped, counts[0] - fast_kept, "loss is conserved");
+        assert!(out
+            .edges
+            .windows(2)
+            .all(|w| (w[0].cycle, w[0].ch) <= (w[1].cycle, w[1].ch)));
     }
 }

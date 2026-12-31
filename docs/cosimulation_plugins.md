@@ -10,8 +10,21 @@ sources, and switches. The built-in `adapter: analog` is a limited deterministic
 subset: it does not import vendor SPICE device libraries or perform AC/DC
 sweeps. For nonlinear or vendor transient models, use `adapter: ngspice`, which
 has native and browser callback hosts described below. The browser host requires
-the caller to provide the netlist and ngspice-WASM callback. A passing model test
-does not certify the physical board.
+the caller to provide the netlist and ngspice-WASM callback. An `adapter: analog`
+model with `config.solver: ngspice` runs on the same hosts: the engine translates
+it to an `adapter: ngspice` model and deck. In the browser, the page calls the
+wasm export `analog_ngspice_decks(system_yaml)`, which returns
+`{"system_yaml", "netlists"}` with the translated entries and decks keyed by
+model path, and feeds them to its ngspice exchange. A browser deck stops after
+1,000,000 output steps (`step_ns / substeps` each, 0.1 s at the default 1 us
+step and 10 substeps); a longer run fails with the host's "stopped at" error.
+The native deck runs to 1000 s. Without a callback the browser refuses
+`solver: ngspice`. Runtime snapshots are refused for these models, as for
+`adapter: ngspice`. A `thermistors` or `photoresistors` entry becomes a
+behavioural `B` source with the same curve, and its `min`/`max` become
+`config.input_ranges`, so a value outside them stops the run on either solver.
+A passing model test does not certify the
+physical board.
 
 The first supported manifest shape is:
 
@@ -205,7 +218,8 @@ adapter loaded such a source:
 - `origin: file`: an `adapter: ngspice` netlist named by `model:` and read by
   the native host. `path` is the manifest's declared path.
 - `origin: inline`: an `adapter: analog` `netlist_text`. The digest names the
-  exact text the solver parsed.
+  exact text the solver parsed. With `solver: ngspice`, on either host, it names
+  the translated deck that ngspice received.
 - A model with no external source reports no pin. The browser ngspice host also
   reports none: the page supplies the netlist text, not the runtime, so the
   runtime does not claim a digest it did not compute.
@@ -530,6 +544,15 @@ internal junction voltage with the same device law as the solver. It includes
 Diode observations add no MNA branch unknown and do not make a diode a valid
 `F`/`H` control branch. Unknown or unsupported probes fail at construction.
 
+CPU-free Flex uses this same adapter and probe parser with an inline
+`netlist_text` and explicit `input_sampling: previous_boundary`. Its optional
+`config.trace` accepts at most 16 distinct, nonempty, trimmed expression
+strings. They add read-only oscilloscope channels, named
+`<model id>.<expression>`, to the existing analog trace and series APIs. They
+do not add routed outputs or firmware ports. The adapter rejects unknown
+nodes and unsupported current targets before the run starts. Flex keeps the
+default trace buffer depth; `trace_samples` is not an admitted Flex key.
+
 ### Netlist subset
 
 | Element | Line |
@@ -579,12 +602,15 @@ parameters have no temperature dependence. Signal- or load-dependent supply
 current is not modeled. The hand-calculated macro tests are in
 `crates/core/tests/analog/analog_macros.rs`.
 
-`.options`, `.tran`, `.op`, `.print`, `.plot`, `.save`, `.probe`, `.width`,
-`.temp`, `.nodeset`, `.title` and a whole `.control` … `.endc` block are
-accepted and ignored, so one deck can be handed to this engine and to ngspice
-unchanged. This engine takes its run length, step and outputs from the
-manifest. Any other directive is still a hard error naming the ngspice adapter,
-so a typo cannot quietly drop an element line.
+`.tran`, `.op`, `.print`, `.plot`, `.save`, `.probe`, `.width`, `.nodeset`,
+`.title`, and non-temperature `.options` settings are accepted and ignored by
+the in-core adapter; run length, step and outputs come from the manifest.
+`.temp`, `.options temp=...` / `tnom=...`, and `.control` … `.endc` are rejected:
+the adapter runs at a fixed temperature and cannot execute ngspice scripts. For
+a deck shared with ngspice, keep those directives in the ngspice copy and remove
+them from the `adapter: analog` copy. Other unsupported directives are hard
+errors that point to the ngspice adapter, so a typo cannot quietly drop an
+element line.
 
 ### Independent sources
 
@@ -595,6 +621,10 @@ so a typo cannot quietly drop an element line.
 | `[dc] <value>` | a constant |
 | `SIN(vo va freq [td [theta]])` | `vo + va·exp(−(t−td)·theta)·sin(2π·freq·(t−td))` after `td`, `vo` before |
 | `PULSE(v1 v2 [td [tr [tf [pw [per]]]]])` | a trapezoidal pulse train |
+| `EXP(v1 v2 td1 tau1 td2 tau2)` | `v1` until `td1`, then `v1 + (v2−v1)·(1−exp(−(t−td1)/tau1))`; from `td2` add `(v1−v2)·(1−exp(−(t−td2)/tau2))`. All six values are required: the SPICE defaults depend on the `.tran` step, which this engine does not read |
+| `PWL(t1 v1 [t2 v2 ...]) [r=<time>] [td=<shift>]` | Straight lines between points. Times must not decrease. A time given twice is a step: the source has the earlier value at that time and the later value after it. The source holds the first value before the first point and the last value after the last point. For voltage sources, `td=` shifts the table in seconds and `r=` repeats the span from the named point to the last point. When the span ends on another value than it starts from, each repeat is a step, and the source has the value of the end of the span at the repeat time. Use a point before the last one or `r=-1` to disable repetition. Options can appear inside the parentheses. |
+| `SFFM(vo va fc mdi fm [td [phasem [phasec]]])` | With `τ = t - td`: 0 at `τ <= 0`, then `vo + va·sin(2π·fc·τ + phasec + mdi·sin(2π·fm·τ + phasem))`, phases in degrees. This is the ngspice-46 and later order, which the browser (ngspice-47) runs; ngspice-43 to 45 swap `fc` and `fm` (native CI runs ngspice-45, so the differential gives it the swapped deck). The first five values are required, and `0 <= mdi <= fc/fm`. The source starts at 0 V, so the operating point does not see `vo`; a `td > 0` is a corner, as for a delayed `SIN` |
+| `AM(vo vmo vma fm fc [td [phasem [phasec]]])` | With `τ = t - td`: 0 at `τ <= 0`, then `vo + (vmo + vma·sin(2π·fm·τ + phasem))·sin(2π·fc·τ + phasec)`, phases in degrees. This is the ngspice-43 and later order and formula; ngspice-42 and earlier read `AM(va vo mf fc td)` with a different formula. The first five values are required, and both frequencies must be positive. The source starts at 0 V and treats `td` as for `SFFM` |
 
 Sources are evaluated at the END of each internal step, which is the point the
 companion models are written about, and is what SPICE does. The operating point
@@ -618,9 +648,8 @@ input at a different element.
 ```
 
 The parentheses are optional, parameters may be separated by spaces or commas,
-and a card may be written after the elements that use it. A parameter omitted
-from a card takes **ngspice's** default, so a deck written out in full means the
-same thing to both engines.
+and a card may be written after the elements that use it. For model behavior
+supported by both engines, an omitted parameter takes **ngspice's** default.
 
 This engine models diode recombination current from `ISR`/`NR` when `ISR` is
 supplied, diode depletion capacitance from `CJO`/`VJ`/`M`/`FC`,
@@ -638,11 +667,15 @@ Ward–Dutton drain/source partitioning and a charge-conserving terminal Jacobia
 It requires `TOX`. Without `TOX`, only explicit overlap and bulk-junction
 capacitances are present. `CHARGEMOD=WARD_DUTTON` is an in-core extension and
 is not a portable ngspice model-card parameter.
-Other device capacitances, temperature coefficients and terminal resistances
-outside the supported parameters below are accepted and ignored. BJT `RB`/`RC`/`RE`
-are modeled as series resistors, while `RBM`/`IRB` make `RB` fall with base
-current; JFET terminal resistances `RD`/`RS` and MOSFET terminal resistances `RD`/`RS` or
-`RSH` times the per-instance `NRD`/`NRS` are modeled as series resistors. An
+For a model used by a device, any model parameter not modeled here is recorded
+by the netlist parser and causes `adapter: analog` to refuse the run with the
+model, parameter and source line. This prevents the adapter from silently
+running an incomplete vendor card; use the ngspice adapter for such models. The
+lower-level `parse_netlist` plus `Solver` API does not apply the adapter guard,
+so callers using it directly should inspect `Circuit::ignored_model_parameters`.
+BJT `RB`/`RC`/`RE` are modeled as series resistors; `RBM`/`IRB` make `RB` fall
+with base current. JFET `RD`/`RS` and MOSFET `RD`/`RS` or `RSH` times the
+per-instance `NRD`/`NRS` are modeled as series resistors. An
 explicitly supplied direct MOSFET `RD` or `RS` takes precedence for that
 terminal, including an explicit zero that disables its sheet-resistance path.
 `NRD` and `NRS` default to one square and may be set to zero to disable the
@@ -912,7 +945,7 @@ frames.
 (`labwired_core::cosim::ngspice::NgspiceModelSpec`; `labwired validate`
 reports the same issues), then starts the libngspice host from
 `tools/cosim/labwired_ngspice.py` (embedded in `labwired-core`, run as
-`python3 -I -c ... --bridge-spec <json>`) over the `external_process` JSONL
+`python3 -I -c ... --bridge-spec -`) over the `external_process` JSONL
 transport: one process per model, a 20 s bound per exchange, and the process
 group is killed on failure. A host failure is one `{"error": "..."}` frame;
 the transport reports it and the adapter is terminally failed. Requirements:
@@ -934,9 +967,10 @@ Confinement of the native host:
   checked and could carry a control block or read any file). The check is
   case-insensitive, after leading whitespace. Put device models in the
   netlist itself. The browser host has no host file system to include from.
-- Core sends the validated netlist text in the `--bridge-spec` JSON
-  (`"netlist"`); the host does not read the path again, repeats the directive
-  check, and does not change its working directory.
+- Core sends the model specification, including the validated `"netlist"`
+  text, as the first JSON line on stdin before the boundary requests. This
+  supports decks up to the manifest limit of 256 KiB independently of OS
+  argument-size limits. The host repeats the directive check on those bytes.
 - Python runs isolated (`-I`): the working directory, `PYTHONPATH` and the
   user site directory add no module to the host, so a `json.py` or `ctypes/`
   beside the manifest cannot replace the standard library.
@@ -951,9 +985,14 @@ for `board.gpio_in`). The runner's `(time_ns = 0, dt_ns = 0)` initialization
 step (Flex primes its outputs with it) is answered natively by starting the
 netlist's own `.tran` with the initial inputs and reporting its first stored
 point, so the next boundary continues from the reported state. Without `uic`
-that point is the t = 0 operating point; with `uic` ngspice stores no t = 0
-point and the first point is its first internal step (10 ns for `.tran 1u`),
-which must fall before the first boundary or the step fails. A separate DC
+that point is the t = 0 operating point, and the host also takes the first
+internal step (`tstep / 100`) with the initial inputs: a transient stopped at
+t = 0 solves the operating point again on `resume`, with the next boundary's
+inputs. With `uic` ngspice stores no t = 0 point and the first point is its
+first internal step (10 ns for `.tran 1u`). The transient must stop before
+the first boundary or the step fails. A machine session sends no priming
+step; an `adapter: analog` model on ngspice sends its own, with no inputs, so
+either host starts from the netlist's DC values as in-core does. A separate DC
 `op` is not used: under `uic` it reported 3.3 V for an RC whose transient
 starts at 0 V. The browser's history/sample budgets are
 browser memory guards and are not applied natively.

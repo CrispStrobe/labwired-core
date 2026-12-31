@@ -271,26 +271,19 @@ fn s3_declared_uart_names_deliver_rx_to_the_matching_hardware_instance() {
 #[test]
 fn s3_descriptor_bus_accepts_native_uart_names_for_rx() {
     let mut bus = bus_for("esp32s3.yaml", "name: t\nchip: ../chips/esp32s3.yaml\n");
-    // The descriptor currently declares only uart0, through the generic UART
-    // model. This test checks name routing; the ROM-bus test above checks the
-    // actual S3 FIFO and interrupt behavior.
+    use labwired_core::Bus;
+
+    // The descriptor uses the native ESP UART under the declared name.
     assert!(bus.find_peripheral_index_by_name("uart0_s3").is_none());
     assert!(bus.find_peripheral_index_by_name("uart0").is_some());
     let declared_rx = bus.attach_uart_rx_source_named("uart0").unwrap();
     let native_rx = bus.attach_uart_rx_source_named("uart0_s3").unwrap();
     assert!(Arc::ptr_eq(&declared_rx, &native_rx));
     assert_eq!(bus.deliver_uart_rx_named("uart0_s3", b"RX"), Ok(2));
-    assert!(declared_rx.lock().unwrap().is_empty(), "receiver disabled");
-    service_generic_uart_receiver(&mut bus, "uart0");
-    assert_eq!(
-        declared_rx
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        b"RX"
-    );
+    let index = bus.find_peripheral_index_by_name("uart0").unwrap();
+    let base = bus.peripherals[index].base;
+    assert_eq!(bus.read_u32(base).unwrap(), u32::from(b'R'));
+    assert_eq!(bus.read_u32(base).unwrap(), u32::from(b'X'));
     assert!(bus.deliver_uart_rx_named("uart1_s3", b"X").is_err());
 }
 
@@ -313,7 +306,9 @@ fn an_exact_uart_name_wins_over_the_alias() {
 
     let mut bus = SystemBus::new();
     for (name, base) in [("uart0_s3", 0x4000_0000), ("uart0", 0x4000_1000)] {
-        bus.add_peripheral(name, base, 0x100, None, Box::new(Uart::new()));
+        // The helper below enables the STM32F1 receiver before ticking it.
+        let uart = Uart::new();
+        bus.add_peripheral(name, base, 0x100, None, Box::new(uart));
     }
     let declared = bus.attach_uart_rx_source_named("uart0").unwrap();
     let native = bus.attach_uart_rx_source_named("uart0_s3").unwrap();
@@ -339,5 +334,108 @@ fn an_exact_uart_name_wins_over_the_alias() {
     assert_eq!(
         declared.lock().unwrap().iter().copied().collect::<Vec<_>>(),
         b"D"
+    );
+}
+
+/// One console rule for the single-chip run and for world nodes
+/// (`SystemBus::attach_run_console`). For the same `debug_uart: uart0` on a
+/// chip with a USB-Serial-JTAG block, the ELF path also mirrors Arduino
+/// USB-CDC `Serial`, and the ELF-less rom-boot path stays UART-only. Counted
+/// by who holds the sink: the test, plus each console that captures into it.
+#[test]
+fn the_run_console_rule_differs_by_boot_path_as_the_single_chip_run_does() {
+    use labwired_core::console::ConsoleBootPath;
+    use labwired_core::peripherals::esp32s3::usb_serial_jtag::UsbSerialJtag;
+    use labwired_core::peripherals::uart::Uart;
+
+    let holders = |path: ConsoleBootPath| {
+        let mut bus = SystemBus::new();
+        bus.add_peripheral("uart0", 0x6000_0000, 0x100, None, Box::new(Uart::new()));
+        bus.add_peripheral(
+            "usb_serial_jtag",
+            0x6004_3000,
+            0x100,
+            None,
+            Box::new(UsbSerialJtag::new_esp32c3()),
+        );
+        let s = sink();
+        let notes =
+            bus.attach_run_console(&HostConsole::Uart("uart0".into()), path, s.clone(), false);
+        assert!(notes.is_empty(), "{notes:?}");
+        Arc::strong_count(&s) - 1
+    };
+    assert_eq!(
+        holders(ConsoleBootPath::Elf),
+        2,
+        "ELF: UART0 + USB-CDC Serial"
+    );
+    assert_eq!(holders(ConsoleBootPath::RomBoot), 1, "rom boot: UART0 only");
+}
+
+/// The undeclared ESP console merges UART0 and USB-Serial-JTAG. A UART0 that
+/// hosts an inter-chip link must stay out of that merge: its protocol octets
+/// are not console text, and the merge's dedup could swallow matching USB
+/// console bytes. Same guard as the named-console path.
+#[test]
+fn the_esp_console_merge_skips_a_linked_uart0() {
+    use labwired_core::console::ConsoleBootPath;
+    use labwired_core::peripherals::esp32s3::usb_serial_jtag::UsbSerialJtag;
+    use labwired_core::peripherals::esp_uart::EspUart;
+    use labwired_core::peripherals::uart::UartStreamDevice;
+
+    struct Wire;
+    impl UartStreamDevice for Wire {
+        fn poll(&mut self, _elapsed_us: u32) -> Option<u8> {
+            None
+        }
+        fn carries_protocol_octets(&self) -> bool {
+            true
+        }
+    }
+
+    // A bus after an undeclared ELF-path console attach.
+    let holders = |linked: bool| {
+        let mut bus = SystemBus::new();
+        bus.add_peripheral(
+            "uart0",
+            0x6000_0000,
+            0x100,
+            None,
+            Box::new(EspUart::new(false, 21)),
+        );
+        bus.add_peripheral(
+            "usb_serial_jtag",
+            0x6004_3000,
+            0x100,
+            None,
+            Box::new(UsbSerialJtag::new_esp32c3()),
+        );
+        if linked {
+            bus.attach_uart_stream_by_id("uart0", Box::new(Wire))
+                .unwrap();
+        }
+        let s = sink();
+        bus.attach_run_console(
+            &HostConsole::Undeclared,
+            ConsoleBootPath::Elf,
+            s.clone(),
+            false,
+        );
+        (bus, s)
+    };
+
+    // Control: with no link, UART0 and USB-Serial-JTAG merge.
+    let (mut bus, _) = holders(false);
+    assert!(
+        bus.attach_merged_esp_console(sink()),
+        "unlinked UART0 merges"
+    );
+
+    // Linked: the merge is refused before either block is touched, so the
+    // run console falls back to USB-Serial-JTAG alone.
+    let (mut bus, _) = holders(true);
+    assert!(
+        !bus.attach_merged_esp_console(sink()),
+        "a linked UART0 must not merge"
     );
 }

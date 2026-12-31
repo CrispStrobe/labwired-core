@@ -488,3 +488,46 @@ fn without_a_console_the_port_is_never_opened() {
     assert_eq!(p.host_log().address, Some(5));
     assert!(!drv.dtr, "no terminal: DTR stays low");
 }
+
+#[test]
+fn stm32_setup_completion_waits_for_status_and_routes_irq_67() {
+    let mut p = Esp32s3UsbOtg::stm32_fs(67, vec![]);
+    wr(&mut p, GAHBCFG, 1);
+    wr(&mut p, GINTMSK, GINTSTS_OEPINT);
+    wr(&mut p, DAINTMSK, 1 << 16);
+    wr(&mut p, DOEPMSK, DOEPINT_STUP);
+    wr(&mut p, DIEP_BASE, EPCTL_STALL);
+    p.deliver_setup(&Setup::get_descriptor(1, 0, 0, 18));
+    assert!(!p.ep0_stalled());
+    assert_eq!(rd(&p, GRXSTSP) >> 17, PKTSTS_SETUP_RX);
+    assert_eq!(rd(&p, FIFO_BASE), 0x01000680);
+    assert_eq!(rd(&p, FIFO_BASE), 18 << 16);
+    assert_eq!(p.tick_result().explicit_irqs, None);
+    assert_eq!(rd(&p, GRXSTSP) >> 17, PKTSTS_SETUP_DONE);
+    assert_eq!(p.tick_result().explicit_irqs, Some(vec![67]));
+    wr(&mut p, DOEP_BASE + 8, DOEPINT_STUP);
+    assert_eq!(p.tick_result().explicit_irqs, None);
+}
+
+#[test]
+fn live_request_finishes_once_on_timeout_or_disconnect() {
+    let mut p = dev();
+    wr(&mut p, GAHBCFG, GAHBCFG_GINTMSK);
+    wr(&mut p, DCTL, 0);
+    p.phase = Phase::Done;
+    p.script.clear();
+    let read = HostStep::In { ep: 1, max: 64 };
+    assert_eq!(
+        p.submit_transfer(HostStep::In { ep: 15, max: 1 }),
+        Err(TransferError::Invalid)
+    );
+    p.submit_transfer(read.clone()).unwrap();
+    assert_eq!(p.submit_transfer(read.clone()), Err(TransferError::Busy));
+    p.tick_elapsed(p.us(HOST_TIMEOUT_US + 1));
+    assert_eq!(p.poll_transfer(), Some(Err(TransferError::Timeout)));
+    assert_eq!(p.poll_transfer(), None);
+    p.submit_transfer(read).unwrap();
+    wr(&mut p, DCTL, DCTL_SDIS);
+    assert_eq!(p.poll_transfer(), Some(Err(TransferError::Disconnected)));
+    assert!(!p.host_ready());
+}

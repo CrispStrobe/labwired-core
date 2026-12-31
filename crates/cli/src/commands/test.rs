@@ -260,22 +260,26 @@ fn esp32s3_rom_boot_flash_size(system: &labwired_config::ResolvedSystem) -> u32 
 }
 
 /// ROM boot has the same hardware whether an ELF is present for symbols or not.
+fn try_esp32s3_rom_boot_opts(
+    system: Option<&labwired_config::ResolvedSystem>,
+) -> anyhow::Result<labwired_core::system::xtensa::Esp32s3Opts> {
+    use labwired_core::system::xtensa::Esp32s3Opts;
+    let mut opts = Esp32s3Opts {
+        real_reset_boot: true,
+        ..Esp32s3Opts::default()
+    };
+    if let Some(system) = system {
+        opts.flash_size = esp32s3_rom_boot_flash_size(system);
+        opts = opts.try_with_system(system.chip().ok().as_ref(), &system.manifest)?;
+    }
+    Ok(opts)
+}
+
+#[cfg(test)]
 fn esp32s3_rom_boot_opts(
     system: Option<&labwired_config::ResolvedSystem>,
 ) -> labwired_core::system::xtensa::Esp32s3Opts {
-    use labwired_core::system::xtensa::Esp32s3Opts;
-    let defaults = Esp32s3Opts::default();
-    Esp32s3Opts {
-        real_reset_boot: true,
-        flash_size: system
-            .map(esp32s3_rom_boot_flash_size)
-            .unwrap_or(defaults.flash_size),
-        ..system
-            .and_then(|system| system.chip().ok())
-            .as_ref()
-            .map(Esp32s3Opts::for_chip)
-            .unwrap_or(defaults)
-    }
+    try_esp32s3_rom_boot_opts(system).expect("valid ESP32-S3 ROM boot opts")
 }
 
 /// Keep APP_CPU held at its real reset vector until firmware releases it through
@@ -344,8 +348,15 @@ fn run_s3_rom_boot_no_elf(
     let metrics = std::sync::Arc::new(labwired_core::metrics::PerformanceMetrics::new());
 
     let mut bus = labwired_core::bus::SystemBus::new();
-    let opts = esp32s3_rom_boot_opts(Some(system));
+    let opts = match try_esp32s3_rom_boot_opts(Some(system)) {
+        Ok(opts) => opts,
+        Err(e) => return fail(format!("Invalid ESP32-S3 configuration: {e:#}")),
+    };
     let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+    if let Ok(chip) = system.chip() {
+        bus.attach_chip_io_levels(&chip);
+        bus.attach_chip_analog_pins(&chip);
+    }
     // Wire matrix kits (INA219, OLED, …) the same way the ELF arm does.
     if let Err(e) =
         labwired_core::system::xtensa::attach_esp32_external_devices(&mut bus, &manifest)
@@ -391,8 +402,30 @@ fn run_s3_rom_boot_no_elf(
     if itm_enabled {
         machine.bus.attach_itm_output(Some(itm_tx.clone()), false);
     }
-    // No ELF: empty firmware bytes degrade symbol/hash diagnostics gracefully; a
-    // placeholder path is recorded as config.firmware in result.json.
+    // No ELF: keep symbolization bytes empty, but bind result provenance to the exact
+    // flash image the S3 machine consumes. Read it before execution and fail closed if
+    // the configured image cannot be read.
+    let flash_path = match std::env::var("LABWIRED_ESP32S3_FLASH") {
+        Ok(path) => std::path::PathBuf::from(path),
+        Err(_) => {
+            return fail("ELF-less ESP32-S3 rom-boot needs LABWIRED_ESP32S3_FLASH".to_string())
+        }
+    };
+    let flash_bytes = match std::fs::read(&flash_path) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        Ok(_) => {
+            return fail(format!(
+                "ESP32-S3 flash image is empty: {}",
+                flash_path.display()
+            ))
+        }
+        Err(e) => {
+            return fail(format!(
+                "cannot read ESP32-S3 flash image {}: {e}",
+                flash_path.display()
+            ))
+        }
+    };
     let placeholder = std::path::PathBuf::from("<flash-image>");
     let exit_code = execute_test_loop(&mut TestExecutionContext {
         args,
@@ -400,6 +433,7 @@ fn run_s3_rom_boot_no_elf(
         resolved_limits,
         assertions,
         firmware_bytes: &[],
+        provenance_firmware_bytes: &flash_bytes,
         uart_tx: &uart_tx,
         rtt_tx: &rtt_tx,
         itm_tx: &itm_tx,
@@ -552,21 +586,7 @@ fn run_c3_rom_boot_no_elf(
     let rtt_tx = Arc::new(Mutex::new(Vec::new()));
     let itm_enabled = itm_capture_enabled(itm_flag, assertions);
     let itm_tx = Arc::new(Mutex::new(Vec::<u8>::new()));
-    match &console {
-        labwired_core::console::HostConsole::UsbSerialJtag => {}
-        labwired_core::console::HostConsole::Uart(name) => {
-            if !bus.attach_uart_tx_sink_named(name, uart_tx.clone(), !args.no_uart_stdout) {
-                warn!(
-                    "debug_uart '{}' did not resolve to a UART peripheral; falling back to all UARTs",
-                    name
-                );
-                bus.attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
-            }
-        }
-        labwired_core::console::HostConsole::Undeclared => {
-            bus.attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
-        }
-    }
+    // The console itself is attached once the rom-boot machine exists (below).
     bus.attach_iolink_master_log_sink(uart_tx.clone());
 
     // Resume from a captured app-entry snapshot when requested (the cache-hit
@@ -676,26 +696,16 @@ fn run_c3_rom_boot_no_elf(
     // one heard stream on purpose (undeclared = UART0 heard, CDC unheard).
     // An explicit UART `debug_uart` stays UART-only so a bridge-chip board
     // does not mix CDC into the assertion buffer.
-    let merged = matches!(console, labwired_core::console::HostConsole::Undeclared)
-        && machine.bus.attach_merged_esp_console(uart_tx.clone());
-    let tap_cdc = matches!(
-        console,
-        labwired_core::console::HostConsole::UsbSerialJtag
-            | labwired_core::console::HostConsole::Undeclared
-    );
-    if tap_cdc
-        && !merged
-        && !machine.bus.attach_usb_serial_jtag_sink(uart_tx.clone())
-        && matches!(console, labwired_core::console::HostConsole::UsbSerialJtag)
-    {
-        warn!(
-            "debug_uart '{}' was declared but this machine has no USB-Serial-JTAG block; \
-             falling back to all UARTs",
-            labwired_core::console::USB_SERIAL_JTAG
-        );
-        machine
-            .bus
-            .attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
+    //
+    // The rule is `SystemBus::attach_run_console`, shared with world nodes so a
+    // flash-image node captures what this run captures.
+    for note in machine.bus.attach_run_console(
+        &console,
+        labwired_core::console::ConsoleBootPath::RomBoot,
+        uart_tx.clone(),
+        !args.no_uart_stdout,
+    ) {
+        warn!("{note}");
     }
 
     let metrics = std::sync::Arc::new(labwired_core::metrics::PerformanceMetrics::new());
@@ -706,8 +716,36 @@ fn run_c3_rom_boot_no_elf(
     if itm_enabled {
         machine.bus.attach_itm_output(Some(itm_tx.clone()), false);
     }
-    // No ELF: empty firmware bytes degrade symbol/hash diagnostics gracefully; a
-    // placeholder path is recorded as config.firmware in result.json.
+    // No ELF: keep symbolization bytes empty, but bind result provenance to the exact
+    // flash image the C3 machine consumes. Read the C3 pin specifically so an S3 image
+    // present in the same environment can never become the recorded identity.
+    let flash_path = match std::env::var("LABWIRED_ESP32C3_FLASH") {
+        Ok(path) => std::path::PathBuf::from(path),
+        Err(_) => {
+            let msg = "ELF-less ESP32-C3 rom-boot needs LABWIRED_ESP32C3_FLASH".to_string();
+            error!("{}", msg);
+            write_config_error_outputs(args, None, system_path, None, Some(resolved_limits), msg);
+            return ExitCode::from(EXIT_CONFIG_ERROR);
+        }
+    };
+    let flash_bytes = match std::fs::read(&flash_path) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        Ok(_) => {
+            let msg = format!("ESP32-C3 flash image is empty: {}", flash_path.display());
+            error!("{}", msg);
+            write_config_error_outputs(args, None, system_path, None, Some(resolved_limits), msg);
+            return ExitCode::from(EXIT_CONFIG_ERROR);
+        }
+        Err(e) => {
+            let msg = format!(
+                "cannot read ESP32-C3 flash image {}: {e}",
+                flash_path.display()
+            );
+            error!("{}", msg);
+            write_config_error_outputs(args, None, system_path, None, Some(resolved_limits), msg);
+            return ExitCode::from(EXIT_CONFIG_ERROR);
+        }
+    };
     let placeholder = std::path::PathBuf::from("<flash-image>");
     execute_test_loop(&mut TestExecutionContext {
         args,
@@ -715,6 +753,7 @@ fn run_c3_rom_boot_no_elf(
         resolved_limits,
         assertions,
         firmware_bytes: &[],
+        provenance_firmware_bytes: &flash_bytes,
         uart_tx: &uart_tx,
         rtt_tx: &rtt_tx,
         itm_tx: &itm_tx,
@@ -742,6 +781,7 @@ fn run_c3_rom_boot_no_elf(
 pub(crate) fn run_test(
     args: TestArgs,
     plugins: &[&dyn labwired_core::plugin::ChipPlugin],
+    part_packs: &labwired_core::plugin::PartPackRegistry,
     rtt_flag: bool,
     semihost_flag: bool,
     itm_flag: bool,
@@ -891,7 +931,8 @@ pub(crate) fn run_test(
             )
         }
         LoadedTestScript::Env(script) => {
-            let outcome = super::environment_test::run_environment_test(&args, script, plugins);
+            let outcome =
+                super::environment_test::run_environment_test(&args, script, plugins, part_packs);
             if let Some(ref key) = api_key_opt {
                 let duration_ms = run_start.elapsed().as_millis() as u64;
                 api_client::record_run(
@@ -905,7 +946,7 @@ pub(crate) fn run_test(
             return outcome.exit_code;
         }
         LoadedTestScript::Flex(script) => {
-            let outcome = super::flex_test::run_flex_test(&args, script);
+            let outcome = super::flex_test::run_flex_test(&args, script, part_packs);
             if let Some(ref key) = api_key_opt {
                 let duration_ms = run_start.elapsed().as_millis() as u64;
                 // No target CPU is emulated on this path, so no cycles ran.
@@ -920,6 +961,11 @@ pub(crate) fn run_test(
             return outcome.exit_code;
         }
     };
+
+    if !args.world_gpio.is_empty() || args.graph_revision.is_some() {
+        eprintln!("error: --world-gpio and --graph-revision require an environment test script");
+        return ExitCode::from(EXIT_CONFIG_ERROR);
+    }
 
     // Fault injection (schema_version 1.1): the verdict's safe_when entries are
     // evaluated as ordinary assertions; require_fault_fired gates the run on the
@@ -1038,7 +1084,7 @@ pub(crate) fn run_test(
     // Resolve the system once, from either a manifest file or an `inputs.chip`
     // name. Every site below that needs the chip, the debug UART, or the wifi
     // AP reads it from here instead of re-parsing the manifest.
-    let resolved_system = match (&system_path, &script_chip) {
+    let mut resolved_system = match (&system_path, &script_chip) {
         (Some(path), _) => match labwired_config::ResolvedSystem::from_manifest_file(path) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -1064,6 +1110,14 @@ pub(crate) fn run_test(
         }
         (None, None) => None,
     };
+    if let Some(system) = &mut resolved_system {
+        if let Err(error) = part_packs.add_to_system_manifest(&mut system.manifest) {
+            let message = format!("invalid plugin part packs: {error:#}");
+            error!("{}", message);
+            write_config_error_outputs(&args, None, system_path.as_ref(), None, None, message);
+            return ExitCode::from(EXIT_CONFIG_ERROR);
+        }
+    }
 
     // `--semihosting` or the assertion. Either one turns capture on; neither
     // leaves `result.json` without a `semihosting` object.
@@ -1215,7 +1269,7 @@ pub(crate) fn run_test(
         .as_ref()
         .filter(|s| {
             s.chip_with_plugins(&crate::plugin_chip_yaml(plugins))
-                .map(|c| c.is_espressif_xtensa())
+                .map(|c| c.is_espressif_xtensa() || c.is_esp8266())
                 .unwrap_or(false)
         })
         .map(|s| s.manifest.clone());
@@ -1291,7 +1345,7 @@ pub(crate) fn run_test(
             // machine. `--rom-boot` on an S3 chip takes the real-ROM path;
             // classic ESP32 stays on the legacy fast-boot (its rom-boot is a
             // separate task).
-            let (is_esp32s2, is_esp32s3) = {
+            let resolved_xtensa_chip = {
                 let chip_dir = sys_path
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new("."));
@@ -1300,11 +1354,53 @@ pub(crate) fn run_test(
                     chip_dir,
                     &crate::plugin_chip_yaml(plugins),
                 )
-                .map(|c| (c.is_esp32s2(), c.is_esp32s3()))
-                .unwrap_or((false, false))
+                .ok()
             };
+            let is_esp32s2 = resolved_xtensa_chip
+                .as_ref()
+                .is_some_and(|c| c.is_esp32s2());
+            let is_esp32s3 = resolved_xtensa_chip
+                .as_ref()
+                .is_some_and(|c| c.is_esp32s3());
 
-            let mut machine = if is_esp32s2 {
+            let mut machine = if let Some(chip) =
+                resolved_xtensa_chip.as_ref().filter(|c| c.is_esp8266())
+            {
+                let build = || -> anyhow::Result<_> {
+                    anyhow::ensure!(!args.rom_boot, "ESP8266 supports ELF fast boot only");
+                    let (mut bus, cpu) = labwired_core::boot::esp8266_arduino::boot_elf(
+                        chip,
+                        manifest,
+                        &firmware_bytes,
+                    )?;
+                    bus.attach_host_console_echo(
+                        &labwired_core::console::HostConsole::from_manifest(manifest),
+                        uart_tx.clone(),
+                        !args.no_uart_stdout,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    Ok(labwired_core::Machine::new(cpu, bus))
+                };
+                let mut machine = match build() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let msg = format!("ESP8266 boot: {e:#}");
+                        error!("{}", msg);
+                        write_config_error_outputs(
+                            &args,
+                            Some(&firmware_path),
+                            system_path.as_ref(),
+                            Some(&firmware_bytes),
+                            Some(&resolved_limits),
+                            msg,
+                        );
+                        return ExitCode::from(EXIT_CONFIG_ERROR);
+                    }
+                };
+                crate::log_ts::set_hz(machine.bus.cpu_hz);
+                apply_run_speed_opts(&mut machine);
+                machine
+            } else if is_esp32s2 {
                 // The S2 is a single-core LX7 with a descriptor-defined memory
                 // map. It must not fall through to the classic dual-core LX6
                 // peripheral bank below.
@@ -1437,8 +1533,26 @@ pub(crate) fn run_test(
                         return ExitCode::from(EXIT_CONFIG_ERROR);
                     }
                     let mut bus = labwired_core::bus::SystemBus::new();
-                    let opts = esp32s3_rom_boot_opts(resolved_system.as_ref());
+                    let opts = match try_esp32s3_rom_boot_opts(resolved_system.as_ref()) {
+                        Ok(opts) => opts,
+                        Err(e) => {
+                            let msg = format!("Invalid ESP32-S3 configuration: {e:#}");
+                            error!("{}", msg);
+                            write_config_error_outputs(
+                                &args,
+                                Some(&firmware_path),
+                                system_path.as_ref(),
+                                Some(&firmware_bytes),
+                                Some(&resolved_limits),
+                                msg,
+                            );
+                            return ExitCode::from(EXIT_CONFIG_ERROR);
+                        }
+                    };
                     let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+                    if let Some(chip) = resolved_xtensa_chip.as_ref() {
+                        bus.attach_chip_io_levels(chip);
+                    }
                     // Wire matrix kits (INA219, OLED, …) the same way classic ESP32 does.
                     if let Err(e) = labwired_core::system::xtensa::attach_esp32_external_devices(
                         &mut bus, manifest,
@@ -1510,6 +1624,24 @@ pub(crate) fn run_test(
                     // a bare fixture never does.
                     let factory_layout =
                         resolve_esp_partitions_bin(std::path::Path::new(&firmware_path)).is_some();
+                    let opts_res = Esp32s3Opts::default()
+                        .try_with_system(resolved_xtensa_chip.as_ref(), manifest);
+                    let opts = match opts_res {
+                        Ok(opts) => opts,
+                        Err(e) => {
+                            let msg = format!("Invalid ESP32-S3 configuration: {e:#}");
+                            error!("{}", msg);
+                            write_config_error_outputs(
+                                &args,
+                                Some(&firmware_path),
+                                system_path.as_ref(),
+                                Some(&firmware_bytes),
+                                Some(&resolved_limits),
+                                msg,
+                            );
+                            return ExitCode::from(EXIT_CONFIG_ERROR);
+                        }
+                    };
                     // Scoped: provision_rom_images checks this once.
                     let _fast = std::env::var_os("LABWIRED_ESP32S3_FASTBOOT");
                     std::env::set_var("LABWIRED_ESP32S3_FASTBOOT", "1");
@@ -1523,8 +1655,10 @@ pub(crate) fn run_test(
                     if factory_layout {
                         std::env::set_var("LABWIRED_ESP32S3_MMU_XIP", "1");
                     }
-                    let opts = Esp32s3Opts::default();
                     let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+                    if let Some(chip) = resolved_xtensa_chip.as_ref() {
+                        bus.attach_chip_io_levels(chip);
+                    }
                     if _fast.is_none() {
                         std::env::remove_var("LABWIRED_ESP32S3_FASTBOOT");
                     }
@@ -1682,7 +1816,7 @@ pub(crate) fn run_test(
                     // aborts. Seed the descriptor with the configured flash size.
                     labwired_core::boot::esp32s3::seed_esp32s3_rom_flashchip(
                         &mut bus,
-                        4 * 1024 * 1024,
+                        opts.flash_size,
                     );
                     // Arduino dual-core: `system_early_init` calls
                     // `ets_set_appcpu_boot_addr(call_start_cpu1)` then spins on
@@ -1949,6 +2083,7 @@ pub(crate) fn run_test(
                 resolved_limits: &resolved_limits,
                 assertions: &assertions,
                 firmware_bytes: &firmware_bytes,
+                provenance_firmware_bytes: &firmware_bytes,
                 uart_tx: &uart_tx,
                 rtt_tx: &rtt_tx,
                 itm_tx: &itm_tx,
@@ -2150,38 +2285,23 @@ pub(crate) fn run_test(
     }
 
     let uart_tx = Arc::new(Mutex::new(Vec::new()));
-    let debug_uart = system_path
+    let console = system_path
         .as_ref()
         .and_then(|path| labwired_config::SystemManifest::from_file(path).ok())
-        .and_then(|manifest| manifest.debug_uart);
-    if let Some(debug_uart) = debug_uart.as_deref() {
-        if !bus.attach_uart_tx_sink_named(debug_uart, uart_tx.clone(), !args.no_uart_stdout) {
-            warn!(
-                "debug_uart '{}' did not resolve to a UART peripheral; falling back to all UARTs",
-                debug_uart
-            );
-            bus.attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
-        }
-    } else {
-        bus.attach_uart_tx_sink(uart_tx.clone(), !args.no_uart_stdout);
-    }
-    // ESP32-C3 / S3: Arduino USB-CDC `Serial` writes USB_SERIAL_JTAG, not UART0.
-    // Mirror those bytes into the same uart_tx buffer so uart_contains works for
-    // stock sketches (no dual Serial0 prints required). With UART0 tapped too,
-    // fold both through one `ConsoleMerge` so output the ROM mirrors onto both
-    // consoles appears once.
-    let merged = debug_uart.is_none() && bus.attach_merged_esp_console(uart_tx.clone());
-    if !merged {
-        use labwired_core::peripherals::esp32s3::usb_serial_jtag::UsbSerialJtag;
-        for p in bus.peripherals.iter_mut() {
-            if p.name == "usb_serial_jtag" {
-                if let Some(any) = p.dev.as_any_mut() {
-                    if let Some(jtag) = any.downcast_mut::<UsbSerialJtag>() {
-                        jtag.set_sink(Some(uart_tx.clone()), !args.no_uart_stdout);
-                    }
-                }
-            }
-        }
+        .map(|manifest| labwired_core::console::HostConsole::from_manifest(&manifest))
+        .unwrap_or(labwired_core::console::HostConsole::Undeclared);
+    // The declared UART (else every UART), plus ESP32-C3 / S3 Arduino USB-CDC
+    // `Serial` on USB_SERIAL_JTAG so uart_contains works for stock sketches;
+    // undeclared folds UART0 and USB-Serial-JTAG through one `ConsoleMerge` so
+    // output the ROM mirrors onto both appears once. The rule is
+    // `SystemBus::attach_run_console`, shared with world ELF nodes.
+    for note in bus.attach_run_console(
+        &console,
+        labwired_core::console::ConsoleBootPath::Elf,
+        uart_tx.clone(),
+        !args.no_uart_stdout,
+    ) {
+        warn!("{note}");
     }
     // Let any attached IO-Link master record what it received over IO-Link into
     // the same captured buffer, so `uart_contains` can assert on the MASTER
@@ -2286,7 +2406,7 @@ pub(crate) fn run_test(
             // (riscv_jit_c3_oled_test_differential: JIT on vs off, and
             // riscv_tick_interval_fidelity_differential: tick interval 1 vs 64),
             // not by the scheduler. In a plain build `cfg!` is false, so every
-            // run keeps the exact current observer-based, single-step behavior.
+            // run retains its observer, including the exact RV32 windows below.
             let jit_eligible = cfg!(feature = "jit-core")
                 && riscv_jit_test_eligible(
                     &args,
@@ -2318,7 +2438,23 @@ pub(crate) fn run_test(
             if !jit_eligible && !hosted_fast {
                 machine.add_observer(metrics.clone());
             }
-            if hosted_fast {
+            // The interpreted RV32 interrupt-matrix path retains its live
+            // observer, including trap and WFI accounting. Only amortize
+            // peripheral ticks, and only on a scheduler-safe, exact window.
+            let observed_rv32 = !jit_eligible
+                && !rv64_chip
+                && !rom_boot_path
+                && machine.bus.irq_fabric.esp32c3.routing
+                && resolved_limits.peripheral_tick_interval.is_none()
+                && std::env::var("LABWIRED_HOSTED_FAST").as_deref() != Ok("0")
+                && riscv_jit_test_eligible(
+                    &args,
+                    &resolved_limits,
+                    &assertions,
+                    &machine,
+                    program.arch,
+                );
+            if hosted_fast || observed_rv32 {
                 // Only where the per-cycle tick has no work of its own (no CAN
                 // tester or bridge, no GPIO device needing service): those are
                 // serviced per tick and would see the wide window.
@@ -2327,6 +2463,13 @@ pub(crate) fn run_test(
                     machine.config.peripheral_tick_interval = wide;
                     machine.bus.config.peripheral_tick_interval = wide;
                     machine.exact_batch_boundaries = true;
+                    // ESP setup disables fixed-width batches. Only here can
+                    // the observed interpreter stop at MMIO and scheduler
+                    // deadlines. Otherwise the CLI caps every request at one
+                    // instruction even with a wide peripheral interval.
+                    if observed_rv32 {
+                        machine.config.batch_mode_enabled = true;
+                    }
                     crate::log_ts::eventln!(
                         "labwired-cli test: hosted fast path (exact windows up to {wide} cycles)"
                     );
@@ -2342,6 +2485,7 @@ pub(crate) fn run_test(
                 resolved_limits: &resolved_limits,
                 assertions: &assertions,
                 firmware_bytes: &firmware_bytes,
+                provenance_firmware_bytes: &firmware_bytes,
                 uart_tx: &uart_tx,
                 rtt_tx: &rtt_tx,
                 itm_tx: &itm_tx,
@@ -2376,7 +2520,10 @@ pub(crate) fn run_test(
     let mut xtensa_entry: Option<u32> = None;
     macro_rules! setup_and_run {
         ($cpu:expr) => {{
-            let mut machine = labwired_core::Machine::new($cpu, bus);
+            setup_and_run!(@machine labwired_core::Machine::new($cpu, bus))
+        }};
+        (@machine $machine:expr) => {{
+            let mut machine = $machine;
             crate::log_ts::set_hz(machine.bus.cpu_hz);
             // FreeRTOS on ESP32-C3 is interrupt-driven (yield + SYSTIMER tick).
             // Instruction batching freezes peripheral tick / IRQ delivery
@@ -2484,7 +2631,12 @@ pub(crate) fn run_test(
                             ;
                         if let Ok(chip) = labwired_config::ChipDescriptor::resolve_with(&manifest.chip, chip_dir, &crate::plugin_chip_yaml(plugins)) {
                             {
-                                let mut sp_top = (chip.ram.base + chip.ram.size) as u32;
+                                if chip.name.eq_ignore_ascii_case("esp32s31") {
+                                    if let Err(e) = labwired_core::boot::esp32s31_rom::map_sibling_header(&mut machine.bus, &firmware_bytes, &firmware_path) {
+                                        return handle_load_error(&args,&metrics,&resolved_limits,&firmware_bytes,&uart_tx,&rtt_tx,&itm_tx,&machine.cpu,&firmware_path,system_path.as_ref(),labwired_core::SimulationError::Other(format!("{e:#}")));
+                                    }
+                                }
+                                let mut sp_top = labwired_core::boot::esp32s31_rom::stack_or_ram_top(&chip);
                                 // ESP32-C3 boot stack placement:
                                 // - IDF `SOC_DRAM_HIGH` = 0x3FCE_0000; SP must
                                 //   be < that for `s_task_stack_is_sane_when_cache_frozen`.
@@ -3000,7 +3152,7 @@ pub(crate) fn run_test(
                     }
                     _ => {}
                 }
-                setup_and_run!(cpu)
+                setup_and_run!(@machine labwired_core::system::riscv_smp::machine_for_chip(cpu, bus, chip_name.as_deref().unwrap_or_default(), std::convert::identity))
             }
         }
         labwired_core::Arch::XtensaLx7 => {
@@ -3011,7 +3163,9 @@ pub(crate) fn run_test(
                         .ok()
                 })
                 .is_some_and(|c| {
-                    c.arch == labwired_config::Arch::Xtensa && !c.is_espressif_xtensa()
+                    c.arch == labwired_config::Arch::Xtensa
+                        && !c.is_espressif_xtensa()
+                        && !c.is_esp8266()
                 });
             if generic_xtensa {
                 // A non-Espressif Xtensa core (the Renode sample controller):
@@ -3030,26 +3184,35 @@ pub(crate) fn run_test(
             // Machine::load_firmware only walks bus memory maps, so seed the
             // interpreter with load_program_image (same as build_avr_node).
             // The chip names the part (ATmega328P by default, ATmega2560).
-            let avr_chip_name = resolved_system
-                .as_ref()
-                .and_then(|s| {
-                    s.chip_with_plugins(&|name| plugins.iter().find_map(|p| p.chip_yaml(name)))
-                        .ok()
-                })
-                .map(|c| c.name)
-                .unwrap_or_default();
-            let mut cpu = labwired_core::cpu::Avr::for_chip_name(&avr_chip_name);
+            let chip = resolved_system.as_ref().and_then(|system| {
+                system
+                    .chip_with_plugins(&crate::plugin_chip_yaml(plugins))
+                    .ok()
+            });
+            let name = chip.as_ref().map_or("", |chip| chip.name.as_str());
+            let mut cpu = labwired_core::cpu::Avr::for_chip_name(name);
             cpu.load_program_image(&program);
-            // USART TX is on the CPU, not a bus UART peripheral.
-            cpu.set_serial_sink(uart_tx.clone());
+            // A named AVR UART with cpu_console: false already captures TX on
+            // the bus. Adding the CPU sink would splice USART0 into that tap.
+            let bus_only = match (&console, &resolved_system, &chip) {
+                (labwired_core::console::HostConsole::Uart(tap), Some(system), Some(chip)) => {
+                    labwired_core::bus::merged_peripheral_configs(chip, &system.manifest)
+                        .iter()
+                        .any(|p| {
+                            p.id == *tap
+                                && p.config.get("cpu_console").and_then(|v| v.as_bool())
+                                    == Some(false)
+                        })
+                }
+                _ => false,
+            };
+            if !bus_only {
+                cpu.set_serial_sink(uart_tx.clone());
+            }
             // SPI kits stay on the bus parking controller (SPDR clocks via
             // SystemBus::clock_parking_spi) so inspect can see the panel.
             // I²C slaves still move onto the CPU TWI model.
-            for name in ["i2c", "i2c0", "twi"] {
-                for dev in bus.take_i2c_slaves(name) {
-                    cpu.push_i2c_slave(dev);
-                }
-            }
+            cpu.take_bus_i2c_slaves(&mut bus);
             let machine = labwired_core::Machine::new(cpu, bus);
             crate::log_ts::set_hz(machine.bus.cpu_hz);
             run_machine!(machine)
@@ -3207,6 +3370,56 @@ pub(crate) fn run_test(
 #[cfg(test)]
 mod esp32s3_rom_boot_tests {
     use super::*;
+
+    #[test]
+    fn s3_module_memory_matches_flash_and_cs1_probes() {
+        use labwired_core::system::xtensa::{configure_xtensa_esp32s3, Esp32s3Opts};
+        use labwired_core::Bus;
+
+        for (name, fast_mib, rom_mib, vendor) in [
+            ("esp32s3", 4, 16, 0x0d),
+            ("esp32-s3-wroom-1-n8", 8, 8, 0),
+            ("esp32-s3-devkitc-1-n16r8-adc", 16, 16, 0x0d),
+            ("esp32s3-devkitc-1-n16r8-bme280", 16, 16, 0x0d),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../configs/systems/{name}.yaml"));
+            let system = labwired_config::ResolvedSystem::from_manifest_file(&path).unwrap();
+            let fast =
+                Esp32s3Opts::try_for_system(&system.chip().unwrap(), &system.manifest).unwrap();
+            let rom = esp32s3_rom_boot_opts(Some(&system));
+            for (opts, mib) in [(fast, fast_mib), (rom, rom_mib)] {
+                let mut bus = labwired_core::bus::SystemBus::new();
+                let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+                let bytes: usize = mib << 20;
+                assert_eq!(wiring.icache_backing.lock().unwrap().len(), bytes, "{name}");
+                assert_eq!(wiring.dcache_backing.lock().unwrap().len(), bytes);
+
+                if !opts.real_reset_boot {
+                    labwired_core::boot::esp32s3::seed_esp32s3_rom_flashchip(
+                        &mut bus,
+                        opts.flash_size,
+                    );
+                    let chip = u64::from(bus.read_u32(0x3fce_ffe4).unwrap());
+                    assert_eq!(bus.read_u32(chip + 4).unwrap(), bytes as u32);
+                    assert_eq!(bus.read_u32(chip).unwrap() >> 16, bytes.ilog2());
+                }
+
+                // SPIMEM1 CS0 JEDEC RDID, then CS1 octal MR0/MR1 vendor probe.
+                const SPI: u64 = 0x6000_2000;
+                bus.write_u32(SPI + 0x34, 2).unwrap();
+                bus.write_u32(SPI + 0x20, 0x7000_009f).unwrap();
+                bus.write_u32(SPI + 0x28, 23).unwrap();
+                bus.write_u32(SPI, 1 << 18).unwrap();
+                assert_eq!(bus.read_u32(SPI + 0x58).unwrap() >> 16, bytes.ilog2());
+                bus.write_u32(SPI + 0x34, 1).unwrap();
+                bus.write_u32(SPI + 0x20, 0xf000_4040).unwrap();
+                bus.write_u32(SPI + 0x28, 15).unwrap();
+                bus.write_u32(SPI, 1 << 18).unwrap();
+                assert_eq!((bus.read_u32(SPI + 0x58).unwrap() >> 8) & 0xff, vendor);
+            }
+        }
+    }
 
     #[test]
     fn s3_rom_boot_releases_and_executes_app_cpu_on_the_hardware_edge() {

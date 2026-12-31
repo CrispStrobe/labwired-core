@@ -11,9 +11,10 @@ use crate::*;
 pub(crate) fn run_snapshot(
     args: SnapshotArgs,
     plugins: &[&dyn labwired_core::plugin::ChipPlugin],
+    part_packs: &labwired_core::plugin::PartPackRegistry,
 ) -> ExitCode {
     match args.command {
-        SnapshotCommands::Capture(a) => run_snapshot_capture(a, plugins),
+        SnapshotCommands::Capture(a) => run_snapshot_capture(a, plugins, part_packs),
     }
 }
 
@@ -32,6 +33,7 @@ const SNAPSHOT_RUN_CHUNK: u64 = 1_000_000;
 pub(crate) fn run_snapshot_capture(
     args: SnapshotCaptureArgs,
     plugins: &[&dyn labwired_core::plugin::ChipPlugin],
+    part_packs: &labwired_core::plugin::PartPackRegistry,
 ) -> ExitCode {
     use labwired_core::bus::SystemBus;
     use labwired_core::peripherals::components::GenericDisplay;
@@ -58,7 +60,7 @@ pub(crate) fn run_snapshot_capture(
 
     // Bus + CPU — same configure_xtensa_esp32 that the WASM uses.
     let mut bus = SystemBus::new();
-    let cpu = configure_xtensa_esp32(&mut bus);
+    let cpu;
 
     // Peripherals come from the board manifest, never hardcoded here. The
     // generic attach_esp32_external_devices factory wires every declared
@@ -67,26 +69,44 @@ pub(crate) fn run_snapshot_capture(
     // board.yaml declaring the SSD1680 e-paper on spi3, CS=GPIO5, DC=GPIO17).
     if let Some(sys_path) = &args.system {
         match labwired_config::SystemManifest::from_file(sys_path) {
-            Ok(manifest) => {
+            Ok(mut manifest) => {
+                cpu = match labwired_core::system::xtensa::configure_xtensa_esp32_for_system(
+                    &mut bus, &manifest,
+                ) {
+                    Ok(cpu) => cpu,
+                    Err(e) => {
+                        eprintln!("error: ESP32 memory settings: {e}");
+                        return ExitCode::from(EXIT_CONFIG_ERROR);
+                    }
+                };
+                if let Err(e) = part_packs.add_to_system_manifest(&mut manifest) {
+                    eprintln!("error: invalid plugin part packs: {e:#}");
+                    return ExitCode::from(EXIT_CONFIG_ERROR);
+                }
+                // Resolve the chip descriptor before attaching external devices
+                // so a custom classic-ESP32 descriptor's `cpu_hz` seeds
+                // `bus.cpu_hz` when the manifest omits `cpu_hz:` (debugger
+                // schemas and IO levels are attached right after).
+                let chip_dir = sys_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let resolved_chip = labwired_config::ChipDescriptor::resolve_with(
+                    &manifest.chip,
+                    chip_dir,
+                    &crate::plugin_chip_yaml(plugins),
+                );
+                if let Ok(chip) = resolved_chip.as_ref() {
+                    if chip.cpu_hz > 0 {
+                        bus.cpu_hz = chip.cpu_hz;
+                    }
+                }
                 if let Err(e) = labwired_core::system::xtensa::attach_esp32_external_devices(
                     &mut bus, &manifest,
                 ) {
                     eprintln!("error: attaching external devices from {sys_path:?}: {e}");
                     return ExitCode::from(EXIT_CONFIG_ERROR);
                 }
-                // Debugger register NAMES come from the chip YAML even though
-                // the peripheral bank above is programmatic. Without this the
-                // whole ESP32 bank inspects as `registers: []` no matter what
-                // `debug_schema:` the chip declares. Never fatal — a missing
-                // debugger convenience must not stop a capture.
-                let chip_dir = sys_path
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                match labwired_config::ChipDescriptor::resolve_with(
-                    &manifest.chip,
-                    chip_dir,
-                    &crate::plugin_chip_yaml(plugins),
-                ) {
+                match resolved_chip {
                     Ok(chip) => {
                         bus.attach_chip_io_levels(&chip);
                         bus.attach_debug_schemas(
@@ -107,6 +127,7 @@ pub(crate) fn run_snapshot_capture(
             }
         }
     } else {
+        cpu = configure_xtensa_esp32(&mut bus);
         eprintln!(
             "warning: no --system manifest; no external peripherals attached \
              (firmware that drives a panel will not render)"

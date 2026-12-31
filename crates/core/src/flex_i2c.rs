@@ -11,7 +11,7 @@
 //! record of a bus is its list of transfers.
 
 use crate::cosim::{CosimSignalValue, CosimSignals};
-use crate::peripherals::components::build_i2c_device;
+use crate::peripherals::components::{build_i2c_device, declarative_wasm_block as wasm_block};
 use crate::peripherals::device::I2cDevice;
 use crate::sim_input::SimInput;
 use crate::{SimResult, SimulationError};
@@ -138,7 +138,9 @@ pub(crate) fn bind_inputs(
         bindings.push(InputBinding {
             channel: channel.clone(),
             signal: signal.clone(),
-            applied: None,
+            // A model already holds its default. Writing it back would look
+            // like an explicit drive to a rule on that input.
+            applied: found.default,
         });
         summaries.push(FlexBusInputSummary {
             name: channel.clone(),
@@ -189,6 +191,7 @@ struct Device {
 
 struct Bus {
     frequency_hz: u32,
+    pads: Option<labwired_config::FlexI2cPads>,
     devices: Vec<Device>,
     /// Exact transfer counts by (address, acknowledged).
     counts: BTreeMap<(u8, bool), u64>,
@@ -237,6 +240,10 @@ impl I2cBuses {
                     .collect();
                 // A manifest part pack claims its type before the catalog.
                 let built = match crate::flex_parts::pack(parts, &device.device_type) {
+                    Some(pack) if pack.behavior.primitive == wasm_block::PRIMITIVE => {
+                        wasm_block::i2c(pack, &device.id, &device.config)
+                            .map_err(|cause| error(format!("{path}: {cause:#}")))?
+                    }
                     Some(pack) => crate::peripherals::components::i2c_factory::build_i2c_device_from_descriptor(
                         pack,
                         Some(&device.id),
@@ -299,6 +306,7 @@ impl I2cBuses {
             });
             buses.push(Bus {
                 frequency_hz: config.frequency_hz,
+                pads: config.pads.clone(),
                 devices,
                 counts: BTreeMap::new(),
             });
@@ -317,13 +325,23 @@ impl I2cBuses {
         &self.summaries
     }
 
-    /// What every device holds, as inspect artifacts named by device id.
-    pub(crate) fn artifacts(&self) -> Vec<crate::inspect::Artifact> {
-        let opts = crate::inspect::InspectOpts::default();
+    /// Why a device model can no longer answer, if one cannot.
+    pub(crate) fn fault(&self) -> Option<&str> {
         self.buses
             .iter()
             .flat_map(|bus| &bus.devices)
-            .flat_map(|device| device.model.artifacts(&device.id, &opts))
+            .find_map(|device| device.model.fault())
+    }
+
+    /// What every device holds, as inspect artifacts named by device id.
+    pub(crate) fn artifacts(
+        &self,
+        opts: &crate::inspect::InspectOpts,
+    ) -> Vec<crate::inspect::Artifact> {
+        self.buses
+            .iter()
+            .flat_map(|bus| &bus.devices)
+            .flat_map(|device| device.model.artifacts(&device.id, opts))
             .collect()
     }
 
@@ -386,6 +404,7 @@ impl I2cBuses {
         address: u32,
         write: &[u8],
         read_len: usize,
+        levels: &mut crate::flex_pads::PadQueue,
     ) -> SimResult<FlexI2cTransfer> {
         let bus = self
             .buses
@@ -461,6 +480,10 @@ impl I2cBuses {
             write: if ack { write.to_vec() } else { Vec::new() },
             read,
         };
+        if let Some(pads) = &bus.pads {
+            let clock = bus.frequency_hz;
+            crate::flex_pads::i2c(levels, pads, clock, time_ns, &transfer, !write_phase);
+        }
         *bus.counts.entry((address, ack)).or_default() += 1;
         if self.ring.len() == TRANSFER_RING_CAPACITY {
             self.ring.pop_front();
@@ -612,6 +635,45 @@ mod tests {
             "{error}"
         );
         assert!(runtime.i2c_transfer(bus, 0x76, &[0xFA], 3).is_err());
+    }
+
+    /// The INA219 derives its shunt from `current` until a shunt voltage is
+    /// driven. A board that binds both ports must keep that rule.
+    #[test]
+    fn a_default_seeded_into_a_device_input_is_not_a_drive() {
+        const MONITOR: &str = r#"
+schema_version: 1
+name: shunt-monitor
+ports:
+  - { name: amps, signal: env.current, access: write, kind: number, unit: A, initial: 0 }
+  - { name: shunt, signal: env.shunt, access: write, kind: number, unit: V, initial: 0 }
+i2c_buses:
+  - name: sense_i2c
+    frequency_hz: 100000
+    devices:
+      - id: monitor
+        type: ina219
+        config: { i2c_address: 0x40 }
+        inputs: { current: env.current, shunt_voltage: env.shunt }
+cosim_models: []
+"#;
+        let current_after = |drives: &[(&str, f64)]| {
+            let mut runtime = FlexRuntime::from_yaml(MONITOR).unwrap();
+            let bus = runtime.i2c_bus_id("sense_i2c").unwrap();
+            runtime
+                .i2c_transfer(bus, 0x40, &[0x05, 0x10, 0x00], 0)
+                .unwrap();
+            for (port, value) in drives {
+                let port = runtime.port_id(port).unwrap();
+                runtime.write(port, *value).unwrap();
+            }
+            let read = runtime.i2c_transfer(bus, 0x40, &[0x04], 2).unwrap().read;
+            i16::from_be_bytes([read[0], read[1]])
+        };
+        assert_eq!(current_after(&[]), 0);
+        assert_eq!(current_after(&[("amps", 0.5)]), 5000);
+        // An explicit shunt voltage still wins.
+        assert_eq!(current_after(&[("shunt", 0.01), ("amps", 0.5)]), 1000);
     }
 
     /// A device sees each byte at its bit time, not at the START. The SHT40

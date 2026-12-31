@@ -475,7 +475,7 @@ impl WasmSimulator {
         }
         if !data.is_empty() {
             if let Some(machine) = &self.machine {
-                machine.bus.reconcile_nrf52_uart_rx();
+                machine.bus.reconcile_rx_irq_levels();
             }
         }
     }
@@ -1264,6 +1264,7 @@ board_io:
             uart_rx_bufs: Vec::new(),
             arch: labwired_core::system::arch_policy::MachineFamily::RiscV,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,
@@ -1289,6 +1290,7 @@ board_io:
             uart_rx_bufs,
             arch: MachineFamily::Xtensa,
             esp32_ipi: None,
+            firmware_exit_code: None,
             jit_browser_enabled: false,
             jit_browser_cache: None,
             cosim: None,

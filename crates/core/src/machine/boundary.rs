@@ -370,14 +370,17 @@ impl<C: Cpu> Machine<C> {
                                 break;
                             }
                             // Batch entry: the recorded PC is the batch-start PC (accepted granularity).
-                            if self.bus.memory_policy.active() {
+                            let record_pc = self.bus.memory_policy.active();
+                            if record_pc {
                                 self.bus.memory_policy.note_pc(self.cpu.get_pc());
                             }
-                            let n = self.cpu.step_batch(
+                            let n = self.cpu.step_batch_fill(
                                 &mut self.bus,
                                 &self.observers,
                                 &self.config,
                                 more,
+                                left,
+                                if record_pc { more } else { room },
                             )?;
                             if n == 0 {
                                 break;
@@ -492,7 +495,9 @@ impl<C: Cpu> Machine<C> {
         }
         self.cpu
             .step(&mut self.bus, &self.observers, &self.config)?;
-        self.release_secondary_cpu_if_requested();
+        if self.cpu_secondary.is_some() {
+            self.release_secondary_cpu_if_requested();
+        }
         // On purpose after release: stamp boot PC, not reset PC.
         if let Some(sec) = self.cpu_secondary.as_mut() {
             if self.bus.memory_policy.active() {
@@ -591,12 +596,26 @@ impl<C: Cpu> Machine<C> {
             .record_dispatched_work(u64::from(primary_steps));
     }
 
-    fn release_secondary_cpu_if_requested(&mut self) {
+    /// Release a reset-held secondary on either request: the reset-release
+    /// edge (`APPCPU_RESET_RELEASED`, unless the frontend awaits an entry
+    /// point) or an explicit entry point (`APPCPU_BOOT_ADDR`). Called after
+    /// every primary instruction a reset-held window retires, so the release
+    /// lands at the same instruction boundary whether the run is stepped or
+    /// batched, and at the top of every `advance` iteration.
+    pub(crate) fn release_secondary_cpu_if_requested(&mut self) {
         // Read before borrowing the CPU mutably.
         let boot_sp = self.secondary_boot_sp;
+        // Drained either way so a stale edge cannot fire later.
+        let reset_released =
+            crate::peripherals::esp_xtensa_common::rom_thunks::APPCPU_RESET_RELEASED
+                .with(|s| s.take())
+                && !self.secondary_awaits_boot_addr;
         let Some(cpu1) = self.cpu_secondary.as_mut() else {
             return;
         };
+        if reset_released {
+            cpu1.unhalt();
+        }
         if let Some(boot_addr) =
             crate::peripherals::esp_xtensa_common::rom_thunks::APPCPU_BOOT_ADDR.with(|s| s.take())
         {
@@ -781,7 +800,11 @@ impl<C: Cpu> Machine<C> {
             // AIRCR.SYSRESETREQ is self-clearing across the reset. Clear the
             // modeled readback bit too so later boundaries do not retrigger it.
             if let Some(index) = self.scb_index {
-                self.bus.peripherals[index].dev.write_u32(0x0c, 0)?;
+                // The SCB ignores a write without VECTKEY, so a plain 0
+                // would leave SYSRESETREQ set in the readback.
+                self.bus.peripherals[index]
+                    .dev
+                    .write_u32(0x0c, 0x05FA_0000)?;
             }
             self.reset_core_system_state();
             self.reset()?;
@@ -873,7 +896,9 @@ impl<C: Cpu> Machine<C> {
         // the CPU boots from the new bank-1 vector table. Also drained on the
         // batch/CLI run path (`Machine::run`), which executes cycle-accurately
         // when an H5 op-modeling FLASH is present so this fires per instruction.
-        self.apply_pending_flash_op()?;
+        if self.flash_index.is_some() {
+            self.apply_pending_flash_op()?;
+        }
         // Opt-in SAMD51 manual storage commits on the same retired-window
         // boundary. Absent controllers pay one predictable None check.
         self.bus.service_samd51_storage_boundary()?;
@@ -890,13 +915,12 @@ impl<C: Cpu> Machine<C> {
     }
 
     fn tick_peripherals_at_boundary(&mut self) {
-        // Reuse retained scratch buffers instead of allocating per tick.
-        let mut interrupts = std::mem::take(&mut self.tick_irq_scratch);
-        let mut costs = std::mem::take(&mut self.tick_cost_scratch);
+        // The bus clears both buffers before filling them. Borrow them
+        // in place, including on the common empty tick.
         self.bus
-            .tick_peripherals_fully_into(&mut interrupts, &mut costs);
-        self.record_peripheral_tick_profile(costs.len());
-        for c in costs.iter() {
+            .tick_peripherals_fully_into(&mut self.tick_irq_scratch, &mut self.tick_cost_scratch);
+        self.record_peripheral_tick_profile(self.tick_cost_scratch.len());
+        for c in &self.tick_cost_scratch {
             self.total_cycles += c.cycles as u64;
             if let Some(p) = self.bus.peripherals.get(c.index) {
                 for observer in &self.observers {
@@ -904,11 +928,9 @@ impl<C: Cpu> Machine<C> {
                 }
             }
         }
-        for &irq in interrupts.iter() {
+        for &irq in &self.tick_irq_scratch {
             self.cpu.set_exception_pending(irq);
             tracing::debug!("Exception {} Pend", irq);
         }
-        self.tick_irq_scratch = interrupts;
-        self.tick_cost_scratch = costs;
     }
 }

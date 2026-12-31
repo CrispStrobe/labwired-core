@@ -125,6 +125,7 @@ def test_no_ledger_file_passes_when_every_chip_is_covered(tmp_path):
     )
     code, out = run_gate(tmp_path)
     assert code == 0, out
+    assert "configured CLI gates for 1/1 chips" in out
 
 
 def test_a_chip_in_the_matrix_is_covered(tmp_path):
@@ -663,20 +664,79 @@ def test_ci_fixture_descriptors_are_not_graded(tmp_path):
     assert code == 0, out
 
 
-def test_committed_debt_records_samd21_geometry_and_rv1103_gaps():
-    """Exact SAMD21 alternates stay pending until each gets a firmware smoke."""
+def test_samd21_alternates_share_one_build_and_keep_family_assertions(tmp_path):
+    """Exercise the workflow shell with recording tools, including a failed guest."""
+    cc.set_root(REPO_ROOT)
+    jobs = cc.load_yaml(REPO_ROOT / ".github/workflows/core-ci.yml")["jobs"]
+    steps = jobs["xiao-source-guest"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Exercise SAM D21 geometry variants")
+    assert step["if"] == "steps.scope.outputs.run == 'true'"
+    assert not step.get("continue-on-error")
+    assert any("thumbv6m-none-eabi" in s.get("with", {}).get("targets", "") for s in steps)
+
+    cli = tmp_path / "target/debug/labwired"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("""#!/bin/sh
+set -eu
+test "$1" = test && test "$2" = --script && test "$4" = --output-dir || exit 2
+echo "$3 $5" >> calls
+if test -f reject && test "$5" = out/chips/atsamd21g16a; then exit 31; fi
+""")
+    cli.chmod(0o755)
+    cmd = ["bash", "-c", 'cargo() { echo "$*" >> calls; }\n' + step["run"]]
+    subprocess.run(cmd, cwd=tmp_path, check=True)
+    calls = tmp_path / "calls"
+    build, *runs = calls.read_text().splitlines()
+    assert build == "build --release --locked -p firmware-samd21-lowram-smoke --target thumbv6m-none-eabi"
+    family = cc.load_yaml(REPO_ROOT / "examples/samd21-smoke/io-smoke.yaml")
+    expected = {
+        f"atsamd21{package}{size}a"
+        for package in "egj" for size in range(15, 19)
+    } - {"atsamd21g18a"}
+    assert len(runs) == len(expected)
+    for run in runs:
+        path, output = run.split()
+        script = REPO_ROOT / path
+        chip = cc.chip_of_script(script)
+        expected.remove(chip)
+        assert output == f"out/chips/{chip}"
+        doc = cc.load_yaml(script)
+        assert doc["assertions"] == family["assertions"]
+        assert doc["limits"] == family["limits"]
+        assert (script.parent / doc["inputs"]["firmware"]).resolve() == (
+            REPO_ROOT / "target/thumbv6m-none-eabi/release/firmware-samd21-lowram-smoke"
+        )
+    assert not expected
+    (tmp_path / "reject").touch()
+    assert subprocess.run(cmd, cwd=tmp_path).returncode == 31
+    assert calls.read_text().splitlines()[-1].endswith(" out/chips/atsamd21g16a")
+
+
+def test_chip_guest_scope_selects_each_alternate_and_skips_unrelated_docs(tmp_path):
+    cc.set_root(REPO_ROOT)
+    jobs = cc.load_yaml(REPO_ROOT / ".github/workflows/core-ci.yml")["jobs"]
+    steps = jobs["xiao-source-guest"]["steps"]
+    scope = next(s for s in steps if s.get("id") == "scope")
+    setup = """
+    EVENT=pull_request
+    BASE_SHA=base
+    GITHUB_OUTPUT=selected
+    git() { echo "$changed_path"; }
+    """
+    scripts = sorted(REPO_ROOT.glob("examples/atsamd21*-smoke/io-smoke.yaml"))
+    assert len(scripts) == 11
+    for script in [*scripts, REPO_ROOT / "README.md"]:
+        cmd = setup + 'changed_path="$1"\n' + scope["run"]
+        subprocess.run(["bash", "-c", cmd, "scope", str(script.relative_to(REPO_ROOT))],
+                       cwd=tmp_path, check=True)
+    assert (tmp_path / "selected").read_text().splitlines() == ["run=true"] * 11 + ["run=false"]
+
+
+def test_only_rv1103_remains_without_a_chip_gate():
     cc.set_root(REPO_ROOT)
     entries, ceiling = cc.load_ledger()
-    samd21_alternates = {
-        "atsamd21e15a", "atsamd21e16a", "atsamd21e17a", "atsamd21e18a",
-        "atsamd21g15a", "atsamd21g16a", "atsamd21g17a",
-        "atsamd21j15a", "atsamd21j16a", "atsamd21j17a", "atsamd21j18a",
-    }
-    assert ceiling == len(samd21_alternates) + 1
-    assert set(entries) == samd21_alternates | {"rv1103"}
-    for chip in samd21_alternates:
-        assert entries[chip]["kind"] == "pending"
-        assert "no CLI firmware smoke boots this exact chip" in entries[chip]["reason"]
+    assert ceiling == 1
+    assert set(entries) == {"rv1103"}
     assert entries["rv1103"]["kind"] == "waived"
     reason = entries["rv1103"]["reason"]
     assert "No CI gate qualifies full RV1103 platform coverage" in reason
@@ -771,3 +831,80 @@ def test_committed_workflow_matrix_is_computed_not_listed():
     assert unrun == []
     assert {c for c in proofs} >= {"stm32f103", "esp32"}
     assert len(plan.simulated_board_ids()) >= 20
+
+
+def test_chip_smoke_step_runs_real_script_paths_and_propagates_errors(tmp_path, monkeypatch):
+    """Probe the actual shell step without running any simulated guest."""
+    cc.set_root(REPO_ROOT)
+    jobs = cc.load_yaml(REPO_ROOT / ".github/workflows/core-ci.yml")["jobs"]
+    steps = jobs["xiao-source-guest"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Exercise additional shipped chip profiles")
+    assert step["if"] == "steps.scope.outputs.run == 'true'"
+    assert not step.get("continue-on-error")
+    build = tmp_path / "examples/esp32s31-io/build.sh"
+    stm_build = tmp_path / "examples/stm32l475vet6-smoke/firmware/build.sh"
+    h7_build = tmp_path / "examples/stm32h750zbt6-smoke/firmware/build.sh"
+    for board in ("stm32h755zit6", "stm32l052r8h6"):
+        builder = tmp_path / f"examples/{board}-smoke/firmware/build.sh"
+        builder.parent.mkdir(parents=True)
+        builder.write_text(f"#!/bin/sh\ntouch target/{board}.elf\n")
+    compiler = tmp_path / "arm-none-eabi-gcc"
+    compiler.write_text("""#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+touch "$2"
+""")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    cli = tmp_path / "target/debug/labwired"
+    for tool in (build, stm_build, h7_build, cli):
+        tool.parent.mkdir(parents=True)
+    build.write_text("#!/bin/sh\ntouch target/esp32s31-io.elf\n")
+    stm_build.write_text("#!/bin/sh\ntouch target/stm32l475vet6.elf\n")
+    h7_build.write_text("#!/bin/sh\ntouch target/stm32h750zbt6.elf\n")
+    cli.write_text("""#!/bin/sh
+set -eu
+test "$1" = test && test "$2" = --script && test "$4" = --output-dir || exit 2
+test -f target/stm32l475vet6.elf
+test -f target/stm32h750zbt6.elf
+test -f target/stm32h755zit6.elf
+test -f target/stm32l052r8h6.elf
+test -f target/arm-memory-zero.elf
+test -f target/arm-memory-n657.elf
+test -f target/esp32s31-io.elf
+test "$LABWIRED_ESP32S31_ROM" = ""
+echo "$3 $5" >> calls
+if test -f reject && test "$5" = out/chips/atmega644p; then exit 29; fi
+""")
+    for tool in (build, stm_build, h7_build, cli):
+        tool.chmod(0o755)
+    cmd = ["bash", "-c", step["run"]]
+    subprocess.run(cmd, cwd=tmp_path, check=True)
+    calls = tmp_path / "calls"
+    rows = [line.split() for line in calls.read_text().splitlines()]
+    chips = set()
+    for path, output in rows:
+        script = REPO_ROOT / path
+        chip = cc.chip_of_script(script)
+        assert output == f"out/chips/{chip}"
+        assert chip not in chips
+        chips.add(chip)
+        doc = cc.load_yaml(script)
+        assert doc["assertions"]
+        firmware = (script.parent / doc["inputs"]["firmware"]).resolve()
+        if chip == "esp32s31":
+            assert firmware == REPO_ROOT / "target/esp32s31-io.elf"
+        elif chip in {"efr32mg22", "mps3-an547", "mps4-corstone320", "stm32n657x0"}:
+            slot = "n657" if chip == "stm32n657x0" else "zero"
+            assert firmware == REPO_ROOT / f"target/arm-memory-{slot}.elf"
+            assert (REPO_ROOT / "examples/ci/arm-memory/reset.S").is_file()
+        elif chip in {"stm32l475vet6", "stm32h750zbt6", "stm32h755zit6", "stm32l052r8h6"}:
+            assert firmware == REPO_ROOT / f"target/{chip}.elf"
+        else:
+            assert firmware.read_bytes()[:4] == b"\x7fELF"
+    assert chips == {"atmega168", "atmega644p", "atmega1284p", "esp32s31",
+                     "esp8266", "mkw41z4", "ch32v307vct6", "stm32l475vet6", "stm32h750zbt6",
+                     "stm32h755zit6", "stm32l052r8h6", "efr32mg22", "imxrt1064",
+                     "mps3-an547", "mps4-corstone320", "stm32n657x0"}
+    (tmp_path / "reject").touch()
+    assert subprocess.run(cmd, cwd=tmp_path).returncode == 29

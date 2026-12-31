@@ -173,6 +173,9 @@ pub trait Cpu: Send {
     /// Reset-cause registers owned by the CPU rather than a bus peripheral
     /// (for example AVR MCUSR). Called after a supply-triggered reset.
     fn on_supply_reset(&mut self, _cause: crate::power::SupplyResetCause) {}
+    /// Exchange this CPU's World-node boot session (thread-local thunk state)
+    /// with the thread's active slots. Only Arduino-ESP32 World nodes own one.
+    fn swap_world_session(&mut self) {}
     /// JIT engine counters for this CPU, if it ran a JIT that was created.
     /// Default `None` (interpreter-only CPUs / non-JIT builds). Lets generic
     /// `C: Cpu` callers — e.g. the CLI oracle loop — assert the compiled path
@@ -249,6 +252,20 @@ pub trait Cpu: Send {
         max_count: u32,
     ) -> SimResult<u32> {
         default_step_batch(self, bus, observers, config, max_count)
+    }
+    /// Refill the remainder of an existing tick window. By default run
+    /// just the conservative first slice. A CPU may combine later slices
+    /// only when it preserves their cycle, instruction and stop boundaries.
+    fn step_batch_fill(
+        &mut self,
+        bus: &mut dyn Bus,
+        observers: &[Arc<dyn SimulationObserver>],
+        config: &SimulationConfig,
+        max_count: u32,
+        _cycles_left: u64,
+        _steps_left: u32,
+    ) -> SimResult<u32> {
+        self.step_batch(bus, observers, config, max_count)
     }
     fn set_pc(&mut self, val: u32);
     fn get_pc(&self) -> u32;
@@ -381,6 +398,13 @@ pub trait Cpu: Send {
     /// is also safe to skip.
     fn idle_fast_forward_budget(&self, _bus: &dyn Bus) -> Option<u64> {
         None
+    }
+
+    /// Does an unaccelerated sleeping cycle consume a step? The default
+    /// matches the one-step contract of `step_retired`. A CPU that returns
+    /// zero while waiting must not turn a time skip into retired work.
+    fn sleep_consumes_step(&self) -> bool {
+        true
     }
 
     /// Advance CPU-local time/counters for cycles skipped while idle. The
@@ -561,6 +585,17 @@ pub trait Cpu: Send {
         _f: &mut dyn FnMut(Option<&str>, crate::inspect::AttachedDeviceRef<'_>),
     ) {
     }
+
+    /// Walk drivable simulated inputs on SPI/I²C devices held directly by the
+    /// CPU (e.g. AVR TWI slaves and SPI devices moved onto the CPU). Default:
+    /// nothing. [`crate::Machine`] folds these into `list_inputs` /
+    /// `resolve_input` / `set_input` / `set_inputs` alongside bus peripherals.
+    fn for_each_attached_sim_input(
+        &mut self,
+        _f: &mut dyn FnMut(&str, &mut dyn crate::sim_input::SimInput) -> bool,
+    ) -> bool {
+        false
+    }
 }
 
 // Forwarding impl so `Machine<Box<dyn Cpu>>` is valid — used by the WASM
@@ -611,6 +646,17 @@ impl Cpu for Box<dyn Cpu> {
         max_count: u32,
     ) -> SimResult<u32> {
         (**self).step_batch(bus, observers, config, max_count)
+    }
+    fn step_batch_fill(
+        &mut self,
+        bus: &mut dyn Bus,
+        observers: &[Arc<dyn SimulationObserver>],
+        config: &SimulationConfig,
+        max_count: u32,
+        cycles_left: u64,
+        steps_left: u32,
+    ) -> SimResult<u32> {
+        (**self).step_batch_fill(bus, observers, config, max_count, cycles_left, steps_left)
     }
     fn set_pc(&mut self, val: u32) {
         (**self).set_pc(val)
@@ -699,6 +745,9 @@ impl Cpu for Box<dyn Cpu> {
     fn idle_fast_forward_budget(&self, bus: &dyn Bus) -> Option<u64> {
         (**self).idle_fast_forward_budget(bus)
     }
+    fn sleep_consumes_step(&self) -> bool {
+        (**self).sleep_consumes_step()
+    }
     fn fast_forward_idle_cycles(&mut self, cycles: u64) {
         (**self).fast_forward_idle_cycles(cycles)
     }
@@ -762,5 +811,12 @@ impl Cpu for Box<dyn Cpu> {
         f: &mut dyn FnMut(Option<&str>, crate::inspect::AttachedDeviceRef<'_>),
     ) {
         (**self).for_each_attached_device(f)
+    }
+
+    fn for_each_attached_sim_input(
+        &mut self,
+        f: &mut dyn FnMut(&str, &mut dyn crate::sim_input::SimInput) -> bool,
+    ) -> bool {
+        (**self).for_each_attached_sim_input(f)
     }
 }

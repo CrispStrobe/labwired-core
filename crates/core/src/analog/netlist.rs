@@ -53,8 +53,11 @@
 //! element is lowered, at parse time, into the primitives above; see
 //! [`OpAmpModel`] and [`ComparatorModel`] for exactly what it becomes.
 //!
-//! `<source>` is `[dc] <value>`, `SIN(vo va freq [td [theta]])` or
-//! `PULSE(v1 v2 [td [tr [tf [pw [per]]]]])`, spelled as in SPICE. A source that
+//! `<source>` is `[dc] <value>`, `SIN(vo va freq [td [theta]])`,
+//! `PULSE(v1 v2 [td [tr [tf [pw [per]]]]])`, `EXP(v1 v2 td1 tau1 td2 tau2)`,
+//! `PWL(t1 v1 [t2 v2 ...])`, `SFFM(vo va fc mdi fm [td [phasem [phasec]]])` or
+//! `AM(vo vmo vma fm fc [td [phasem [phasec]]])`,
+//! spelled as in SPICE. A source that
 //! carries a function is driven by the clock, so it cannot also be a routed
 //! input — [`super::adapter`] rejects a manifest that wires one.
 //!
@@ -68,22 +71,12 @@
 //!
 //! `.model <name> D|NPN|PNP|NMOS|PMOS|NJF|PJF (<param>=<value> ...)` declares a model
 //! card; parameters may also be written without the parentheses, and a card may
-//! be declared after the elements that use it. Parameters this engine does not
-//! model (except diode forward/reverse knee currents `IK`/`IKF`/`IKR`, diode
-//! depletion capacitance `CJO`/`VJ`/`M`/`FC`, diffusion charge `TT` and
-//! soft-recovery parameter `VP`, BJT base-resistance rolloff `RBM`/`IRB` and
-//! terminal resistances `RB`/`RC`/`RE`, JFET terminal
-//! resistances `RD`/`RS`, the Parker–Skellern channel fit `B`, and
-//! gate-junction depletion capacitance `CGS`/`CGD`/`PB`/`FC`,
-//! MOSFET terminal resistances `RD`/`RS` or `RSH` times instance `NRD`/`NRS`,
-//! level-1 channel charge from `TOX`, gate overlap capacitance
-//! `CGSO`/`CGDO`/`CGBO`, BJT base-junction depletion capacitance
-//! `CJE`/`VJE`/`MJE` and `CJC`/`VJC`/`MJC` with shared `FC`,
-//! MOSFET bulk junction depletion capacitance `CBD`/`CBS` with shared
-//! `PB`/`MJ`/`FC`, or junction geometry `CJ`/`CJSW`/`MJ`/`MJSW` with instance
-//! `AD`/`AS`/`PD`/`PS`, semiconductor temperature coefficients, and most terminal
-//! resistances, …) are **accepted
-//! and ignored rather than rejected**. OPAMP and COMP `IBIAS`/`IOS` model the
+//! be declared after the elements that use it. The parser records unsupported
+//! parameters on referenced diode, BJT, JFET, and MOSFET cards; analog adapters
+//! reject runs that use those cards rather than claiming unsupported behavior.
+//! Temperature settings and control blocks are also recorded and rejected by
+//! the adapter. See [`super::device`] for the supported equations and limits.
+//! OPAMP and COMP `IBIAS`/`IOS` model the
 //! average and signed difference of DC currents at the two input pins; `RIN`
 //! models fixed differential resistance between them, and `RINCM` models an
 //! equal fixed resistance from each input to `V−`; `CMRR` converts common-mode
@@ -154,8 +147,9 @@
 //! ## Directives and comments
 //!
 //! Plus `*` comments, `;`/`$` trailing comments, `.end`, `.ic V(node)=<v>` and
-//! `.options`/`.print`/`.tran`/`.save`/`.control`…`.endc`, which are accepted
-//! and ignored so that one deck can be handed to both this engine and ngspice.
+//! `.options`/`.print`/`.tran`/`.save`/`.control`…`.endc`. The low-level
+//! parser records temperature settings and script blocks; analog adapters reject
+//! those because this engine does not execute them.
 //!
 //! Note on the first line: a classic SPICE deck treats line 1 as a title and
 //! ignores it. This parser does not, because silently dropping an element line
@@ -201,6 +195,15 @@ pub enum AnalogError {
     Singular {
         /// The unknown at which elimination found no pivot.
         row: usize,
+    },
+    /// A device conductance into one node ran away until the matrix lost its
+    /// pivot: a junction driven by an ideal source with no series resistance.
+    /// The matrix is not singular, so this is not reported as [`Self::Singular`].
+    RunawayConductance {
+        /// The node with the largest conductance into it.
+        node: String,
+        /// That conductance, siemens.
+        siemens: f64,
     },
     /// Newton–Raphson ran out of iterations on one step of a nonlinear
     /// circuit.
@@ -269,6 +272,12 @@ impl fmt::Display for AnalogError {
                 f,
                 "circuit matrix is singular at unknown {row}: check for a floating node, \
                  a zero-ohm resistor or two voltage sources in parallel"
+            ),
+            Self::RunawayConductance { node, siemens } => write!(
+                f,
+                "conductance into node `{node}` reached {siemens:.1e} S, which no part \
+                 has: an ideal voltage source probably forward-biases a junction with no \
+                 series resistance; add the source's resistance to the netlist"
             ),
             Self::NoConvergence {
                 step,
@@ -425,7 +434,7 @@ pub struct MutualInductor {
 /// The operating point is solved at `t = 0` with [`Waveform::at`] evaluated
 /// there, which is what SPICE's `.tran` does when it is not given `uic`, so a
 /// deck starts from the same state in both engines.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Waveform {
     /// A constant. This is the only kind a routed input may drive.
     Dc(f64),
@@ -461,6 +470,97 @@ pub enum Waveform {
         /// Period, seconds.
         period: f64,
     },
+    /// `EXP(v1 v2 td1 tau1 td2 tau2)`: `v1` until `td1`, then an exponential
+    /// approach to `v2` with time constant `tau1`; from `td2` a second
+    /// exponential with time constant `tau2` is added that pulls back toward
+    /// `v1`.
+    Exp {
+        /// Initial value.
+        v1: f64,
+        /// Value the rise approaches.
+        v2: f64,
+        /// Delay before the rise starts, seconds.
+        rise_delay: f64,
+        /// Rise time constant, seconds.
+        rise_tau: f64,
+        /// Delay before the fall starts, seconds.
+        fall_delay: f64,
+        /// Fall time constant, seconds.
+        fall_tau: f64,
+    },
+    /// `PWL(t1 v1 [t2 v2 ...])`: straight lines between `(time, value)`
+    /// points, `v1` before the first point and the last value after the last
+    /// point. Times do not decrease; a time given twice is a step that holds
+    /// the earlier value at that time.
+    Pwl(Vec<(f64, f64)>),
+    /// Voltage-source PWL with a time shift (`td=`) or a repeating span (`r=`).
+    PwlWithOptions {
+        /// The `(time, value)` points.
+        points: Vec<(f64, f64)>,
+        /// The `td=` delay, seconds.
+        delay: f64,
+        /// Index of the point that `r=` names, where each repeat starts.
+        repeat_from: Option<usize>,
+    },
+    /// `SFFM(vo va fc mdi fm [td [phasem [phasec]]])`: a single-frequency FM
+    /// sine, `vo + va·sin(2π·fc·τ + phasec + mdi·sin(2π·fm·τ + phasem))` with
+    /// `τ = t - td`, for `τ > 0`, and 0 at `τ <= 0`. The phases are in
+    /// degrees.
+    ///
+    /// This is the ngspice-46 and later order, which the browser
+    /// (ngspice-47) runs. ngspice-43 to 45 read the third and fifth values
+    /// the other way round (upstream commit `b5112b18e5` put them back). The
+    /// first five values are required, with `0 <= mdi <= fc/fm`, the range
+    /// ngspice clamps `mdi` into.
+    Sffm {
+        /// Offset, volts or amps.
+        offset: f64,
+        /// Peak amplitude.
+        amplitude: f64,
+        /// Carrier frequency in hertz.
+        carrier: f64,
+        /// Modulation index.
+        index: f64,
+        /// Modulating frequency in hertz.
+        signal: f64,
+        /// `td`: seconds at 0 before the waveform starts.
+        delay: f64,
+        /// `phasem`: phase of the modulating sine, degrees.
+        signal_phase: f64,
+        /// `phasec`: phase of the carrier, degrees.
+        carrier_phase: f64,
+    },
+    /// `AM(vo vmo vma fm fc [td [phasem [phasec]]])`: an amplitude-modulated
+    /// sine, `vo + (vmo + vma·sin(2π·fm·τ + phasem))·sin(2π·fc·τ + phasec)`
+    /// with `τ = t - td`, for `τ > 0`, and 0 at `τ <= 0`. The phases are in
+    /// degrees.
+    ///
+    /// This is the ngspice-43 and later order and formula. ngspice-42 and
+    /// earlier read `AM(va vo mf fc td)` with a different formula. The first
+    /// five values are required.
+    Am {
+        /// Offset, volts or amps.
+        offset: f64,
+        /// Carrier amplitude without modulation.
+        amplitude: f64,
+        /// Peak of the modulating sine.
+        modulation: f64,
+        /// Modulating frequency in hertz.
+        signal: f64,
+        /// Carrier frequency in hertz.
+        carrier: f64,
+        /// `td`: seconds at 0 before the waveform starts.
+        delay: f64,
+        /// `phasem`: phase of the modulating sine, degrees.
+        signal_phase: f64,
+        /// `phasec`: phase of the carrier, degrees.
+        carrier_phase: f64,
+    },
+}
+
+/// A SPICE phase in degrees, in radians, with ngspice's arithmetic.
+fn radians(degrees: f64) -> f64 {
+    degrees * core::f64::consts::PI / 180.0
 }
 
 impl Waveform {
@@ -470,7 +570,80 @@ impl Waveform {
     /// from the platform's libm, for the reason [`super::device`] gives.
     pub fn at(&self, t: f64) -> f64 {
         match *self {
+            Self::Exp {
+                v1,
+                v2,
+                rise_delay,
+                rise_tau,
+                fall_delay,
+                fall_tau,
+            } => {
+                let mut value = v1;
+                if t > rise_delay {
+                    value += (v2 - v1) * (1.0 - libm::exp(-(t - rise_delay) / rise_tau));
+                }
+                if t > fall_delay {
+                    value += (v1 - v2) * (1.0 - libm::exp(-(t - fall_delay) / fall_tau));
+                }
+                value
+            }
+            Self::Pwl(ref points) => Self::pwl_at(t, points, Self::pwl_slack(t, points)),
+            Self::PwlWithOptions {
+                ref points,
+                delay,
+                repeat_from,
+            } => Self::pwl_at(
+                Self::pwl_phase(t, points, delay, repeat_from).1,
+                points,
+                Self::pwl_slack(t, points),
+            ),
             Self::Dc(value) => value,
+            Self::Sffm {
+                offset,
+                amplitude,
+                carrier,
+                index,
+                signal,
+                delay,
+                signal_phase,
+                carrier_phase,
+            } => {
+                // ngspice holds the source at 0 until the delay has passed,
+                // so the operating point sees 0 even when `vo` is not.
+                let t = t - delay;
+                if t <= 0.0 {
+                    return 0.0;
+                }
+                let tau = 2.0 * core::f64::consts::PI;
+                let (phasem, phasec) = (radians(signal_phase), radians(carrier_phase));
+                offset
+                    + amplitude
+                        * libm::sin(
+                            (tau * carrier * t + phasec)
+                                + index * libm::sin(tau * signal * t + phasem),
+                        )
+            }
+            Self::Am {
+                offset,
+                amplitude,
+                modulation,
+                signal,
+                carrier,
+                delay,
+                signal_phase,
+                carrier_phase,
+            } => {
+                // The same 0 V start as SFFM.
+                let t = t - delay;
+                if t <= 0.0 {
+                    return 0.0;
+                }
+                let tau = 2.0 * core::f64::consts::PI;
+                let (phasem, phasec) = (radians(signal_phase), radians(carrier_phase));
+                offset
+                    + (amplitude + modulation * libm::sin(tau * signal * t + phasem))
+                        * libm::sin(tau * carrier * t + phasec)
+            }
             Self::Sin {
                 offset,
                 amplitude,
@@ -542,14 +715,50 @@ impl Waveform {
     /// resumes trapezoidal from the consistent state backward Euler leaves.
     /// That is the breakpoint rule SPICE uses.
     ///
-    /// A pulse whose two levels are equal, and a sine of zero amplitude, are
-    /// constant and have no corners.
+    /// A pulse or exponential whose two levels are equal, a sine of zero
+    /// amplitude and a table of one level are constant and have no corners.
     pub fn has_corner_between(&self, from: f64, to: f64) -> bool {
         if !matches!(from.partial_cmp(&to), Some(std::cmp::Ordering::Less)) {
             return false;
         }
         match *self {
             Self::Dc(_) => false,
+            // Smooth for `t > td`. ngspice sets no breakpoint at the step
+            // from the operating point to `vo` at `td = 0`, so neither does
+            // this engine. A later start is a corner, as for a delayed sine.
+            Self::Sffm { delay, .. } | Self::Am { delay, .. } => {
+                delay > 0.0 && from < delay && to >= delay
+            }
+            Self::Exp {
+                v1,
+                v2,
+                rise_delay,
+                fall_delay,
+                ..
+            } => {
+                v1 != v2
+                    && [rise_delay, fall_delay]
+                        .iter()
+                        .any(|&corner| from < corner && corner <= to)
+            }
+            Self::Pwl(ref points) => {
+                Self::pwl_has_corner(points, from, to, false, Self::pwl_slack(to, points))
+            }
+            Self::PwlWithOptions {
+                ref points,
+                delay,
+                repeat_from,
+            } => {
+                let (from_cycles, from_time) = Self::pwl_phase(from, points, delay, repeat_from);
+                let (to_cycles, to_time) = Self::pwl_phase(to, points, delay, repeat_from);
+                Self::pwl_has_corner(
+                    points,
+                    from_time,
+                    to_time,
+                    from_cycles != to_cycles,
+                    Self::pwl_slack(to, points),
+                )
+            }
             Self::Sin {
                 amplitude, delay, ..
             } => amplitude != 0.0 && from < delay && to >= delay,
@@ -589,6 +798,124 @@ impl Waveform {
                     .any(|&corner| from_phase < corner && corner <= to_phase)
             }
         }
+    }
+
+    /// How far a solver clock at `clock` seconds can be from a table time it
+    /// was meant to land on. ngspice lands on a table time exactly, with a
+    /// breakpoint. A fixed-step clock is a sum of steps and arrives a little
+    /// to either side, which at a step would pick the value one solver step
+    /// early or late. The sum's error grows with the clock, not with the
+    /// table time, so the slack is relative to the clock. A long run would
+    /// let that swallow a short table, so the slack also stays at most 1e-3
+    /// of the shortest segment. A solver step finer than the slack, which
+    /// takes a run of more than 1e9 such steps, can still see the step one
+    /// solver step late.
+    fn pwl_slack(clock: f64, points: &[(f64, f64)]) -> f64 {
+        let shortest = points
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .filter(|&gap| gap > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        (clock.abs() * 1e-9).min(shortest * 1e-3)
+    }
+
+    /// `t`, or the time of the step (a time given twice) within `slack` of it.
+    fn pwl_snap(t: f64, points: &[(f64, f64)], slack: f64) -> f64 {
+        points
+            .windows(2)
+            .find(|pair| pair[0].0 == pair[1].0 && (t - pair[0].0).abs() <= slack)
+            .map_or(t, |pair| pair[0].0)
+    }
+
+    fn pwl_at(t: f64, points: &[(f64, f64)], slack: f64) -> f64 {
+        let Some(&(first_time, first_value)) = points.first() else {
+            return 0.0;
+        };
+        let t = Self::pwl_snap(t, points, slack);
+        if t <= first_time {
+            return first_value;
+        }
+        // First point at or after `t`; every earlier point is before it.
+        let next = points.partition_point(|&(time, _)| time < t).max(1);
+        let Some(&(t1, v1)) = points.get(next) else {
+            return points[points.len() - 1].1;
+        };
+        let (t0, v0) = points[next - 1];
+        let fraction = (t - t0) / (t1 - t0);
+        let delta = v1 - v0;
+        if delta.is_finite() {
+            v0 + delta * fraction
+        } else {
+            // Use the weighted form when the difference of two finite
+            // endpoints overflows, such as -1e308 to 1e308.
+            v0 * (1.0 - fraction) + v1 * fraction
+        }
+    }
+
+    fn pwl_has_corner(
+        points: &[(f64, f64)],
+        from: f64,
+        to: f64,
+        crosses_repeat: bool,
+        slack: f64,
+    ) -> bool {
+        let from = Self::pwl_snap(from, points, slack);
+        let to = Self::pwl_snap(to, points, slack);
+        // Every point counts, including points on a straight segment.
+        points.iter().any(|&(_, value)| value != points[0].1)
+            && (crosses_repeat
+                || points.iter().any(|&(time, _)| from < time && time <= to)
+                // A time given twice is a step. `pwl_at` holds the earlier
+                // value at that time, as ngspice does, so the jump is inside
+                // the step that leaves it.
+                || points
+                    .windows(2)
+                    .any(|pair| pair[0].0 == pair[1].0 && from <= pair[0].0 && pair[0].0 < to))
+    }
+
+    /// Maps `t` onto the PWL table time, as ngspice's `vsrcload.c` does:
+    /// subtract the delay, then, past the last point of a repeating table,
+    /// fold back into the span from the repeat point to the last point.
+    /// Returns the whole repeats counted and the table time.
+    fn pwl_phase(
+        t: f64,
+        points: &[(f64, f64)],
+        delay: f64,
+        repeat_from: Option<usize>,
+    ) -> (f64, f64) {
+        let slack = Self::pwl_slack(t, points);
+        let t = t - delay;
+        let end = points.last().map_or(0.0, |&(time, _)| time);
+        let Some(start) = repeat_from.and_then(|index| points.get(index)).map(|p| p.0) else {
+            return (0.0, t);
+        };
+        if t <= end || start >= end {
+            return (0.0, t);
+        }
+        let period = end - start;
+        let elapsed = t - start;
+        let cycles = libm::floor(elapsed / period);
+        let phase = if cycles.is_finite() {
+            elapsed - cycles * period
+        } else {
+            libm::fmod(elapsed, period)
+        };
+        // The table has a step at each repeat when its value at the last
+        // time is another one than it repeats from. That value is the first
+        // one given for the last time, so a table that steps at its last
+        // point counts. When the repeat point is itself a step, the span
+        // resumes at the last value given for it. A time on that step is
+        // still the end of the span.
+        let held = points[points.partition_point(|&(time, _)| time < end)].1;
+        let resumed = points[points.partition_point(|&(time, _)| time <= start) - 1].1;
+        let steps = repeat_from.is_some_and(|index| points[index].1 != held) || resumed != held;
+        if steps && phase <= slack {
+            return (cycles - 1.0, end);
+        }
+        if steps && period - phase <= slack {
+            return (cycles, end);
+        }
+        (cycles, phase + start)
     }
 
     /// Splits `t` into whole periods after `delay` and the phase inside the
@@ -1495,6 +1822,9 @@ pub enum ModelCard {
     Regulator(RegulatorModel),
     /// An `SW` card, ngspice's voltage-controlled switch.
     Switch(SwitchModel),
+    /// A `CSW` card, ngspice's current-controlled switch. `vt`/`vh` hold
+    /// `IT`/`IH`, in amps.
+    CurrentSwitch(SwitchModel),
 }
 
 impl ModelCard {
@@ -1510,6 +1840,7 @@ impl ModelCard {
             },
             Self::Diode(_) => "D",
             Self::Switch(_) => "SW",
+            Self::CurrentSwitch(_) => "CSW",
             Self::Bjt(model) => match model.polarity {
                 Polarity::N => "NPN",
                 Polarity::P => "PNP",
@@ -1532,7 +1863,7 @@ impl ModelCard {
 /// defaults: `NMOS` here is a working enhancement FET, whereas ngspice's
 /// level-1 defaults (`VTO = 0`) describe a device that is never off. Write a
 /// `.model` line when the deck has to mean the same thing to both engines.
-fn builtin_model(name: &str) -> Option<ModelCard> {
+pub(crate) fn builtin_model(name: &str) -> Option<ModelCard> {
     match name.to_ascii_uppercase().as_str() {
         // 1N4148-class small-signal silicon switching diode.
         "D" => Some(ModelCard::Diode(DiodeModel {
@@ -2065,9 +2396,9 @@ pub struct Jfet {
 /// solver update (no break-before-make delay).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoltageSwitchControl {
-    /// Positive sense node.
+    /// Positive sense node. Ground for a current-sensed (`W`) switch.
     pub pos: NodeRef,
-    /// Negative sense node.
+    /// Negative sense node. Ground for a current-sensed (`W`) switch.
     pub neg: NodeRef,
     /// Closing threshold in volts (`|V|` rising through `vt`).
     pub vt: f64,
@@ -2082,6 +2413,22 @@ pub struct VoltageSwitchControl {
     /// closes at `vt` itself and opens at the dropout itself. Only the
     /// normally-open rule reads it; an `SW` card never sets `invert`.
     pub strict: bool,
+    /// Contact state the operating point starts from: ngspice's `ON`
+    /// keyword. Inside the hysteresis band the switch keeps it; outside the
+    /// band the control decides, as in ngspice. Default false (open).
+    pub initially_closed: bool,
+    /// Opening threshold taken straight from an `SW` card as `VT − VH`.
+    /// `vt − vh` rebuilt from the stored `VT + VH` and `2·VH` can miss that
+    /// value by an ulp, which moves ngspice's inclusive lower edge. `None`
+    /// for the inline form, which derives its dropout from `vt − vh`.
+    pub dropout: Option<f64>,
+    /// ngspice `W`: the element whose branch current is sensed instead of
+    /// `V(pos) − V(neg)`. The thresholds are then in amps. `None` for a
+    /// voltage-sensed switch.
+    pub control: Option<String>,
+    /// Branch-current index of [`Self::control`] (see
+    /// [`Circuit::branch_index`]). Unused when `control` is `None`.
+    pub control_branch: usize,
 }
 
 /// `S<name> n1 n2 <ctrl> ron=<r> roff=<r>` — an ideal switch whose control is a
@@ -2112,11 +2459,32 @@ pub struct Switch {
     pub voltage: Option<VoltageSwitchControl>,
 }
 
+/// A vendor model parameter accepted by the parser but not used by the solver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoredModelParameter {
+    /// Source line containing the model card.
+    pub line: usize,
+    /// Model name as written in the card.
+    pub model: String,
+    /// Parameter name, normalized to uppercase.
+    pub parameter: String,
+}
+
 /// A parsed netlist: elements in file order plus the node table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Circuit {
     node_names: Vec<String>,
     node_index: BTreeMap<String, usize>,
+    /// Parameters omitted from model cards actually used by this circuit.
+    pub ignored_model_parameters: Vec<IgnoredModelParameter>,
+    /// Temperature directives that the fixed-temperature engine cannot honor.
+    pub ignored_temperature_directives: Vec<usize>,
+    /// Script blocks are not executed by the in-core adapter.
+    pub ignored_control_directives: Vec<usize>,
+    /// `(line, model)` of each element this engine models from its own
+    /// library: a built-in card used with no `.model` line, or an `X` macro.
+    /// Another SPICE engine has neither.
+    pub library_models: Vec<(usize, String)>,
     /// Resistors, in netlist order.
     pub resistors: Vec<Resistor>,
     /// Capacitors, in netlist order.
@@ -2358,7 +2726,9 @@ pub fn parse_spice_value(raw: &str) -> Option<f64> {
         None => (&text[..index], 0),
     };
     let mantissa = mantissa.strip_suffix('.').unwrap_or(mantissa);
-    format!("{mantissa}e{}", exponent + power).parse().ok()
+    format!("{mantissa}e{}", exponent.checked_add(power)?)
+        .parse()
+        .ok()
 }
 
 /// Strip a `*` comment line and any `;` / `$` trailing comment.
@@ -2413,6 +2783,10 @@ struct PendingDevice {
     as_: Option<f64>,
     pd: Option<f64>,
     ps: Option<f64>,
+    /// ngspice `S ... ON` / `W ... ON`: the switch starts closed.
+    switch_on: bool,
+    /// ngspice `W`: the element whose branch current controls the switch.
+    control: Option<String>,
 }
 
 /// A K line held until all its L elements have been parsed.
@@ -2449,9 +2823,8 @@ pub fn parse_netlist(text: &str) -> Result<Circuit, AnalogError> {
         }
         let ctx = LineCtx { number, text: line };
         // A `.control` block is ngspice's scripting language, not a circuit.
-        // Skipping it wholesale is what lets one deck drive both engines: the
-        // in-core adapter takes its run length from the manifest, ngspice
-        // takes it from the block.
+        // The parser records the block and skips its commands. Analog adapters
+        // reject it because it may change the circuit or solver settings.
         if in_control {
             if line.eq_ignore_ascii_case(".endc") {
                 in_control = false;
@@ -2469,15 +2842,36 @@ pub fn parse_netlist(text: &str) -> Result<Circuit, AnalogError> {
             match directive.to_ascii_lowercase().as_str() {
                 "end" => ended = true,
                 "ic" => parse_ic(&mut circuit, &ctx, &tokens[1..])?,
-                "model" => parse_model(&mut models, &ctx, &tokens[1..])?,
-                "control" => in_control = true,
-                // Analysis and housekeeping cards. This engine's run length,
-                // step and outputs come from the manifest, so these say
-                // nothing it can act on — but rejecting them would mean a deck
-                // cannot be shared with ngspice, which is the whole point of
-                // spelling the subset in SPICE.
-                "options" | "option" | "tran" | "op" | "print" | "plot" | "save" | "probe"
-                | "width" | "temp" | "nodeset" | "title" | "endc" => {}
+                "model" => parse_model(
+                    &mut models,
+                    &mut circuit.ignored_model_parameters,
+                    &ctx,
+                    &tokens[1..],
+                )?,
+                "control" => {
+                    circuit.ignored_control_directives.push(number);
+                    in_control = true;
+                }
+                // Temperature is fixed in this engine, so record temperature
+                // options as well as explicit .temp directives.
+                "temp" => circuit.ignored_temperature_directives.push(number),
+                "options" | "option" => {
+                    if tokens[1..].iter().any(|token| {
+                        matches!(
+                            token
+                                .split('=')
+                                .next()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "temp" | "tnom"
+                        )
+                    }) {
+                        circuit.ignored_temperature_directives.push(number);
+                    }
+                }
+                "tran" | "op" | "print" | "plot" | "save" | "probe" | "width" | "nodeset"
+                | "title" | "endc" => {}
                 _ => return Err(ctx.unsupported()),
             }
             continue;
@@ -2496,6 +2890,7 @@ pub fn parse_netlist(text: &str) -> Result<Circuit, AnalogError> {
                 | 'V'
                 | 'I'
                 | 'S'
+                | 'W'
                 | 'D'
                 | 'Q'
                 | 'M'
@@ -2710,7 +3105,7 @@ pub fn parse_netlist(text: &str) -> Result<Circuit, AnalogError> {
                     return Err(ctx.parse_err(format!("expected `{shape}`")));
                 }
                 let (np, nn) = (rest[0], rest[1]);
-                let wave = parse_source(&ctx, &rest[2..], shape)?;
+                let wave = parse_source(&ctx, &rest[2..], shape, letter)?;
                 let dc = wave.at(0.0);
                 let p = circuit.intern(np);
                 let n = circuit.intern(nn);
@@ -2811,6 +3206,8 @@ pub fn parse_netlist(text: &str) -> Result<Circuit, AnalogError> {
                     as_,
                     pd,
                     ps,
+                    switch_on: false,
+                    control: None,
                 });
             }
             'E' | 'G' => {
@@ -2916,23 +3313,70 @@ pub fn parse_netlist(text: &str) -> Result<Circuit, AnalogError> {
                     as_: None,
                     pd: None,
                     ps: None,
+                    switch_on: false,
+                    control: None,
+                });
+            }
+            'W' => {
+                let shape = "W<name> n1 n2 <vsource> <model> [ON|OFF]";
+                let rest = &tokens[1..];
+                if !(rest.len() == 4 || rest.len() == 5) || rest.iter().any(|t| t.contains('=')) {
+                    return Err(ctx.parse_err(format!("expected `{shape}`")));
+                }
+                let switch_on = match rest.get(4).map(|token| token.to_ascii_uppercase()) {
+                    None => false,
+                    Some(keyword) if keyword == "OFF" => false,
+                    Some(keyword) if keyword == "ON" => true,
+                    Some(_) => {
+                        return Err(ctx.parse_err(format!(
+                            "switch initial state `{}` must be ON or OFF",
+                            rest[4]
+                        )))
+                    }
+                };
+                let nodes = rest[..2].iter().map(|name| circuit.intern(name)).collect();
+                // The controlling source's branch is bound after the last
+                // line, with the `F` and `H` controls.
+                pending.push(PendingDevice {
+                    line: ctx.number,
+                    text: line.to_string(),
+                    letter,
+                    name: head.to_string(),
+                    nodes,
+                    model_name: rest[3].to_string(),
+                    width: None,
+                    length: None,
+                    nrd: None,
+                    nrs: None,
+                    ad: None,
+                    as_: None,
+                    pd: None,
+                    ps: None,
+                    switch_on,
+                    control: Some(rest[2].to_string()),
                 });
             }
             'S' => {
                 let digital = "S<name> n1 n2 <ctrl> ron=<r> roff=<r>";
                 let voltage = "S<name> n1 n2 nc+ nc- vt=<v> [vh=<v>] [invert=0|1] [signed=0|1] ron=<r> roff=<r>";
                 let rest = &tokens[1..];
-                // ngspice's initial-state keyword is not modelled; say so
-                // instead of reporting the digital form's syntax.
-                if rest.len() == 6
-                    && rest.iter().all(|token| !token.contains('='))
-                    && matches!(rest[5].to_ascii_uppercase().as_str(), "ON" | "OFF")
-                {
-                    return Err(ctx.unsupported());
+                // ngspice's own form, `S<name> n1 n2 nc+ nc- <model> [ON|OFF]`,
+                // carries its thresholds on a `.model SW` card that may come
+                // later. `OFF` is ngspice's default initial state.
+                let initial_state = match rest.get(5).map(|token| token.to_ascii_uppercase()) {
+                    None => Some(false),
+                    Some(keyword) if keyword == "OFF" => Some(false),
+                    Some(keyword) if keyword == "ON" => Some(true),
+                    Some(_) => None,
+                };
+                let positional = rest.iter().all(|token| !token.contains('='));
+                if rest.len() == 6 && positional && initial_state.is_none() {
+                    return Err(ctx.parse_err(format!(
+                        "switch initial state `{}` must be ON or OFF",
+                        rest[5]
+                    )));
                 }
-                // ngspice's own form, `S<name> n1 n2 nc+ nc- <model>`, carries
-                // its thresholds on a `.model SW` card that may come later.
-                if rest.len() == 5 && rest.iter().all(|token| !token.contains('=')) {
+                if let (5 | 6, true, Some(switch_on)) = (rest.len(), positional, initial_state) {
                     let nodes = rest[..4].iter().map(|name| circuit.intern(name)).collect();
                     pending.push(PendingDevice {
                         line: ctx.number,
@@ -2949,6 +3393,8 @@ pub fn parse_netlist(text: &str) -> Result<Circuit, AnalogError> {
                         as_: None,
                         pd: None,
                         ps: None,
+                        switch_on,
+                        control: None,
                     });
                     continue;
                 }
@@ -3029,6 +3475,10 @@ pub fn parse_netlist(text: &str) -> Result<Circuit, AnalogError> {
                             invert,
                             signed,
                             strict: false,
+                            initially_closed: false,
+                            dropout: None,
+                            control: None,
+                            control_branch: usize::MAX,
                         }),
                     });
                 } else {
@@ -3075,6 +3525,15 @@ pub fn parse_netlist(text: &str) -> Result<Circuit, AnalogError> {
     }
 
     bind_mutual_inductors(&mut circuit, pending_mutuals)?;
+    // An unused card does not affect this circuit. Report only omitted
+    // parameters on models referenced by a device in this netlist.
+    let used_models: std::collections::BTreeSet<String> = pending
+        .iter()
+        .map(|device| device.model_name.to_ascii_lowercase())
+        .collect();
+    circuit
+        .ignored_model_parameters
+        .retain(|item| used_models.contains(&item.model.to_ascii_lowercase()));
     bind_models(&mut circuit, &models, pending)?;
     bind_controls(&mut circuit, &controls)?;
     Ok(circuit)
@@ -3132,6 +3591,25 @@ fn bind_controls(
     for index in 0..circuit.ccvs.len() {
         let branch = resolve(circuit, 'H', index, &circuit.ccvs[index].control)?;
         circuit.ccvs[index].control_branch = branch;
+    }
+    for index in 0..circuit.switches.len() {
+        let Some(control) = circuit.switches[index]
+            .voltage
+            .as_ref()
+            .and_then(|control| control.control.clone())
+        else {
+            continue;
+        };
+        let branch = circuit.branch_index(&control).ok_or_else(|| {
+            AnalogError::Config(format!(
+                "`{}`: `{control}` carries no branch current; a W element must name a \
+                 V, L, E or H element",
+                circuit.switches[index].name
+            ))
+        })?;
+        if let Some(sense) = circuit.switches[index].voltage.as_mut() {
+            sense.control_branch = branch;
+        }
     }
     for index in 0..circuit.power_sinks.len() {
         let name = circuit.power_sinks[index].control.clone();
@@ -3208,10 +3686,13 @@ fn bind_models(
             text: &device.text,
         };
         let key = device.model_name.to_ascii_lowercase();
-        let resolved = models
-            .get(&key)
-            .copied()
-            .or_else(|| builtin_model(&device.model_name));
+        let declared = models.get(&key).copied();
+        let resolved = declared.or_else(|| builtin_model(&device.model_name));
+        if device.letter == 'X' || (declared.is_none() && resolved.is_some()) {
+            circuit
+                .library_models
+                .push((device.line, device.model_name.clone()));
+        }
         if device.letter == 'X' {
             // Only an op-amp, comparator or regulator card makes an `X` line
             // ours; any other `X` is a call into a subcircuit library.
@@ -3714,6 +4195,51 @@ fn bind_models(
                         invert: false,
                         signed: true,
                         strict: true,
+                        initially_closed: device.switch_on,
+                        dropout: Some(model.vt - model.vh),
+                        control: None,
+                        control_branch: usize::MAX,
+                    }),
+                });
+            }
+            'W' => {
+                let ModelCard::CurrentSwitch(model) = card else {
+                    return Err(wrong_kind("W"));
+                };
+                if !(model.ron.is_finite()
+                    && model.ron > 0.0
+                    && model.roff.is_finite()
+                    && model.roff > 0.0)
+                {
+                    return Err(ctx.parse_err("a switch model needs RON > 0 and ROFF > 0"));
+                }
+                if !model.vt.is_finite() || !model.vh.is_finite() {
+                    return Err(ctx.parse_err("a current switch model needs finite IT and IH"));
+                }
+                if model.vh < 0.0 {
+                    return Err(ctx.unsupported());
+                }
+                // The `SW` band rule on the signed branch current: close
+                // above `IT + IH`, open below `IT − IH`.
+                circuit.switches.push(Switch {
+                    name: device.name,
+                    a: device.nodes[0],
+                    b: device.nodes[1],
+                    ctrl: String::new(),
+                    ron: model.ron,
+                    roff: model.roff,
+                    voltage: Some(VoltageSwitchControl {
+                        pos: None,
+                        neg: None,
+                        vt: model.vt + model.vh,
+                        vh: 2.0 * model.vh,
+                        invert: false,
+                        signed: true,
+                        strict: true,
+                        initially_closed: device.switch_on,
+                        dropout: Some(model.vt - model.vh),
+                        control: device.control,
+                        control_branch: usize::MAX,
                     }),
                 });
             }
@@ -3723,18 +4249,23 @@ fn bind_models(
     Ok(())
 }
 
-/// Parse the value part of a `V`/`I` line: `[dc] <value>`, `SIN(...)` or
-/// `PULSE(...)`.
+/// Parse the value part of a `V`/`I` line: `[dc] <value>`, `SIN(...)`,
+/// `PULSE(...)`, `EXP(...)`, `PWL(...)`, `SFFM(...)` or `AM(...)`.
 ///
 /// SPICE allows the argument list to be written with or without commas and
 /// with the parenthesis detached from the keyword (`SIN (0 5 1k)`), so the
 /// tokens are re-joined and split on the punctuation rather than trusted to
 /// arrive one per argument.
-fn parse_source(ctx: &LineCtx<'_>, tokens: &[&str], shape: &str) -> Result<Waveform, AnalogError> {
+fn parse_source(
+    ctx: &LineCtx<'_>,
+    tokens: &[&str],
+    shape: &str,
+    letter: char,
+) -> Result<Waveform, AnalogError> {
     let joined = tokens.join(" ");
     let upper = joined.trim().to_ascii_uppercase();
 
-    for keyword in ["SIN", "PULSE"] {
+    for keyword in ["SIN", "PULSE", "EXP", "PWL", "SFFM", "AM"] {
         let Some(rest) = upper.strip_prefix(keyword) else {
             continue;
         };
@@ -3743,17 +4274,161 @@ fn parse_source(ctx: &LineCtx<'_>, tokens: &[&str], shape: &str) -> Result<Wavef
             continue;
         }
         let body = joined.trim()[joined.trim().len() - rest.len()..].trim();
-        let body = body
-            .strip_prefix('(')
-            .and_then(|inner| inner.strip_suffix(')'))
-            .ok_or_else(|| ctx.parse_err(format!("`{keyword}(` is missing its closing `)`")))?;
+        let missing_paren = || ctx.parse_err(format!("`{keyword}(` is missing its closing `)`"));
+        let normalized;
+        let (body, options) = if keyword == "PWL" {
+            // ngspice reads the `r=` and `td=` options both inside and after
+            // the parentheses, with or without spaces around `=`.
+            let (inner, after) = body[1..].split_once(')').ok_or_else(missing_paren)?;
+            if inner.contains('(') || after.contains(['(', ')']) {
+                return Err(ctx.parse_err("unexpected parenthesis in PWL source"));
+            }
+            if !after.trim().is_empty() && !after.contains('=') {
+                return Err(ctx.parse_err("expected PWL options after the closing `)`"));
+            }
+            normalized = format!("{inner} {after}")
+                .split('=')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("=");
+            let split = normalized.find('=').map_or(normalized.len(), |equals| {
+                normalized[..equals]
+                    .rfind([',', ' ', '\t'])
+                    .map_or(0, |space| space + 1)
+            });
+            normalized.split_at(split)
+        } else {
+            let inner = body
+                .strip_prefix('(')
+                .and_then(|inner| inner.strip_suffix(')'))
+                .ok_or_else(missing_paren)?;
+            (inner, "")
+        };
         let args: Vec<f64> = body
             .split([',', ' ', '\t'])
             .filter(|token| !token.is_empty())
             .map(|token| ctx.value(token, "source parameter"))
             .collect::<Result<_, _>>()?;
+        if args.iter().any(|value| !value.is_finite()) {
+            return Err(ctx.parse_err(format!("{keyword} parameters must be finite")));
+        }
         let arg = |index: usize, fallback: f64| args.get(index).copied().unwrap_or(fallback);
 
+        if keyword == "PWL" {
+            if args.is_empty() || args.len() % 2 != 0 {
+                return Err(ctx.parse_err("expected `PWL(t1 v1 [t2 v2 ...])`"));
+            }
+            let points: Vec<(f64, f64)> = args.chunks(2).map(|pair| (pair[0], pair[1])).collect();
+            if points[0].0 < 0.0 {
+                return Err(ctx.parse_err("PWL times must not be negative"));
+            }
+            if points.windows(2).any(|pair| pair[1].0 < pair[0].0) {
+                return Err(ctx.parse_err(
+                    "PWL times must not decrease from point to point; give a time twice to draw a step",
+                ));
+            }
+            if options.is_empty() {
+                return Ok(Waveform::Pwl(points));
+            }
+            if letter == 'I' {
+                return Err(ctx.parse_err("PWL options `r=` and `td=` require a voltage source"));
+            }
+            let (delay, repeat_from) = parse_pwl_options(ctx, options, &points)?;
+            if delay == 0.0 && repeat_from.is_none() {
+                return Ok(Waveform::Pwl(points));
+            }
+            return Ok(Waveform::PwlWithOptions {
+                points,
+                delay,
+                repeat_from,
+            });
+        }
+        if keyword == "EXP" {
+            // SPICE defaults `tau1`, `td2` and `tau2` to the `.tran` print
+            // step. This engine takes its step from the manifest and ignores
+            // `.tran`, so a default here would not be the one ngspice uses.
+            if args.len() != 6 {
+                return Err(ctx.parse_err(
+                    "expected `EXP(v1 v2 td1 tau1 td2 tau2)` with all six values; the SPICE \
+                     defaults depend on the `.tran` step, which this engine does not read",
+                ));
+            }
+            let (rise_delay, rise_tau, fall_delay, fall_tau) = (args[2], args[3], args[4], args[5]);
+            if rise_delay < 0.0 || fall_delay < rise_delay {
+                return Err(ctx.parse_err("EXP needs 0 <= td1 <= td2"));
+            }
+            if rise_tau <= 0.0 || fall_tau <= 0.0 {
+                return Err(ctx.parse_err("EXP time constants must be positive"));
+            }
+            return Ok(Waveform::Exp {
+                v1: args[0],
+                v2: args[1],
+                rise_delay,
+                rise_tau,
+                fall_delay,
+                fall_tau,
+            });
+        }
+
+        if keyword == "SFFM" {
+            // SPICE defaults `fc` and `fm` from the `.tran` stop time, which
+            // this engine does not read, so the first five values are
+            // required. ngspice-43 to 45 read the third and fifth values the
+            // other way round; this follows ngspice-46 and later.
+            if !(5..=8).contains(&args.len()) {
+                return Err(ctx.parse_err(
+                    "expected `SFFM(vo va fc mdi fm [td [phasem [phasec]]])` (ngspice-46 \
+                     order) with at least the first five values; the SPICE defaults depend \
+                     on the `.tran` stop time",
+                ));
+            }
+            let (carrier, index, signal) = (args[2], args[3], args[4]);
+            if carrier <= 0.0 || signal <= 0.0 {
+                return Err(ctx.parse_err("SFFM frequencies must be positive"));
+            }
+            // ngspice clamps `mdi` into `0..=fc/fm` with a warning; refuse it
+            // instead of silently changing the deck.
+            if index < 0.0 || index > carrier / signal {
+                return Err(ctx
+                    .parse_err("SFFM needs 0 <= mdi <= fc/fm; ngspice clamps it into that range"));
+            }
+            return Ok(Waveform::Sffm {
+                offset: args[0],
+                amplitude: args[1],
+                carrier,
+                index,
+                signal,
+                delay: arg(5, 0.0),
+                signal_phase: arg(6, 0.0),
+                carrier_phase: arg(7, 0.0),
+            });
+        }
+        if keyword == "AM" {
+            // ngspice-43 changed the `AM` argument list and formula outright;
+            // this follows ngspice-43 and later. As for SFFM, the SPICE
+            // defaults for `fm` and `fc` depend on the `.tran` stop time.
+            if !(5..=8).contains(&args.len()) {
+                return Err(ctx.parse_err(
+                    "expected `AM(vo vmo vma fm fc [td [phasem [phasec]]])` (ngspice-43 \
+                     order) with at least the first five values; the SPICE defaults depend \
+                     on the `.tran` stop time",
+                ));
+            }
+            let (signal, carrier) = (args[3], args[4]);
+            if carrier <= 0.0 || signal <= 0.0 {
+                return Err(ctx.parse_err("AM frequencies must be positive"));
+            }
+            return Ok(Waveform::Am {
+                offset: args[0],
+                amplitude: args[1],
+                modulation: args[2],
+                signal,
+                carrier,
+                delay: arg(5, 0.0),
+                signal_phase: arg(6, 0.0),
+                carrier_phase: arg(7, 0.0),
+            });
+        }
         if keyword == "SIN" {
             if args.len() < 3 || args.len() > 5 {
                 return Err(ctx.parse_err("expected `SIN(vo va freq [td [theta]])`"));
@@ -3799,22 +4474,79 @@ fn parse_source(ctx: &LineCtx<'_>, tokens: &[&str], shape: &str) -> Result<Wavef
         _ => {
             return Err(ctx.parse_err(format!(
                 "expected `{shape}`, where `<source>` is `[dc] <value>`, \
-                 `SIN(vo va freq [td [theta]])` or `PULSE(v1 v2 [td [tr [tf [pw [per]]]]])`"
+                 `SIN(vo va freq [td [theta]])`, `PULSE(v1 v2 [td [tr [tf [pw [per]]]]])`, \
+                 `EXP(v1 v2 td1 tau1 td2 tau2)`, `PWL(t1 v1 [t2 v2 ...]) [r=t] [td=t]`, \
+                 `SFFM(vo va fm mdi fc)` or `AM(vo vmo vma fm fc)`"
             )))
         }
     };
-    Ok(Waveform::Dc(ctx.value(raw, "source value")?))
+    let value = ctx.value(raw, "source value")?;
+    if !value.is_finite() {
+        return Err(ctx.parse_err("source value must be finite"));
+    }
+    Ok(Waveform::Dc(value))
+}
+
+/// Parse the `r=` and `td=` options that follow a PWL table, with the
+/// checks ngspice's `vsrcpar.c` makes: `r` must name a point before the last
+/// one, and `r` below -0.5 (ngspice's `r=-1`) turns repeating off.
+fn parse_pwl_options(
+    ctx: &LineCtx<'_>,
+    options: &str,
+    points: &[(f64, f64)],
+) -> Result<(f64, Option<usize>), AnalogError> {
+    let (mut delay, mut repeat) = (None, None);
+    for option in options.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
+        let (key, raw) = option.split_once('=').unwrap_or((option, ""));
+        let slot = match key.to_ascii_lowercase().as_str() {
+            "r" => &mut repeat,
+            "td" => &mut delay,
+            _ => {
+                return Err(ctx.parse_err(format!(
+                    "PWL option `{option}` is not `r=<time>` or `td=<delay>`; the \
+                     options follow the points"
+                )))
+            }
+        };
+        if slot.is_some() {
+            return Err(ctx.parse_err(format!("PWL option `{key}=` is given twice")));
+        }
+        if raw.contains('=') {
+            return Err(ctx.parse_err(format!("malformed PWL option `{option}`")));
+        }
+        let value = ctx.value(raw, "PWL option")?;
+        if !value.is_finite() {
+            return Err(ctx.parse_err("PWL parameters must be finite"));
+        }
+        *slot = Some(value);
+    }
+    let delay = delay.unwrap_or(0.0);
+    let repeat_from = match repeat {
+        None => None,
+        Some(r) if r < -0.5 => None,
+        Some(r) => {
+            let last = points[points.len() - 1].0;
+            if r >= last {
+                return Err(ctx.parse_err("PWL r= must be before the last point"));
+            }
+            let index = points
+                .iter()
+                .position(|&(time, _)| time == r)
+                .ok_or_else(|| ctx.parse_err("PWL r= must be the time of one of the points"))?;
+            Some(index)
+        }
+    };
+    Ok((delay, repeat_from))
 }
 
 /// Parse `.model <name> <type>(<param>=<value> ...)`.
 ///
-/// Unknown parameters are accepted and dropped on purpose: a vendor model card
-/// carries a dozen charge and temperature parameters this engine has no term
-/// for, and refusing the card would mean the user has to hand-edit every
-/// datasheet model to run it. The docs say what survives; [`super::device`]
-/// says what it costs.
+/// Unknown diode, BJT, JFET, and MOS model parameters are recorded as omissions.
+/// Analog adapters reject runs using them. The low-level parser keeps the
+/// record available to its caller.
 fn parse_model(
     models: &mut BTreeMap<String, ModelCard>,
+    omissions: &mut Vec<IgnoredModelParameter>,
     ctx: &LineCtx<'_>,
     tokens: &[&str],
 ) -> Result<(), AnalogError> {
@@ -3861,10 +4593,11 @@ fn parse_model(
         "LDOADJ" => ModelCard::Regulator(RegulatorModel::defaults(RegulatorKind::LinearAdjustable)),
         "BUCK" => ModelCard::Regulator(RegulatorModel::defaults(RegulatorKind::Buck)),
         "SW" => ModelCard::Switch(SwitchModel::default()),
+        "CSW" => ModelCard::CurrentSwitch(SwitchModel::default()),
         other => {
             return Err(ctx.parse_err(format!(
                 "`.model` type `{other}` is not one of `D`, `NPN`, `PNP`, `NMOS`, `PMOS`, `NJF`, `PJF`, \
-                 `SW`, `OPAMP`, `COMP`, `LDO`, `LDOADJ`, `BUCK`"
+                 `SW`, `CSW`, `OPAMP`, `COMP`, `LDO`, `LDOADJ`, `BUCK`"
             )))
         }
     };
@@ -3915,6 +4648,15 @@ fn parse_model(
             (ModelCard::Switch(_), other) => {
                 return Err(ctx.parse_err(format!(
                     "switch model parameter `{other}` is not one of `VT`, `VH`, `RON`, `ROFF`"
+                )))
+            }
+            (ModelCard::CurrentSwitch(model), "IT") => model.vt = value,
+            (ModelCard::CurrentSwitch(model), "IH") => model.vh = value,
+            (ModelCard::CurrentSwitch(model), "RON") => model.ron = value,
+            (ModelCard::CurrentSwitch(model), "ROFF") => model.roff = value,
+            (ModelCard::CurrentSwitch(_), other) => {
+                return Err(ctx.parse_err(format!(
+                    "current switch model parameter `{other}` is not one of `IT`, `IH`, `RON`, `ROFF`"
                 )))
             }
             (ModelCard::Diode(model), "IS") => model.is = value,
@@ -4102,7 +4844,14 @@ fn parse_model(
                      `adapter: external_process` with `tools/cosim/labwired_ngspice.py`"
                 )))
             }
-            _ => {}
+            (ModelCard::Mos(_), "LEVEL") | (ModelCard::Jfet(_), "LEVEL") => {}
+            (ModelCard::Diode(_) | ModelCard::Bjt(_) | ModelCard::Mos(_) | ModelCard::Jfet(_), _) => {
+                omissions.push(IgnoredModelParameter {
+                    line: ctx.number,
+                    model: name.to_string(),
+                    parameter: param.clone(),
+                });
+            }
         }
     }
 

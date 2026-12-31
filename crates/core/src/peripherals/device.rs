@@ -23,11 +23,11 @@
 //! produced the duplication directly: a component that wanted to watch pad
 //! edges on both ESP32 families had to write the same `impl` twice, because
 //! the two families each owned a private copy of the same three-line contract.
-//! Six components did (`servo`, `ws2812`, `step_dir_motor`, `h_bridge_motor`,
-//! `unipolar_stepper`, `ili9341_parallel`) and every call site that accepted
+//! Five components did (`servo`, `ws2812`, `stepper`, `declarative_h_bridge`,
+//! `ili9341_parallel`) and every call site that accepted
 //! an observer carried a two-trait bound (`SystemBus::install_gpio_observer`,
 //! `AttachCtx::install_gpio_observer`) that no third family could satisfy
-//! without a third declaration and a third `impl` on all six.
+//! without a third declaration and a third `impl` on each.
 //!
 //! What is here
 //! ============
@@ -87,11 +87,42 @@ pub trait I2cSlaveHost {
 }
 
 pub trait I2cDevice: Send {
+    /// Why this model can no longer answer, naming the part. `None`: healthy.
+    /// The bus calls return plain bytes, so a model that failed inside one
+    /// reports it here and the runtime stops the run.
+    fn fault(&self) -> Option<&str> {
+        None
+    }
+
+    /// Full protocol/device state for a mid-flight runtime resume. Unknown
+    /// models decline instead of pretending their mutable state is empty.
+    /// Decorators must opt in explicitly: a wrapper can own mutable supply
+    /// or protocol state even when its readback is transparent.
+    fn runtime_snapshot(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn restore_runtime_snapshot(&mut self, _bytes: &[u8]) -> crate::SimResult<()> {
+        Err(crate::SimulationError::NotImplemented(
+            "I2C device does not support runtime snapshots".into(),
+        ))
+    }
+
     /// Optional transaction epoch. A change invalidates a controller selection.
     fn transaction_generation(&self) -> Option<u64> {
         None
     }
     fn address(&self) -> u8;
+    /// Visit every 7-bit address declared by this device (and any downstream
+    /// devices behind an I²C switch), transparently traversing decorators such
+    /// as trace and supply wrappers regardless of live power/channel state.
+    fn visit_declared_addresses(&self, f: &mut dyn FnMut(u8)) {
+        if let Some(inner) = self.wrapped_device() {
+            inner.visit_declared_addresses(f);
+        } else {
+            f(self.address());
+        }
+    }
     fn read(&mut self) -> u8;
     fn write(&mut self, data: u8);
     fn start(&mut self) {}
@@ -294,6 +325,41 @@ pub struct DeviceSupplyRail {
     pub max_v: f64,
 }
 
+/// GPIO ownership per attached slave, in controller attachment order.
+/// An undriven pin only releases a device if GPIO previously drove it.
+/// This leaves explicitly selected devices and unwired CS pins alone.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpiCsOutputs(Vec<bool>);
+
+impl SpiCsOutputs {
+    /// Apply a sampled CS level and report a release edge.
+    pub(crate) fn sync(
+        &mut self,
+        index: usize,
+        device: &mut dyn SpiDevice,
+        level: Option<bool>,
+    ) -> bool {
+        if index >= self.0.len() {
+            self.0.resize(index + 1, false);
+        }
+        let driven = std::mem::replace(&mut self.0[index], level.is_some());
+        let selected = match level {
+            Some(high) => device.cs_selected_at(high),
+            None if driven => false,
+            None => return false,
+        };
+        match (device.is_selected(), selected) {
+            (false, true) => device.cs_select(),
+            (true, false) => {
+                device.cs_release();
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 /// Trait implemented by simulated SPI devices (peripherals attached to an SPI bus).
 ///
 /// For v1, CS-pin-aware routing is not implemented: all transfers are broadcast
@@ -301,6 +367,13 @@ pub struct DeviceSupplyRail {
 /// correct for single-device labs (MAX31855 alone).  CS-aware routing is noted
 /// as a Phase 2 follow-up.
 pub trait SpiDevice: Send {
+    /// Why this model can no longer answer, naming the part. `None`: healthy.
+    /// The bus calls return plain bytes, so a model that failed inside one
+    /// reports it here and the runtime stops the run.
+    fn fault(&self) -> Option<&str> {
+        None
+    }
+
     /// Explicit capability for a generic routed supply gate. The model must
     /// reset its volatile state on cutoff/restore and expose its actual power
     /// state. Unimplemented devices refuse routed power at attachment.
@@ -552,6 +625,17 @@ pub trait UartStreamHost {
     /// seams should use `try_attach_stream_device` instead.
     fn attach_stream_device(&mut self, dev: Box<dyn UartStreamDevice>);
 
+    /// Wire an RS-485 transceiver (`uart_transceiver` primitive) between this
+    /// UART and its stream peers. The default refuses: only a model that gates
+    /// its TX and peer RX through [`crate::peripherals::rs485::Rs485Gate`] can
+    /// honour DE and /RE.
+    fn try_set_rs485_gate(
+        &mut self,
+        _gate: crate::peripherals::rs485::Rs485Gate,
+    ) -> Result<(), String> {
+        Err("this UART model has no RS-485 transceiver gate".into())
+    }
+
     /// Stop mirroring TX to the console/capture sink. A cross-linked UART
     /// carries raw protocol octets, not console text, and letting those into
     /// the serial monitor floods it with binary that looks identical on both
@@ -603,6 +687,19 @@ pub fn inject_remote_into(
 
 /// A device that emits bytes through the UART's RX path (e.g. a GPS module).
 pub trait UartStreamDevice: Send {
+    /// Why this model can no longer answer, naming the part. `None`: healthy.
+    /// The bus calls return plain bytes, so a model that failed inside one
+    /// reports it here and the runtime stops the run.
+    fn fault(&self) -> Option<&str> {
+        None
+    }
+
+    /// The current value of an integer variable this model lets a manifest
+    /// observe. `None`: it has no such variable.
+    fn observed(&self, _name: &str) -> Option<i64> {
+        None
+    }
+
     /// Epoch for a dedicated stream; a change invalidates delivered host RX.
     fn stream_generation(&self) -> Option<u64> {
         None

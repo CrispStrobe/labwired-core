@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# The guest prints S31 only after checking output-enable, set and clear.
+schema_version: "1.2"
+inputs:
+  system: "../../configs/systems/esp-mosaico.yaml"
+  firmware: "../../target/esp32s31-io.elf"
+limits:
+  max_steps: 500000
+  max_cycles: 500000
+assertions:
+  - uart_contains: "S31\n"
+  - memory_value: { address: 0x20583034, mask: 8, expected_value: 8 }
+  - memory_value: { address: 0x20583004, mask: 8, expected_value: 0 }

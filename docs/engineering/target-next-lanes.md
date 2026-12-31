@@ -11,6 +11,23 @@ These are proposed task contracts, not ownership claims or passing receipts.
 Refresh the default branch and open PRs before starting; shared behavior lands
 in the engine first, followed by an explicit qualified consumer pin.
 
+## Integration checkpoint for 2026-12-26
+
+The sync candidate combines fork main `390f0529` with upstream `7a608457`.
+It carries the upstream semihosting API and exercises snapshot restore and
+repeat exit. PR #324 includes the full history and regression tests of #320.
+
+1. Qualify the exact candidate with Core CI, workspace shards and Core Perf.
+   Check both instruction-cost modes, real-time factor and the Pico retirement
+   ratio separately. The job summary records source identity, status hashes and
+   Pico counts. Retrieve the detailed board report within two days.
+2. Run the source-built SAMD native game and verify active input, display
+   updates and recovery in the browser consumer before changing its engine pin.
+   Idle throughput alone cannot establish input latency or frame delivery.
+3. For #11, keep nRF54LM20A simulation coverage separate from board evidence.
+   A physical comparison needs a matched firmware, capture and model revision.
+   The new inventory entry supplies no new hardware measurement.
+
 ## nRF52 TEMP result and event-latch semantics — candidate 2026-11-13
 
 Claim and implementation in one change. Scope: `nrf52/temp.rs`, this contract

@@ -3,8 +3,7 @@ name: Core auto-merge queue refresh
 # Only the default branch runs this workflow. Do not check out PR code.
 # Refresh at most one small, green PR per run to avoid a CI stampede.
 on:
-  schedule:
-    - cron: "*/10 * * * *"
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   workflow_dispatch:
     inputs:
       dry_run:

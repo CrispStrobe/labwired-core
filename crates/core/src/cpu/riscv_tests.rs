@@ -183,9 +183,20 @@ fn standard_rv32_profile_exposes_cycle_csr() {
     assert_eq!(cpu.read_csr(0x000), None);
 }
 
+/// Every profile built as a single hart reads `mhartid` 0. A second hart
+/// exists only through `RiscV::attach_smp` (see `system::riscv_smp`).
+const SINGLE_HART_PROFILES: [RiscVCoreProfile; 6] = [
+    RiscVCoreProfile::StandardRv32,
+    RiscVCoreProfile::Esp32C3,
+    RiscVCoreProfile::Rv32e,
+    RiscVCoreProfile::QingkeV4,
+    RiscVCoreProfile::QingkeV4F,
+    RiscVCoreProfile::EspressifHp,
+];
+
 #[test]
-fn mhartid_reads_zero_for_all_riscv_profiles() {
-    for profile in [RiscVCoreProfile::StandardRv32, RiscVCoreProfile::Esp32C3] {
+fn mhartid_reads_zero_on_single_hart_profiles() {
+    for profile in SINGLE_HART_PROFILES {
         let mut bus = SystemBus::new();
         bus.flash.data = READ_MHARTID_X7.to_le_bytes().to_vec();
         let mut cpu = RiscV::new_for(profile);
@@ -203,7 +214,7 @@ fn mhartid_reads_zero_for_all_riscv_profiles() {
 
 #[test]
 fn mhartid_write_traps_for_all_riscv_profiles() {
-    for profile in [RiscVCoreProfile::StandardRv32, RiscVCoreProfile::Esp32C3] {
+    for profile in SINGLE_HART_PROFILES {
         let mut bus = SystemBus::new();
         bus.flash.data = WRITE_MHARTID_X5.to_le_bytes().to_vec();
         let mut cpu = RiscV::new_for(profile);
@@ -448,9 +459,7 @@ fn test_riscv_external_irq_line_vectored_and_mret_restores_mie() {
 }
 
 #[test]
-fn test_riscv_wfi_is_nop() {
-    // WFI must decode and execute as a no-op (PC advances by 4); the idle
-    // task's WFI spin relies on this.
+fn test_riscv_wfi_advances_to_resume_pc() {
     assert_eq!(
         crate::decoder::riscv::decode_rv32(0x1050_0073),
         crate::decoder::riscv::Instruction::Wfi
@@ -462,7 +471,7 @@ fn test_riscv_wfi_is_nop() {
     cpu.pc = 0x0;
     let mut machine = Machine::new(cpu, bus);
     machine.step().unwrap();
-    assert_eq!(machine.cpu.pc, 0x4, "WFI advances PC like a NOP");
+    assert_eq!(machine.cpu.pc, 0x4, "WFI saves the next PC");
 }
 
 #[test]
@@ -738,6 +747,29 @@ fn c3_update_poll_fixture() -> (RiscV, SystemBus) {
     cpu.x[7] = 1 << 30;
     cpu.x[10] = bus.ram.base_addr as u32;
     (cpu, bus)
+}
+
+#[test]
+fn exact_rv32_window_stops_at_the_timer_write_with_and_without_metrics() {
+    for observed in [false, true] {
+        let (mut cpu, mut bus) = c3_update_poll_fixture();
+        let metrics = std::sync::Arc::new(crate::metrics::PerformanceMetrics::new());
+        let mut observers: Vec<std::sync::Arc<dyn crate::SimulationObserver>> = Vec::new();
+        if observed {
+            observers.push(metrics.clone());
+        }
+        let cfg = crate::SimulationConfig {
+            peripheral_tick_interval: 64,
+            decode_cache_enabled: true,
+            ..Default::default()
+        };
+        bus.batch_stop.arm(&[]);
+        let retired = cpu.step_batch(&mut bus, &observers, &cfg, 64).unwrap();
+        assert!(bus.batch_stop.disarm());
+        assert_eq!(retired, 1);
+        assert_eq!(cpu.pc, 4);
+        assert_eq!(metrics.get_instructions(), u64::from(observed));
+    }
 }
 
 fn c3_update_poll_lockstep(cpu: &mut RiscV, bus: &mut SystemBus, cycles: u64) {
@@ -1394,6 +1426,24 @@ fn riscv_extra_mem_fetch_window_sees_self_modifying_store() {
         let off = i * 4;
         iram.data[off..off + 4].copy_from_slice(&w.to_le_bytes());
     }
+    // The store and its target can be decoded together. Invalidation
+    // must discard the unretired suffix even within a single batch.
+    let mut cached_bus = SystemBus::new();
+    let mut cached_iram = LinearMemory::new(0x100, IRAM as u64);
+    cached_iram.data.copy_from_slice(&iram.data);
+    cached_iram.data[24..28].copy_from_slice(&0x0010_0073u32.to_le_bytes()); // EBREAK ends decode
+    cached_bus.extra_mem.push(cached_iram);
+    let mut cached = RiscV::new();
+    cached.pc = IRAM;
+    assert_eq!(
+        cached
+            .try_step_cached_blocks(&mut cached_bus, 6, false, 0, 0, false)
+            .unwrap(),
+        6
+    );
+    assert_eq!(cached.pc, IRAM + 24);
+    assert_eq!(cached.read_reg(7), 1);
+
     bus.extra_mem.push(iram);
 
     let mut cpu = RiscV::new();
@@ -1568,6 +1618,37 @@ fn store_spin_window_matches_interpreter_state_and_accounting() {
 }
 
 #[test]
+fn store_spin_cache_rechecks_code_address_and_accounting() {
+    let (mut cpu, mut bus) = store_spin_fixture();
+    let config = crate::SimulationConfig::default();
+    for _ in 0..3 {
+        cpu.step(&mut bus, &[], &config).unwrap();
+    }
+    assert_eq!(cpu.try_store_spin_window(&mut bus, 6), 6);
+    assert!(cpu.store_spin_decode.is_some());
+    let saved_sp = cpu.x[2];
+    let before = bus.access_counts();
+    cpu.x[2] = 0x6000_0000;
+    assert_eq!(cpu.try_store_spin_window(&mut bus, 6), 0);
+    assert_eq!(bus.access_counts(), before);
+    cpu.x[2] = saved_sp;
+    // Replace each compressed instruction in the live window with C.NOP.
+    let start = cpu.pc.wrapping_sub(cpu.fetch_base) as usize;
+    let original = cpu.fetch_bytes;
+    for offset in [0, 2, 4] {
+        cpu.fetch_bytes[start + offset..start + offset + 2].copy_from_slice(&[1, 0]);
+        assert_eq!(cpu.try_store_spin_window(&mut bus, 6), 0);
+        assert_eq!(bus.access_counts(), before);
+        cpu.fetch_bytes = original;
+    }
+    // A changed stack pointer must select the new in-range destination.
+    cpu.x[2] += 4;
+    let value = cpu.x[10].wrapping_add(1);
+    assert_eq!(cpu.try_store_spin_window(&mut bus, 6), 6);
+    assert_eq!(&bus.ram.data[0x8c..0x90], &value.to_le_bytes());
+}
+
+#[test]
 fn store_spin_window_refuses_non_ram_and_changing_base() {
     let config = crate::SimulationConfig::default();
     let (mut cpu, mut bus) = store_spin_fixture();
@@ -1671,6 +1752,28 @@ fn spin_guest_store_invalidates_hot_loop() {
     cpu.pc = SPIN_IRAM;
     cpu.step_batch(&mut bus, &[], &config, 64).unwrap();
     assert_eq!(cpu.x[5], 128);
+}
+
+#[test]
+fn spin_decode_cache_rejects_replaced_back_branch() {
+    let (mut cpu, mut bus) = spin_fixture();
+    let mut patcher = crate::memory::LinearMemory::new(256, u64::from(SPIN_IRAM + 256));
+    patcher.data[..4].copy_from_slice(&0x0073_2023u32.to_le_bytes()); // sw x7,0(x6)
+    bus.extra_mem.push(patcher);
+    let config = crate::SimulationConfig::default();
+    cpu.step_batch(&mut bus, &[], &config, 64).unwrap();
+    // The first batch starts cold and only populates the fetch window.
+    assert_eq!(cpu.try_spin_window(&bus, 64), 64);
+    assert!(cpu.spin_window_decode.is_some());
+
+    cpu.x[6] = SPIN_IRAM + 4;
+    cpu.x[7] = 0xffdf_f0ef; // jal x1,-4 changes the link register
+    cpu.pc = SPIN_IRAM + 256;
+    cpu.step(&mut bus, &[], &config).unwrap();
+    cpu.pc = SPIN_IRAM;
+    cpu.step_batch(&mut bus, &[], &config, 64).unwrap();
+    assert_eq!(cpu.try_spin_window(&bus, 64), 0);
+    assert_eq!(cpu.x[1], SPIN_IRAM + 8);
 }
 
 #[test]
@@ -2288,6 +2391,11 @@ fn riscv_profile_is_selected_from_the_chip_descriptor() {
         "ESP32 parts keep the vendor profile regardless of the ISA string"
     );
     assert_eq!(
+        RiscVCoreProfile::for_chip(&chip("esp32s31", Some("rv32imafc_zba_zbb_zbs_zcb_zcmp"))),
+        RiscVCoreProfile::EspressifHp,
+        "an ESP32 rv32imafc core runs the Espressif high-performance profile"
+    );
+    assert_eq!(
         RiscVCoreProfile::for_chip(&chip("arty-litex-vexriscv", Some("rv32im"))),
         RiscVCoreProfile::StandardRv32,
         "a generic rv32 core runs the standard profile"
@@ -2693,4 +2801,26 @@ fn qingke_pfic_ignores_a_disabled_line_and_is_resolved_for_ch32v00x_only() {
     assert!(crate::cpu::qingke_pfic::QingKePfic::for_chip(&chip));
     chip.name = "ch32v203c8t6".into();
     assert!(!crate::cpu::qingke_pfic::QingKePfic::for_chip(&chip));
+}
+
+#[test]
+fn idle_wfi_mtip_matches_stepping_without_retiring_the_resume_pc() {
+    let run = |fast| {
+        let mut bus = SystemBus::empty();
+        bus.flash.data = vec![0; 0x100];
+        bus.write_u32(0, 0x1050_0073).unwrap();
+        bus.write_u32(4, 0x0010_0093).unwrap(); // addi x1,x0,1
+        let mut cpu = RiscV::new();
+        cpu.mtimecmp = 32;
+        cpu.mie = 1 << 7;
+        cpu.mstatus = 1 << 3;
+        cpu.mtvec = 0x40;
+        let mut m = Machine::new(cpu, bus);
+        m.config.idle_fast_forward_enabled = fast;
+        m.run(Some(32)).unwrap();
+        assert_eq!(m.cpu.idle_fast_forward_budget(&m.bus), None);
+        (m.cpu.pc, m.cpu.mepc, m.cpu.x[1], m.cpu.mtime)
+    };
+    assert_eq!(run(true), run(false));
+    assert_eq!(run(true), (0x40, 4, 0, 32));
 }

@@ -32,6 +32,7 @@ pub type WindowRunner<'a, C> = dyn FnMut(
 struct AdvanceState {
     fuel_consumed: u64,
     primary_work: InstructionWork,
+    idle_dispatches: u64,
     secondary_steps: u64,
     idle_cycles: u64,
     cpu_batches: u64,
@@ -144,7 +145,15 @@ impl AdvanceState {
         self.primary_work = work;
         self.secondary_steps = secondary;
         self.fuel_consumed = fuel;
+        self.idle_dispatches += u64::from(cycles > 0);
         self.idle_cycles = idle;
+    }
+
+    #[inline]
+    fn work_consumed(&self) -> u64 {
+        // Fuel includes the full idle interval. Charge only one host work unit
+        // per idle dispatch. Each such dispatch consumed at least one cycle.
+        self.fuel_consumed - self.idle_cycles + self.idle_dispatches
     }
 
     fn report<O: AdvanceOutput>(&self, stop: AdvanceStop, elapsed_cycles: u64) -> O {
@@ -212,6 +221,9 @@ impl<C: Cpu> Machine<C> {
         // that holds the core down must see its clock move to ever let it
         // up. The whole budget passes as idle time.
         let mut state = AdvanceState::default();
+        if request.limits().work == Some(0) {
+            return Ok(Some(state.report(AdvanceStop::WorkLimit, 0)));
+        }
         let fuel = request.limits().fuel;
         let cycles = request.limits().simulated_cycles;
         let (skip, stop) = match (fuel, cycles) {
@@ -244,7 +256,8 @@ impl<C: Cpu> Machine<C> {
     /// Advances the machine through its authoritative execution path.
     ///
     /// Normal stop conditions are checked before the next unit of work, in
-    /// this order: honored breakpoint, fuel limit, then simulated-cycle limit.
+    /// this order: honored breakpoint, fuel limit, simulated-cycle limit,
+    /// then the optional host-work limit.
     /// Fuel counts primary scheduling quanta plus cycles skipped by idle fast
     /// forward. A simulated-cycle limit is observed only at committed machine
     /// boundaries: CPU work is planned not to exceed the remaining budget, but
@@ -451,15 +464,11 @@ impl<C: Cpu> Machine<C> {
             // hundred steps in. Such frontends set `secondary_awaits_boot_addr`
             // and hand core 1 over at `call_start_cpu1` (`APPCPU_BOOT_ADDR`)
             // instead, which is what `release_secondary_cpu_if_requested` acts
-            // on. Drain the flag either way so it cannot fire later.
-            if crate::peripherals::esp_xtensa_common::rom_thunks::APPCPU_RESET_RELEASED
-                .with(|s| s.take())
-                && !self.secondary_awaits_boot_addr
-            {
-                if let Some(cpu1) = self.cpu_secondary.as_mut() {
-                    cpu1.unhalt();
-                }
-            }
+            // on. Drain the flag either way so it cannot fire later. The
+            // reset-held window also consumes it after each primary
+            // instruction, so a release written mid-window does not wait for
+            // this boundary.
+            self.release_secondary_cpu_if_requested();
 
             // A debug watch that latched during the previous window stops the
             // run BEFORE anything else this iteration would report. The
@@ -521,6 +530,14 @@ impl<C: Cpu> Machine<C> {
                 return Ok(state.report(AdvanceStop::CycleLimit, elapsed));
             }
 
+            if request
+                .limits()
+                .work
+                .is_some_and(|limit| state.work_consumed() >= limit)
+            {
+                return Ok(state.report(AdvanceStop::WorkLimit, elapsed));
+            }
+
             self.check_secondary_defer();
             if request.idle_policy() == IdlePolicy::Configured {
                 let fuel_remaining = request
@@ -564,7 +581,21 @@ impl<C: Cpu> Machine<C> {
             }
 
             self.bus.reset_mmio_activity_counters();
-            let window = self.plan_cpu_window_with::<H>(request, state.fuel_consumed, elapsed);
+            // Narrow CPU planning through its existing fuel clamp, which also
+            // bounds the timed-core tick-fill ceiling. The actual request is
+            // unchanged: idle planning above retains the full virtual budget.
+            let window_request = match request.limits().work {
+                Some(limit) => request.with_fuel_limit(Some(
+                    request.limits().fuel.unwrap_or(u64::MAX).min(
+                        state
+                            .fuel_consumed
+                            .saturating_add(limit - state.work_consumed()),
+                    ),
+                )),
+                None => request,
+            };
+            let window =
+                self.plan_cpu_window_with::<H>(window_request, state.fuel_consumed, elapsed);
             let count = window.steps;
             debug_assert!(count > 0);
             // Dual-core lockstep only while the secondary is active or still

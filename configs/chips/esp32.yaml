@@ -187,7 +187,7 @@ peripherals:
   # These add no behaviour: the peripherals already exist, and the Xtensa
   # builder ignores this list when wiring the bus (see the header note).
   - id: "io_mux"
-    type: "system_stub"
+    type: "esp32_io_mux"
     base_address: 0x3FF49000
     size: "4KB"
     config:
@@ -239,6 +239,7 @@ peripherals:
     type: "esp32_twai"
     base_address: 0x3FF6B000
     size: "4KB"
+    irq: 45 # ETS_CAN_INTR_SOURCE (PRO_CAN_INT_MAP @ DPORT+0x1B8)
     config:
       debug_schema: "../peripherals/esp32/twai0.yaml"
   - id: "mcpwm0"

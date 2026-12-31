@@ -19,3 +19,4 @@ models:
 - crates/firmware-sam4s-xplained-smoke
 - configs/chips/sam4s16c.yaml
 - configs/systems/sam4s-xplained.yaml
+- crates/core/src/peripherals/sam/adc4s.rs

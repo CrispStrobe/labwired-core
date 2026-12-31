@@ -6,14 +6,8 @@ name: Rust Core CI
 # explicit ubuntu-24.04 board lanes ran. This is a queue-workaround attempt,
 # not a different test environment or a gate/floor/cache-policy waiver.
 
-# Scheduled runs are gated to this repository. GitHub attributes a cron run to
-# whoever last edited the schedule, so a fork with Actions enabled mails this
-# workflow's nightly failures to a maintainer here, about a run they can
-# neither see nor stop. The schedule-reachable jobs below say
-# `github.event_name == 'schedule' && github.repository == 'w1ne/labwired-core'`
-# in place of a bare schedule arm; the PR lanes never run on a schedule and are
-# untouched, so a fork still gets full CI on its own changes.
 on:
+  # No inherited timers on the fork. See .github/FORK-CI.md.
   push:
     branches:
       - main
@@ -23,9 +17,6 @@ on:
     # ready_for_review: a draft run is the LIGHT lane (see `draft-light` names
     # below); marking the PR ready must start the full lane.
     types: [opened, synchronize, reopened, ready_for_review, labeled]
-  schedule:
-    # Nightly full integrity + feature gates (02:30 UTC).
-    - cron: "30 2 * * *"
   workflow_dispatch:
     inputs:
       run_workspace_shards:
@@ -99,7 +90,7 @@ jobs:
       # has never existed on that subcommand.
       - name: Install the released CLI
         env:
-          LABWIRED_VERSION: v0.26.0
+          LABWIRED_VERSION: v0.28.0
           LABWIRED_NO_MODIFY_PATH: "1"
         run: |
           curl -fsSL https://labwired.com/install.sh | sh
@@ -672,6 +663,7 @@ jobs:
             validation/test_bus_proof_matrix.py \
             validation/test_registry_dir.py
           python3 -m unittest discover -s scripts/tests -p test_cli_release_tag.py
+          python3 -m unittest discover -s scripts/tests -p test_prepare_rv1103_modules.py
           python3 -m unittest discover -s examples/nrf52840-secure-boot-lab -p test_make_packages.py
 
       - name: Rerun-on-runner-loss classifier unit tests
@@ -796,7 +788,10 @@ jobs:
   # Separate feature graphs compile independently so neither displaces the
   # other's tests at the 20-minute execution wall. The protected aggregate
   # below requires both jobs to succeed, including this bare workspace command.
+  # Avoid reserving test runners on a failed source or Clippy check.
+  # The always-running aggregate still requires both workers to succeed.
   pr-default-members-lib:
+    needs: pr-gate
     name: pr-default-members-lib
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04  # fork pin: PR lanes stay on the 24.04 image
@@ -860,6 +855,7 @@ jobs:
   # putting both feature graphs in one allocation hit 20 minutes after both
   # lib suites passed, before the guest/survival tail could run.
   pr-core-feature-off-tests:
+    needs: pr-gate
     name: pr-core-feature-off-tests
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
@@ -1265,15 +1261,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Keep merge bases, but omit historical file contents.
           fetch-depth: 0
+          filter: blob:none
       - name: Does this PR touch what the suites guard?
         id: scope
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          set -euo pipefail
           if [ -z "$BASE" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          changed="$(git diff --name-only "$BASE"...HEAD)"
-          if printf '%s\n' "$changed" | grep -qE '^(scripts/perf/|scripts/ci/(test_)?cortex_m_|scripts/ci/fixtures/cortex_m_|\.github/workflows/(core-ci|core-identity)\.yml$)'; then
+          changed="$(git diff --no-renames --name-only "$BASE"...HEAD)"
+          if grep -qE '^(scripts/perf/|scripts/ci/(test_)?cortex_m_|scripts/ci/fixtures/cortex_m_|\.github/workflows/(core-ci|core-identity)\.yml$)' <<< "$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1304,14 +1303,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Keep merge bases, but omit historical file contents.
           fetch-depth: 0
+          filter: blob:none
       - name: Does this PR touch the CI scripts?
         id: scope
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          set -euo pipefail
           if [ -z "$BASE" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if git diff --name-only "$BASE"...HEAD | grep -qE '^(scripts/|validation/matrix_lib/|\.github/workflows/core-ci\.yml$)'; then
+          # Let Git finish before matching. An early grep exit can give Git
+          # SIGPIPE on large diffs, and a bad base must fail the step.
+          changed="$(git diff --no-renames --name-only "$BASE"...HEAD)"
+          if grep -Eq '^(scripts/|validation/|examples/nrf52840-secure-boot-lab/|\.github/workflows/core-ci\.yml$)' <<< "$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1355,6 +1360,7 @@ jobs:
             validation/test_bus_proof_matrix.py \
             validation/test_registry_dir.py
           python3 -m unittest discover -s scripts/tests -p test_cli_release_tag.py
+          python3 -m unittest discover -s scripts/tests -p test_prepare_rv1103_modules.py
           python3 -m unittest discover -s examples/nrf52840-secure-boot-lab -p test_make_packages.py
 
   pr-gate-warm:
@@ -1711,6 +1717,7 @@ jobs:
   # `pr-default-members-lib` (the CLI's default features enable
   # event-scheduler) and by `browser-layer`.
   pr-scheduler-observable:
+    needs: pr-gate
     name: pr-scheduler-observable
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
@@ -1921,7 +1928,9 @@ jobs:
       # Full history so the changed-path check can diff against the base.
       - uses: actions/checkout@v4
         with:
+          # Keep merge bases, but omit historical file contents.
           fetch-depth: 0
+          filter: blob:none
 
       - name: Does this change touch anything a demo lab can observe?
         id: scope
@@ -1936,8 +1945,8 @@ jobs:
           # Simulator, device descriptors, chip/system configs, the labs, this
           # lane's own script and this workflow. Anything else cannot change what
           # a lab firmware sees.
-          changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(crates/|configs/|examples/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/ci/lab-smoke-from-source\.sh$|\.github/workflows/core-ci\.yml$)'; then
+          changed="$(git diff --no-renames --name-only "$BASE_SHA"...HEAD)"
+          if grep -Eq '^(crates/|configs/|examples/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/ci/lab-smoke-from-source\.sh$|\.github/workflows/core-ci\.yml$)' <<< "$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1965,6 +1974,7 @@ jobs:
         run: scripts/ci/lab-smoke-from-source.sh target/debug/labwired
 
   xiao-source-guest:
+    needs: pr-gate
     name: xiao-source-guest
     if: github.repository == 'CrispStrobe/labwired-core' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
@@ -1972,8 +1982,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Keep merge bases, but omit historical file contents.
           fetch-depth: 0
-      - name: Select changes affecting the XIAO guest
+          filter: blob:none
+      - name: Select changes affecting the XIAO and chip smoke guests
         id: scope
         env:
           EVENT: ${{ github.event_name }}
@@ -1983,18 +1995,21 @@ jobs:
           if [ "$EVENT" != pull_request ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
-            if grep -Eq '^(crates/|configs/|examples/seeed-xiao-nrf52840-sense/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/core-ci\.yml$)' <<< "$changed"; then
+            changed="$(git diff --no-renames --name-only "$BASE_SHA"...HEAD)"
+            if grep -Eq \
+                -e '^(crates/|configs/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/core-ci\.yml$)' \
+                -e '^examples/(seeed-xiao-nrf52840-sense|ci/arm-memory|stm32(l475vet6|h750zbt6|h755zit6|l052r8h6)-smoke|atsamd21[egj]1[5-8]a-smoke|atmega(168|644p|1284p)-io|esp32s31-io|esp8266-uart-smoke|kw41z-iot-activity|ch32v307vct6)/' \
+                -e '^tests/fixtures/(avr/atmega(168|644p|1284p)-|kw41z-lcd-activity|esp8266-uart-smoke|imxrt1064-teensy41-smoke)' <<< "$changed"; then
               echo "run=true" >> "$GITHUB_OUTPUT"
             else
               echo "run=false" >> "$GITHUB_OUTPUT"
-              echo "No source or XIAO input changed; source guest not required."
+              echo "No source or selected guest input changed."
             fi
           fi
       - uses: dtolnay/rust-toolchain@1.95.0
         if: steps.scope.outputs.run == 'true'
         with:
-          targets: thumbv7em-none-eabi
+          targets: thumbv7em-none-eabi, thumbv6m-none-eabi
       - uses: Swatinem/rust-cache@v2
         if: steps.scope.outputs.run == 'true'
         with:
@@ -2038,6 +2053,61 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+      # Share the existing event-scheduler CLI on PRs and manual runs.
+      # Keep each guest's results separate from the XIAO evidence.
+      - name: Install the STM32 guest compiler
+        if: steps.scope.outputs.run == 'true'
+        uses: ./.github/actions/apt-install-cached
+        with:
+          packages: gcc-arm-none-eabi
+      - name: Exercise additional shipped chip profiles
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          bash examples/stm32h755zit6-smoke/firmware/build.sh
+          bash examples/stm32l052r8h6-smoke/firmware/build.sh
+          arm-none-eabi-gcc -mthumb -mcpu=cortex-m0 -nostdlib -DRAM_BASE=0x20000000 -Wl,--build-id=none,-e,reset,-Ttext=0x0 examples/ci/arm-memory/reset.S -o target/arm-memory-zero.elf
+          arm-none-eabi-gcc -mthumb -mcpu=cortex-m0 -nostdlib -DRAM_BASE=0x341c0000 -Wl,--build-id=none,-e,reset,-Ttext=0x34180400 examples/ci/arm-memory/reset.S -o target/arm-memory-n657.elf
+          bash examples/stm32l475vet6-smoke/firmware/build.sh
+          bash examples/stm32h750zbt6-smoke/firmware/build.sh
+          examples/esp32s31-io/build.sh
+          export LABWIRED_ESP32S31_ROM=''
+          target/debug/labwired test --script examples/stm32h755zit6-smoke/io-smoke.yaml --output-dir out/chips/stm32h755zit6
+          target/debug/labwired test --script examples/stm32l052r8h6-smoke/io-smoke.yaml --output-dir out/chips/stm32l052r8h6
+          target/debug/labwired test --script examples/ci/arm-memory/efr32mg22.yaml --output-dir out/chips/efr32mg22
+          target/debug/labwired test --script examples/ci/arm-memory/mps3-an547.yaml --output-dir out/chips/mps3-an547
+          target/debug/labwired test --script examples/ci/arm-memory/mps4-corstone320.yaml --output-dir out/chips/mps4-corstone320
+          target/debug/labwired test --script examples/ci/arm-memory/stm32n657x0.yaml --output-dir out/chips/stm32n657x0
+          target/debug/labwired test --script examples/ci/arm-memory/imxrt1064.yaml --output-dir out/chips/imxrt1064
+          target/debug/labwired test --script examples/stm32l475vet6-smoke/io-smoke.yaml --output-dir out/chips/stm32l475vet6
+          target/debug/labwired test --script examples/stm32h750zbt6-smoke/io-smoke.yaml --output-dir out/chips/stm32h750zbt6
+          target/debug/labwired test --script examples/esp32s31-io/io-smoke.yaml --output-dir out/chips/esp32s31
+          target/debug/labwired test --script examples/atmega168-io/io-smoke.yaml --output-dir out/chips/atmega168
+          target/debug/labwired test --script examples/atmega644p-io/io-smoke.yaml --output-dir out/chips/atmega644p
+          target/debug/labwired test --script examples/atmega1284p-io/io-smoke.yaml --output-dir out/chips/atmega1284p
+          target/debug/labwired test --script examples/esp8266-uart-smoke/io-smoke.yaml --output-dir out/chips/esp8266
+          target/debug/labwired test --script examples/kw41z-iot-activity/stimulus-shake.yaml --output-dir out/chips/mkw41z4
+          target/debug/labwired test --script examples/ch32v307vct6/evt-r1-blink-smoke.yaml --output-dir out/chips/ch32v307vct6
+
+      # The G18A image starts its stack above the RAM of smaller parts.
+      # Link the same demo once for 4 KiB and test every alternate descriptor.
+      - name: Exercise SAM D21 geometry variants
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p firmware-samd21-lowram-smoke --target thumbv6m-none-eabi
+          target/debug/labwired test --script examples/atsamd21e15a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21e15a
+          target/debug/labwired test --script examples/atsamd21e16a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21e16a
+          target/debug/labwired test --script examples/atsamd21e17a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21e17a
+          target/debug/labwired test --script examples/atsamd21e18a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21e18a
+          target/debug/labwired test --script examples/atsamd21g15a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21g15a
+          target/debug/labwired test --script examples/atsamd21g16a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21g16a
+          target/debug/labwired test --script examples/atsamd21g17a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21g17a
+          target/debug/labwired test --script examples/atsamd21j15a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21j15a
+          target/debug/labwired test --script examples/atsamd21j16a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21j16a
+          target/debug/labwired test --script examples/atsamd21j17a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21j17a
+          target/debug/labwired test --script examples/atsamd21j18a-smoke/io-smoke.yaml --output-dir out/chips/atsamd21j18a
+
   xtensa-flash-boot:
     name: xtensa-flash-boot
     runs-on: ubuntu-24.04
@@ -2076,13 +2146,20 @@ jobs:
           scripts/ci/cargo-test-nonvacuous.sh --release
           -p labwired-cli --test tier1_s3_batched_parity -- --nocapture
 
+  # Include the shards on ready, same-repository upstream syncs so adding
+  # a label need not start a second Core CI and throughput measurement.
   # Pull requests retain the workspace ratchet. On manual dispatch, select
   # `run_workspace_shards` to run these shards instead of `core-full`.
   pr-workspace-tests:
+    needs: pr-gate
     name: pr-workspace-tests (shard ${{ matrix.shard }})
     if: >
       (github.event_name == 'pull_request' &&
-       (contains(github.event.pull_request.labels.*.name, 'ci:full') ||
+       ((github.repository == 'CrispStrobe/labwired-core' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         !github.event.pull_request.draft &&
+         (startsWith(github.head_ref, 'merge/upstream-') || startsWith(github.head_ref, 'up/'))) ||
+        contains(github.event.pull_request.labels.*.name, 'ci:full') ||
         contains(github.event.pull_request.labels.*.name, 'ci:workspace')) &&
        (github.event.action != 'labeled' || github.event.label.name == 'ci:full' || github.event.label.name == 'ci:workspace')) ||
       (github.event_name == 'workflow_dispatch' && inputs.run_workspace_shards == true)
@@ -2270,7 +2347,11 @@ jobs:
     if: >
       always() &&
       ((github.event_name == 'pull_request' &&
-       (contains(github.event.pull_request.labels.*.name, 'ci:full') ||
+       ((github.repository == 'CrispStrobe/labwired-core' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         !github.event.pull_request.draft &&
+         (startsWith(github.head_ref, 'merge/upstream-') || startsWith(github.head_ref, 'up/'))) ||
+        contains(github.event.pull_request.labels.*.name, 'ci:full') ||
         contains(github.event.pull_request.labels.*.name, 'ci:workspace')) &&
        (github.event.action != 'labeled' || github.event.label.name == 'ci:full' || github.event.label.name == 'ci:workspace')) ||
        (github.event_name == 'workflow_dispatch' && inputs.run_workspace_shards == true))

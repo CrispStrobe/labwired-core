@@ -1,0 +1,77 @@
+{
+  "added_references": {
+    "atmega1284p": {
+      "batch": 1527.5,
+      "step": 2169.1
+    },
+    "atmega168": {
+      "batch": 1020.5,
+      "step": 1662.1
+    },
+    "atmega644p": {
+      "batch": 1065.5,
+      "step": 1707.1
+    },
+    "efr32mg24": {
+      "batch": 1.3,
+      "step": 870.3
+    },
+    "esp32s3-feather-4m": {
+      "batch": 2.4,
+      "step": 991.9
+    }
+  },
+  "source_transitions": [
+    {
+      "path": "scripts/perf/baselines.json",
+      "predecessor_sha256": "60942192dff453fd332be62764dd71958a01ecc31446fe4fd80788fed3e68912",
+      "replacements": [
+        {
+          "after": "  \"at32f421g8u7\": {\n    \"batch\": 1.5,\n    \"step\": 724.0\n  },\n  \"atmega1284p\": {\n    \"batch\": 1527.5,\n    \"step\": 2169.1\n  },\n  \"atmega168\": {\n    \"batch\": 1020.5,\n    \"step\": 1662.1\n  },\n  \"atmega328p\": {\n    \"batch\": 7.6,\n",
+          "before": "  \"at32f421g8u7\": {\n    \"batch\": 1.5,\n    \"step\": 724.0\n  },\n  \"atmega328p\": {\n    \"batch\": 7.6,\n"
+        },
+        {
+          "after": "  \"atmega32u4\": {\n    \"batch\": 7.7,\n    \"step\": 869.6\n  },\n  \"atmega644p\": {\n    \"batch\": 1065.5,\n    \"step\": 1707.1\n  },\n  \"atsamd21\": {\n    \"batch\": 1.4,\n",
+          "before": "  \"atmega32u4\": {\n    \"batch\": 7.7,\n    \"step\": 869.6\n  },\n  \"atsamd21\": {\n    \"batch\": 1.4,\n"
+        },
+        {
+          "after": "    \"batch\": 1.4,\n    \"step\": 682.2\n  },\n  \"efr32mg24\": {\n    \"batch\": 1.3,\n    \"step\": 870.3\n  },\n  \"efr32mg26\": {\n    \"batch\": 1.6,\n    \"step\": 951.2\n",
+          "before": "    \"batch\": 1.4,\n    \"step\": 682.2\n  },\n  \"efr32mg26\": {\n    \"batch\": 1.6,\n    \"step\": 951.2\n"
+        },
+        {
+          "after": "  \"esp32s3-devkitc-1-n16r8-adc\": {\n    \"batch\": 2.4,\n    \"step\": 890.2\n  },\n  \"esp32s3-feather-4m\": {\n    \"batch\": 2.4,\n    \"step\": 991.9\n  },\n  \"esp32s3-zero\": {\n    \"batch\": 2.4,\n",
+          "before": "  \"esp32s3-devkitc-1-n16r8-adc\": {\n    \"batch\": 2.4,\n    \"step\": 890.2\n  },\n  \"esp32s3-zero\": {\n    \"batch\": 2.4,\n"
+        }
+      ],
+      "successor_sha256": "7d1114293545c01f1f670e07e6b7abbdf41ac27a33860e350b49d5e3e2ec076b"
+    },
+    {
+      "path": "scripts/perf/board_perf.py",
+      "predecessor_sha256": "51fc72449b4e2ea2a9bf8d2175797a1b66c3d12c8f7e9baca172005c966b6a00",
+      "replacements": [
+        {
+          "after": "# their own chip config and get their own baseline. A generic CPU-only smoke\n# fixture must not stand in for an unimplemented board platform.\nWAIVED: dict[str, str] = {\n    \"esp32s31\": (\n        \"The ESP32-S31 maps XIP flash at 0x40000000 and HP SRAM at 0x2F000000 \"\n        \"and boots only through the vendor rev0 ROM, which stays outside the \"\n        \"repo. CI does not yet build a perf-spin fixture for this link map. \"\n        \"No throughput claim is made for this part yet.\"\n    ),\n    \"sixg301\": (\n        \"The Silicon Labs SiXG301 (Series 3) maps flash at 0x01000000 and RAM \"\n        \"at 0x20000000; CI does not yet build a perf-spin fixture for this \"\n        \"Series-3 link map. No throughput claim is made for this part yet.\"\n    ),\n    \"ch32v307vct6\": (\n        \"The CH32V307 model runs RV32IMAFC with WCH/F1-layout peripherals; CI \"\n        \"has no perf-spin fixture built for this memory map. No throughput \"\n        \"claim is made for this part yet.\"\n    ),\n    \"ch32l103c8t6\": (\n        \"The CH32L103 model runs RV32IMAC with F1-layout peripherals; CI \"\n        \"has no perf-spin fixture built for this memory map. No throughput \"\n",
+          "before": "# their own chip config and get their own baseline. A generic CPU-only smoke\n# fixture must not stand in for an unimplemented board platform.\nWAIVED: dict[str, str] = {\n    \"ch32l103c8t6\": (\n        \"The CH32L103 model runs RV32IMAC with F1-layout peripherals; CI \"\n        \"has no perf-spin fixture built for this memory map. No throughput \"\n"
+        },
+        {
+          "after": "        \"flash through the S2 MMU (flash 0x40080000, RAM 0x3FFB0000), proven by \"\n        \"the Arduino matrix row. Same LX7 map as esp32s2, for which no Xtensa \"\n        \"perf-spin build exists, so no throughput claim is made for this part.\"\n    ),\n    \"esp8266\": (\n        \"ESP8266EX Xtensa LX106 CALL0 profile (flash 0x40200000, RAM 0x3FFE8000): \"\n        \"exercised by examples/esp8266-blinds-arduino and crates/core/tests/esp8266_lx106.rs. \"\n        \"The Xtensa perf-spin fixtures target windowed LX6/LX7 maps and no LX106 \"\n        \"perf-spin fixture is built, so no throughput claim is made for this part yet.\"\n    ),\n    \"mspm0g3507\": (\n        \"LP-MSPM0G3507 is a narrow UART0 smoke profile, not a representative \"\n",
+          "before": "        \"flash through the S2 MMU (flash 0x40080000, RAM 0x3FFB0000), proven by \"\n        \"the Arduino matrix row. Same LX7 map as esp32s2, for which no Xtensa \"\n        \"perf-spin build exists, so no throughput claim is made for this part.\"\n    ),\n    \"mspm0g3507\": (\n        \"LP-MSPM0G3507 is a narrow UART0 smoke profile, not a representative \"\n"
+        },
+        {
+          "after": "\nSTEPS_LOW = 200_000\nSTEPS_HIGH = 1_200_000\n# Around one million extra startup instructions can come from allocator copies\n# between identical runs. Over four million guest steps that contributes about\n# 0.25 Ir/step, below the batch floor.\nBATCH_STEPS_HIGH = 4_200_000\nBATCH_REPEATS = 3\n\n# Ir/step is reproducible to well under 1% for a fixed binary; 3% leaves room\n",
+          "before": "\nSTEPS_LOW = 200_000\nSTEPS_HIGH = 1_200_000\nBATCH_REPEATS = 3\n\n# Ir/step is reproducible to well under 1% for a fixed binary; 3% leaves room\n"
+        },
+        {
+          "after": "        )\n    instructions = int(proof.group(1))\n    if instructions != steps:\n        # The slope divides by the difference in step budgets. That is only the\n        # simulated work done if each run retired exactly what it was asked for\n        # \u2014 a run that halted early, or that spent fuel on idle fast-forward\n        # rather than instructions, would silently inflate Ir/step.\n",
+          "before": "        )\n    instructions = int(proof.group(1))\n    if instructions != steps:\n        # The slope's denominator is (STEPS_HIGH - STEPS_LOW). That is only the\n        # simulated work done if each run retired exactly what it was asked for\n        # \u2014 a run that halted early, or that spent fuel on idle fast-forward\n        # rather than instructions, would silently inflate Ir/step.\n"
+        },
+        {
+          "after": "        raise FileNotFoundError(f\"no chip descriptor for board '{board}': {chip}\")\n    chip_arg = board if USE_CHIP_NAME else str(chip)\n    samples: list[Measurement] = []\n    repeats, steps_high = (\n        (BATCH_REPEATS, BATCH_STEPS_HIGH) if mode == MODE_BATCH else (1, STEPS_HIGH)\n    )\n    for _ in range(repeats):\n        low = measure_once(cli, chip_arg, firmware, STEPS_LOW, mode)\n        high = measure_once(cli, chip_arg, firmware, steps_high, mode)\n        samples.append(\n            Measurement(\n                (high.irefs - low.irefs) / (steps_high - STEPS_LOW),\n                high.steps_per_batch,\n                high.tick_interval,\n                min(low.quiescent_max_retired, high.quiescent_max_retired)\n",
+          "before": "        raise FileNotFoundError(f\"no chip descriptor for board '{board}': {chip}\")\n    chip_arg = board if USE_CHIP_NAME else str(chip)\n    samples: list[Measurement] = []\n    repeats = BATCH_REPEATS if mode == MODE_BATCH else 1\n    for _ in range(repeats):\n        low = measure_once(cli, chip_arg, firmware, STEPS_LOW, mode)\n        high = measure_once(cli, chip_arg, firmware, STEPS_HIGH, mode)\n        samples.append(\n            Measurement(\n                (high.irefs - low.irefs) / (STEPS_HIGH - STEPS_LOW),\n                high.steps_per_batch,\n                high.tick_interval,\n                min(low.quiescent_max_retired, high.quiescent_max_retired)\n"
+        }
+      ],
+      "successor_sha256": "853257d6570bb5fcc9843cb208129362fc03bf79c1e0a2b7cb971e7319dabc01"
+    }
+  ],
+  "upstream": "7a60845771ae0d5f8de07884f7751db595499929"
+}

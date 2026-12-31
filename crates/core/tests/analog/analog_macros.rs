@@ -13,7 +13,7 @@
 
 mod analog {
     use labwired_core::analog::{
-        device, parse_netlist, AnalogError, Integration, Solver, MACRO_GAIN_RESISTANCE,
+        device, parse_netlist, AnalogError, Integration, Solver, Waveform, MACRO_GAIN_RESISTANCE,
     };
 
     fn build(netlist: &str) -> Solver {
@@ -27,6 +27,15 @@ mod analog {
 
     fn relative(actual: f64, expected: f64) -> f64 {
         ((actual - expected) / expected).abs()
+    }
+
+    #[test]
+    fn finite_pwl_endpoints_do_not_overflow_interpolation() {
+        let source = Waveform::Pwl(vec![(0.0, -1.0e308), (1.0, 1.0e308)]);
+
+        assert!(relative(source.at(0.25), -5.0e307) < 1e-15);
+        assert_eq!(source.at(0.5), 0.0);
+        assert!(relative(source.at(0.75), 5.0e307) < 1e-15);
     }
 
     fn macro_input_after_one_tau(x_line: &str, model_line: &str) -> f64 {
@@ -1076,21 +1085,17 @@ mod analog {
         );
     }
 
-    // Re-pinned when the trapezoidal restart stopped treating a waveform that
-    // merely changes value as a discontinuity. Both decks below are driven by
-    // a `SIN`/`PULSE` source through a capacitor, so before that fix they ran
-    // at backward Euler for their whole length; the zener deck has no reactive
-    // element and its hash did not move. The swap is measured, not assumed:
-    // against the committed ngspice references (`analog_ngspice_macros`) the
-    // inverting amplifier's worst sample went from 2.2e-2 % to 1.2e-4 % of
-    // full scale, and the Schmitt's from 4.2e-4 % to 1.6e-6 %, its worst edge
-    // from 0.62 ns to 0.027 ns.
-    const OPAMP_HASH: u64 = 0x0e75_d246_fb9b_4b3e;
-    const ZENER_HASH: u64 = 0x272a_2e74_684b_dc23;
+    // Re-pinned for centered Newton arithmetic and its fixed transient
+    // reference. The raw bits change, but the committed ngspice differential
+    // still measures worst errors of 1.248e-4 % (amplifier), 4.959e-4 % (zener)
+    // and 1.644e-6 % (Schmitt), with a 0.02681 ns worst Schmitt edge error.
+    // Every deliberate bad-parameter control still fails that differential.
+    const OPAMP_HASH: u64 = 0x1d79_6abf_feda_3591;
+    const ZENER_HASH: u64 = 0x5b97_02e0_529b_1c0a;
     // The comparator's open-collector MOSFET includes its reverse-biased
     // bulk-drain junction, so the Schmitt output trajectory includes that
     // junction's IS + GMIN leakage.
-    const SCHMITT_HASH: u64 = 0x89bc_fdca_a977_8201;
+    const SCHMITT_HASH: u64 = 0xe46f_1c31_5cfe_5973;
 
     // -----------------------------------------------------------------------
     // Regulators

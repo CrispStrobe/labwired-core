@@ -23,6 +23,14 @@
   },
   {
     "buses": [],
+    "name": "atmega1284p"
+  },
+  {
+    "buses": [],
+    "name": "atmega168"
+  },
+  {
+    "buses": [],
     "name": "atmega2560"
   },
   {
@@ -44,6 +52,10 @@
   {
     "buses": [],
     "name": "atmega4809"
+  },
+  {
+    "buses": [],
+    "name": "atmega644p"
   },
   {
     "buses": [],
@@ -143,6 +155,10 @@
   },
   {
     "buses": [],
+    "name": "ch32v307vct6"
+  },
+  {
+    "buses": [],
     "name": "ch32x035c8t6"
   },
   {
@@ -152,6 +168,12 @@
   {
     "buses": [],
     "name": "dspic33fj32mc204"
+  },
+  {
+    "buses": [
+      "I2C"
+    ],
+    "name": "efr32mg24"
   },
   {
     "buses": [
@@ -237,16 +259,41 @@
     "name": "esp32s2-arduino"
   },
   {
-    "buses": [],
+    "buses": [
+      "I2C",
+      "UART"
+    ],
     "name": "esp32s3"
   },
   {
-    "buses": [],
+    "buses": [
+      "UART"
+    ],
     "name": "esp32s3-devkitc-1-n16r8-adc"
   },
   {
-    "buses": [],
+    "buses": [
+      "I2C",
+      "UART"
+    ],
+    "name": "esp32s3-feather-4m"
+  },
+  {
+    "buses": [
+      "I2C",
+      "UART"
+    ],
     "name": "esp32s3-zero"
+  },
+  {
+    "buses": [],
+    "name": "esp32s31"
+  },
+  {
+    "buses": [
+      "UART"
+    ],
+    "name": "esp8266"
   },
   {
     "buses": [],
@@ -427,6 +474,10 @@
   {
     "buses": [],
     "name": "same70q21b"
+  },
+  {
+    "buses": [],
+    "name": "sixg301"
   },
   {
     "buses": [
@@ -814,6 +865,12 @@
   },
   {
     "buses": [
+      "UART"
+    ],
+    "name": "stm32h750zbt6"
+  },
+  {
+    "buses": [
       "I2C",
       "SPI",
       "UART"
@@ -822,11 +879,23 @@
   },
   {
     "buses": [
+      "UART"
+    ],
+    "name": "stm32h755zit6"
+  },
+  {
+    "buses": [
       "I2C",
       "SPI",
       "UART"
     ],
     "name": "stm32l031k6"
+  },
+  {
+    "buses": [
+      "UART"
+    ],
+    "name": "stm32l052r8h6"
   },
   {
     "buses": [
@@ -843,6 +912,12 @@
       "UART"
     ],
     "name": "stm32l432kc"
+  },
+  {
+    "buses": [
+      "UART"
+    ],
+    "name": "stm32l475vet6"
   },
   {
     "buses": [

@@ -16,6 +16,7 @@ covered or waived") names each test file explicitly, so a new file under
 scripts/ runs nowhere until it is added to that list.
 """
 
+from copy import deepcopy
 import json
 import re
 import subprocess
@@ -49,6 +50,67 @@ def test_issue_tracking_only_mutates_shipped_main(step_name, verdict):
     )
 
 
+def test_full_perf_runs_on_source_events_without_label_restarts():
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/core-perf.yml").read_text())
+    events = workflow.get("on", workflow.get(True))
+    assert set(events["pull_request"]["types"]) == {
+        "opened", "synchronize", "reopened", "ready_for_review"
+    }
+    assert events["push"]["branches"] == ["main"]
+    assert "workflow_dispatch" in events
+    jobs = workflow["jobs"]
+    assert jobs["board-throughput"]["if"] == "${{ needs.perf-scope.outputs.required == 'true' }}"
+    assert jobs["perf-verdict"]["needs"] == ["perf-scope", "board-throughput"]
+    assert "always()" in jobs["perf-verdict"]["if"]
+
+
+def test_full_perf_verdict_requires_an_explicit_matching_scope_and_result():
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/core-perf.yml").read_text())
+    step, = workflow["jobs"]["perf-verdict"]["steps"]
+    assert step["env"] == {
+        "SCOPE_RESULT": "${{ needs.perf-scope.result }}",
+        "REQUIRED": "${{ needs.perf-scope.outputs.required }}",
+        "BOARD_RESULT": "${{ needs.board-throughput.result }}",
+    }
+    for scope, required, board, accepted in [
+        ("success", "true", "success", True),
+        ("success", "false", "skipped", True),
+        ("success", "", "skipped", False),
+        ("success", "TRUE", "success", False),
+        ("success", "true", "skipped", False),
+        ("success", "true", "cancelled", False),
+        ("success", "true", "failure", False),
+        ("success", "false", "failure", False),
+        ("success", "false", "success", False),
+        ("failure", "false", "skipped", False),
+        ("cancelled", "true", "success", False),
+    ]:
+        result = subprocess.run(
+            ["bash", "-e", "-c", step["run"]],
+            env={"SCOPE_RESULT": scope, "REQUIRED": required, "BOARD_RESULT": board},
+            capture_output=True, text=True, timeout=5,
+        )
+        assert (result.returncode == 0) == accepted, (scope, required, board, result)
+
+
+def test_ir_measurement_preserves_a_failed_real_time_verdict():
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / ".github/workflows/core-perf.yml").read_text())
+    job = workflow["jobs"]["board-throughput"]
+    steps = job["steps"]
+    rtx = next(step for step in steps if step.get("id") == "rtx")
+    ir = next(step for step in steps if step.get("id") == "perf")
+    assert steps.index(rtx) < steps.index(ir)
+    assert not any(step.get("continue-on-error") for step in [job, rtx, ir])
+    assert "board_rtx.py --min-rtx 1.0" in rtx["run"]
+    assert "board_perf.py --require-all" in ir["run"]
+    assert ir["if"] == (
+        "${{ !cancelled() && (steps.rtx.outcome == 'success' || steps.rtx.outcome == 'failure') }}"
+    )
+
+
 def _chip(flash: int, ram: int, arch: str = "arm") -> dict:
     return {"arch": arch, "flash": {"base": flash}, "ram": {"base": ram}}
 
@@ -61,7 +123,7 @@ def test_stm32_map_is_covered():
 
 def test_batch_measurement_uses_three_slope_median(monkeypatch, tmp_path):
     monkeypatch.setattr(bp, "STEPS_LOW", 10)
-    monkeypatch.setattr(bp, "STEPS_HIGH", 20)
+    monkeypatch.setattr(bp, "BATCH_STEPS_HIGH", 20)
     runs = iter(
         [
             bp.Run(100),
@@ -72,13 +134,20 @@ def test_batch_measurement_uses_three_slope_median(monkeypatch, tmp_path):
             bp.Run(160, 20, 504.0, 512),
         ]
     )
-    monkeypatch.setattr(bp, "measure_once", lambda *args: next(runs))
+    budgets = []
+
+    def measure_once(_cli, _chip, _firmware, steps, _mode):
+        budgets.append(steps)
+        return next(runs)
+
+    monkeypatch.setattr(bp, "measure_once", measure_once)
 
     measured = bp.measure_board(
         Path("labwired"), "atsamd21", tmp_path / "spin.elf", bp.MODE_BATCH
     )
 
     assert measured.ir_per_step == 6.0
+    assert budgets == [10, 20] * 3
     assert measured.steps_per_batch == 504.0
     assert measured.tick_interval == 512
 
@@ -153,6 +222,13 @@ def test_every_low_high_repeat_needs_the_chunk_witness(monkeypatch, tmp_path):
         monkeypatch.setattr(bp, "measure_once", lambda *args: next(iterator))
         measured = bp.measure_board(Path("labwired"), "atsamd21", tmp_path/"spin.elf", bp.MODE_BATCH)
         assert bp.scheduler_contract_met(measured) == (omitted is None)
+
+
+def test_n657_spin_uses_the_actual_axisram_slots(chips):
+    chip = chips["stm32n657x0"]
+    assert bp.fixture_for(chip) == "stm32n6"
+    assert bp.fixture_origins("stm32n6") == (chip["flash"]["base"], chip["ram"]["base"])
+    assert bp.fixture_spec("stm32n6") == bp.SPIN_CORTEX_M
 
 
 def test_each_memory_map_has_its_own_fixture():
@@ -298,11 +374,36 @@ def test_unknown_riscv_map_is_an_error_not_a_silent_skip():
         bp.plan_coverage({"someriscv": _chip(0x80000000, 0x80020000, arch="riscv")})
 
 
+def test_chip_discovery_matches_safe_loader_and_rejects_python_tags(tmp_path, monkeypatch):
+    monkeypatch.setattr(bp, "CHIP_DIR", tmp_path)
+    path = tmp_path / "example.yaml"
+    text = "arch: arm\nflash: {base: 0x08000000}\nram: {base: 0x20000000}\n"
+    for fallback in (False, True):
+        if fallback:
+            monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+        path.write_text(text)
+        assert bp.discover_chips() == {"example": yaml.safe_load(text)}
+        path.write_text("invalid: !!python/tuple [1, 2]\n")
+        with pytest.raises(yaml.constructor.ConstructorError):
+            bp.discover_chips()
 
 
-def test_rv1103_cpu_subset_is_waived_without_claiming_platform_performance():
+@pytest.fixture(scope="module")
+def committed_chips():
+    """Parse repository descriptors once for planning and stubbed reports."""
+    return bp.discover_chips()
+
+
+@pytest.fixture
+def chips(committed_chips):
+    # Keep nested descriptor mutations local to each test. Discovery tests,
+    # subprocess checks and the actual gate still read their own inputs from disk.
+    return deepcopy(committed_chips)
+
+
+def test_rv1103_cpu_subset_is_waived_without_claiming_platform_performance(chips):
     """A generic Cortex-A7 smoke ELF is not an RV1103 throughput fixture."""
-    covered, waived = bp.plan_coverage({"rv1103": bp.discover_chips()["rv1103"]})
+    covered, waived = bp.plan_coverage({"rv1103": chips["rv1103"]})
     assert covered == {}
     reason = waived["rv1103"]
     assert "Cortex-A7 CPU subset" in reason
@@ -311,10 +412,10 @@ def test_rv1103_cpu_subset_is_waived_without_claiming_platform_performance():
     assert "representative perf fixture" in reason
 
 
-def test_dspic33_m0_is_waived_without_claiming_timing():
+def test_dspic33_m0_is_waived_without_claiming_timing(chips):
     """A boot + UART M0 twin is not a PIC24 throughput fixture."""
     covered, waived = bp.plan_coverage(
-        {"dspic33fj32mc204": bp.discover_chips()["dspic33fj32mc204"]}
+        {"dspic33fj32mc204": chips["dspic33fj32mc204"]}
     )
     assert covered == {}
     reason = waived["dspic33fj32mc204"]
@@ -324,19 +425,19 @@ def test_dspic33_m0_is_waived_without_claiming_timing():
     assert "throughput claim" in reason
 
 
-def test_real_chip_tree_is_fully_classified():
+def test_real_chip_tree_is_fully_classified(chips):
     """The check the CI step runs: no chip in the tree is unaccounted for."""
-    covered, waived = bp.plan_coverage(bp.discover_chips())
+    covered, waived = bp.plan_coverage(chips)
     assert covered, "no chips covered — discovery is broken"
     overlap = set(covered) & set(waived)
     assert not overlap, f"chips both covered and waived: {overlap}"
 
 
-def test_every_covered_board_has_a_baseline():
+def test_every_covered_board_has_a_baseline(chips):
     """A covered board with no baseline is measured but gates nothing."""
     import json
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = json.loads(bp.BASELINE_PATH.read_text())
     # Boards on an optional toolchain are exempt: their first measurement can
     # only come from a machine that has that toolchain, so the baseline lands
@@ -350,7 +451,7 @@ def test_every_covered_board_has_a_baseline():
     )
 
 
-def test_every_covered_mode_has_a_baseline():
+def test_every_covered_mode_has_a_baseline(chips):
     """A board baselined in one mode still gates nothing in the other.
 
     The gap this closes: ARM had a `step` baseline and no `batch` one, so the
@@ -359,7 +460,7 @@ def test_every_covered_mode_has_a_baseline():
     """
     import json
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = json.loads(bp.BASELINE_PATH.read_text())
     missing = sorted(
         f"{board}[{mode}]"
@@ -374,11 +475,11 @@ def test_every_covered_mode_has_a_baseline():
     )
 
 
-def test_no_baseline_for_a_mode_a_board_does_not_have():
+def test_no_baseline_for_a_mode_a_board_does_not_have(chips):
     """A leftover mode key reads as coverage the gate does not have."""
     import json
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = json.loads(bp.BASELINE_PATH.read_text())
     orphans = sorted(
         f"{board}[{mode}]"
@@ -408,14 +509,14 @@ def test_baselines_are_per_mode_dicts():
             assert isinstance(value, (int, float)), f"{board}[{mode}]: {value!r}"
 
 
-def test_arm_boards_are_gated_on_the_path_the_browser_runs():
+def test_arm_boards_are_gated_on_the_path_the_browser_runs(chips):
     """Every Cortex-M board must be measured in `batch`, not only in `step`.
 
     `Sim::step_batch` in crates/wasm calls `Machine::advance`; the CLI default
     for ARM calls `Machine::step`. Measuring only the latter is what made #830's
     9-16x batching win show up here as +0.2%.
     """
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     arm = [b for b, f in covered.items() if bp.fixture_spec(f).target.startswith("thumb")]
     assert arm, "no Cortex-M boards discovered — fixture matching is broken"
     for board in arm:
@@ -533,11 +634,11 @@ def test_committed_baselines_are_two_different_loops():
     )
 
 
-def test_no_baseline_for_a_board_that_is_gone():
+def test_no_baseline_for_a_board_that_is_gone(chips):
     """A stale entry for a deleted chip makes coverage look wider than it is."""
     import json
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = json.loads(bp.BASELINE_PATH.read_text())
     orphans = sorted(set(baselines) - set(covered))
     assert not orphans, f"baselines for chips no longer covered: {orphans}"
@@ -605,7 +706,7 @@ def test_never_measured_note_names_the_toolchain_that_is_missing():
     assert "esp" in note and "xtensa-esp32-none-elf" in note
 
 
-def test_the_xtensa_parts_have_never_been_measured_anywhere():
+def test_the_xtensa_parts_have_never_been_measured_anywhere(chips):
     """The concrete case, pinned against the real tree.
 
     It WAS three — esp32[step], esp32s3[step], esp32s3-zero[step] — then one,
@@ -617,7 +718,7 @@ def test_the_xtensa_parts_have_never_been_measured_anywhere():
     have to be edited on the day the work completed — which is exactly what
     happened to the "chips with no measured mode at all" assertion below.
     """
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     baselines = bp.load_baselines()
     never = bp.never_measured_board_modes(covered, baselines)
     # THE GOAL STATE: nothing is unmeasured. 79 of 79 board-modes, 41 of 41
@@ -630,9 +731,9 @@ def test_the_xtensa_parts_have_never_been_measured_anywhere():
         assert mode not in baselines.get(board, {}), (board, mode)
 
 
-def test_matched_board_modes_are_the_union_of_each_fixtures_modes():
+def test_matched_board_modes_are_the_union_of_each_fixtures_modes(chips):
     """The denominator every report divides by, stated once."""
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     matched = bp.board_modes(covered)
     assert len(matched) == sum(len(bp.modes_for(f)) for f in covered.values())
     assert len(matched) > len(covered), "at least one board must have two modes"
@@ -642,7 +743,8 @@ def test_matched_board_modes_are_the_union_of_each_fixtures_modes():
     assert [b for b, _ in matched] == sorted(b for b, _ in matched)
 
 
-def _check_coverage_output() -> str:
+@pytest.fixture(scope="module")
+def coverage_output() -> str:
     """`--check-coverage` exactly as the PR gate runs it."""
     proc = subprocess.run(
         [sys.executable, str(Path(bp.__file__)), "--check-coverage"],
@@ -667,7 +769,7 @@ def _coverage_with_a_hole(monkeypatch, capsys, drop=("esp32", "batch")) -> str:
     real coverage gets, and nobody is ever tempted to leave a board unmeasured
     to keep a test meaningful.
 
-    In-process rather than the `_check_coverage_output` subprocess, because a
+    In-process rather than the `coverage_output` subprocess, because a
     monkeypatched `load_baselines` cannot cross a process boundary and
     `BASELINE_PATH` has no override — adding one to the production script just
     to test it would be the tail wagging the dog.
@@ -685,7 +787,7 @@ def _coverage_with_a_hole(monkeypatch, capsys, drop=("esp32", "batch")) -> str:
 
 
 def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
-    monkeypatch, capsys
+    chips, monkeypatch, capsys
 ):
     """The PR gate's headline: first number honest, matched total labelled.
 
@@ -695,7 +797,7 @@ def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
     board-modes that have actually produced a number.
     """
     real_never = bp.never_measured_board_modes(
-        bp.plan_coverage(bp.discover_chips())[0], bp.load_baselines()
+        bp.plan_coverage(chips)[0], bp.load_baselines()
     )
     assert real_never == [], (
         "the tree now has a hole again; this test constructs its own, so "
@@ -706,7 +808,7 @@ def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
     out = _coverage_with_a_hole(monkeypatch, capsys)
     headline = out.splitlines()[0]
 
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     matched = bp.board_modes(covered)
 
     first = int(re.search(r"\d+", headline).group())
@@ -722,10 +824,31 @@ def test_check_coverage_headline_does_not_count_never_measured_as_coverage(
     assert "NEVER measured anywhere" in headline
 
 
-def test_check_coverage_names_every_never_measured_board_mode():
+def test_coverage_distinguishes_a_missing_mode_from_a_wholly_unmeasured_chip(
+    chips, monkeypatch, capsys
+):
+    """Exercise both report sections even when every real mode has a reference."""
+    descriptors = {key: chips[key] for key in ("esp32", "stm32f103")}
+    step = bp.load_baselines()["stm32f103"]["step"]
+    monkeypatch.setattr(bp, "discover_chips", lambda: descriptors)
+    monkeypatch.setattr(bp, "load_baselines", lambda: {"stm32f103": {"step": step}})
+    monkeypatch.setattr(sys, "argv", ["board_perf.py", "--check-coverage"])
+
+    assert bp.main() == 0
+    out = capsys.readouterr().out
+    assert "1 of 4 board-modes" in out
+    assert "1 of 2 chips" in out
+    assert "3 NEVER measured anywhere" in out
+    assert sorted(re.findall(r"^    (\w+\[\w+\]):", out, re.M)) == [
+        "esp32[batch]", "esp32[step]", "stm32f103[batch]"
+    ]
+    assert re.search(r"^  chips with no measured mode at all \(1\): esp32$", out, re.M)
+
+
+def test_check_coverage_names_every_never_measured_board_mode(chips, coverage_output):
     """A number nobody can act on is only half the fix; name them."""
-    out = _check_coverage_output()
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    out = coverage_output
+    covered, _ = bp.plan_coverage(chips)
     never = bp.never_measured_board_modes(covered, bp.load_baselines())
     for board, mode in never:
         assert f"{board}[{mode}]" in out, f"{board}[{mode}] not named in --check-coverage"
@@ -751,13 +874,13 @@ def test_check_coverage_names_every_never_measured_board_mode():
         )
 
 
-def test_check_coverage_labels_the_matched_total_as_not_a_measurement():
+def test_check_coverage_labels_the_matched_total_as_not_a_measurement(coverage_output):
     """Inventory counts may be printed — but never as measured coverage."""
-    out = _check_coverage_output()
+    out = coverage_output
     assert "a matched fixture is a build recipe, not a measurement" in out
 
 
-def _stub_a_full_run(monkeypatch, tmp_path, extra_argv=()):
+def _stub_a_full_run(monkeypatch, tmp_path, chips, extra_argv=()):
     """Drive main() with the measurement replaced, Xtensa unbuildable as in life.
 
     valgrind and a release CLI are not available to a unit test, so the two
@@ -766,7 +889,7 @@ def _stub_a_full_run(monkeypatch, tmp_path, extra_argv=()):
     baseline back keeps the regression/stale arms quiet, so what the test
     observes is the REPORTING, which is the thing under test.
     """
-    covered, _ = bp.plan_coverage(bp.discover_chips())
+    covered, _ = bp.plan_coverage(chips)
     xtensa = {f for f in set(covered.values()) if bp.fixture_spec(f).toolchain}
     baselines = bp.load_baselines()
 
@@ -780,6 +903,8 @@ def _stub_a_full_run(monkeypatch, tmp_path, extra_argv=()):
         interval = bp.MIN_RECOMMENDED_TICK_INTERVAL if mode == bp.MODE_BATCH else None
         return bp.Measurement(baselines[board][mode], 1.0, interval)
 
+    # Use an independent copy of the real descriptors for each simulated run.
+    monkeypatch.setattr(bp, "discover_chips", lambda: deepcopy(chips))
     monkeypatch.setattr(bp, "build_fixtures", fake_build)
     monkeypatch.setattr(bp, "measure_board", fake_measure)
     monkeypatch.setattr(bp.shutil, "which", lambda _name: "/usr/bin/valgrind")
@@ -789,14 +914,14 @@ def _stub_a_full_run(monkeypatch, tmp_path, extra_argv=()):
     return covered, xtensa
 
 
-def test_run_summary_separates_measured_skipped_and_never_measured(monkeypatch, capsys, tmp_path):
+def test_run_summary_separates_measured_skipped_and_never_measured(chips, monkeypatch, capsys, tmp_path):
     """The full-run summary, with the Xtensa fixture unbuildable as in real life.
 
     The three-way split end to end: stm32/nrf/kinetis/rp2xxx/riscv measured, and
     the Xtensa parts reported as never measured rather than folded into a
     "covered" total.
     """
-    covered, xtensa = _stub_a_full_run(monkeypatch, tmp_path)
+    covered, xtensa = _stub_a_full_run(monkeypatch, tmp_path, chips)
 
     assert bp.main() == 0
     out = capsys.readouterr().out
@@ -814,8 +939,8 @@ def test_run_summary_separates_measured_skipped_and_never_measured(monkeypatch, 
     assert not re.search(r"^covered:", out, re.M), out
 
 
-def test_boards_argument_limits_the_run_to_the_requested_chip(monkeypatch, capsys, tmp_path):
-    _stub_a_full_run(monkeypatch, tmp_path, ["--boards", "stm32f103"])
+def test_boards_argument_limits_the_run_to_the_requested_chip(chips, monkeypatch, capsys, tmp_path):
+    _stub_a_full_run(monkeypatch, tmp_path, chips, ["--boards", "stm32f103"])
 
     assert bp.main() == 0
     out = capsys.readouterr().out
@@ -823,15 +948,15 @@ def test_boards_argument_limits_the_run_to_the_requested_chip(monkeypatch, capsy
     assert not re.search(r"^stm32f401\s", out, re.M), out
 
 
-def test_boards_argument_rejects_unknown_chips(monkeypatch, capsys, tmp_path):
-    _stub_a_full_run(monkeypatch, tmp_path, ["--boards", "not-a-chip"])
+def test_boards_argument_rejects_unknown_chips(chips, monkeypatch, capsys, tmp_path):
+    _stub_a_full_run(monkeypatch, tmp_path, chips, ["--boards", "not-a-chip"])
 
     assert bp.main() == 2
     assert "unknown/uncovered boards: not-a-chip" in capsys.readouterr().err
 
 
 def test_a_baseline_moves_a_board_from_never_measured_to_merely_skipped(
-    monkeypatch, capsys, tmp_path
+    chips, monkeypatch, capsys, tmp_path
 ):
     """The middle state, which the tree does not currently exhibit.
 
@@ -845,7 +970,7 @@ def test_a_baseline_moves_a_board_from_never_measured_to_merely_skipped(
     real = bp.load_baselines()
     pretend = {**real, "esp32": {"step": 900.0, "batch": 890.0}}
     monkeypatch.setattr(bp, "load_baselines", lambda: pretend)
-    _stub_a_full_run(monkeypatch, tmp_path)
+    _stub_a_full_run(monkeypatch, tmp_path, chips)
 
     assert bp.main() == 0
     out = capsys.readouterr().out
@@ -855,7 +980,7 @@ def test_a_baseline_moves_a_board_from_never_measured_to_merely_skipped(
 
 
 def test_status_json_does_not_call_matched_board_modes_covered(
-    monkeypatch, capsys, tmp_path
+    chips, monkeypatch, capsys, tmp_path
 ):
     """The machine-readable twin of the report carries the same split.
 
@@ -864,7 +989,7 @@ def test_status_json_does_not_call_matched_board_modes_covered(
     no longer makes.
     """
     status = tmp_path / "status.json"
-    _stub_a_full_run(monkeypatch, tmp_path, ["--status-json", str(status)])
+    _stub_a_full_run(monkeypatch, tmp_path, chips, ["--status-json", str(status)])
     assert bp.main() == 0
     capsys.readouterr()
 
@@ -1009,3 +1134,80 @@ def test_failed_callgrind_cannot_publish_a_measurement(monkeypatch):
     monkeypatch.setattr(bp.subprocess, "run", failed)
     with pytest.raises(RuntimeError, match="exited 7"):
         bp.measure_once(Path("cli"), Path("board.yaml"), Path("fw.elf"), 200_000, bp.MODE_BATCH)
+
+
+def test_asset_retention_streams_and_rechecks_identical_size_changes(tmp_path, monkeypatch):
+    import hashlib
+
+    source = tmp_path / "cli"
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    monkeypatch.setattr(bp, "_ASSET_BLOCK", 4)
+    monkeypatch.setattr(bp, "_asset_hints", {})
+    original_open = Path.open
+    reads = []
+
+    def bounded_open(path, mode="r", *args, **kwargs):
+        stream = original_open(path, mode, *args, **kwargs)
+        if mode == "rb":
+            read = stream.read
+
+            def bounded_read(n=-1):
+                assert 0 < n <= 4
+                reads.append(path)
+                return read(n)
+
+            stream.read = bounded_read
+        return stream
+
+    monkeypatch.setattr(Path, "open", bounded_open)
+    for payload in (b"012345678", b"012345679", b"012345678", b""):
+        source.write_bytes(payload)
+        key = hashlib.sha256(payload).hexdigest()
+        expected = {"sha256": key, "bytes": len(payload)}
+        assert bp._retain_asset(assets, source) == expected
+        reads.clear()
+        assert bp._retain_asset(assets, source) == expected
+        assert reads.count(source) == (len(payload) + 3) // 4 + 1
+        assert assets / key in reads
+    assert len(list(assets.iterdir())) == 3
+
+
+@pytest.mark.parametrize("corrupt", [b"originaL", b"origina", b"original!"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_asset_retention_rejects_corruption_with_or_without_hint(tmp_path, monkeypatch, corrupt, warm):
+    monkeypatch.setattr(bp, "_asset_hints", {})
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    source = tmp_path / "cli"
+    source.write_bytes(b"original")
+    key = bp._retain_asset(assets, source)["sha256"]
+    saved = assets / key
+    saved.write_bytes(corrupt)
+    if not warm:
+        bp._asset_hints.clear()
+    with pytest.raises(RuntimeError, match="measurement asset collision"):
+        bp._retain_asset(assets, source)
+    assert saved.read_bytes() == corrupt
+
+
+def test_asset_retention_refuses_mid_copy_change(tmp_path, monkeypatch):
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    source = tmp_path / "cli"
+    source.write_bytes(b"first")
+    original_open = Path.open
+    reads = 0
+
+    def change_on_reopen(path, mode="r", *args, **kwargs):
+        nonlocal reads
+        if path == source and mode == "rb":
+            reads += 1
+            if reads == 2:
+                source.write_bytes(b"other")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", change_on_reopen)
+    with pytest.raises(RuntimeError, match="asset changed during retention"):
+        bp._retain_asset(assets, source)
+    assert not list(assets.iterdir())

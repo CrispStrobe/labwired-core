@@ -19,7 +19,7 @@ use crate::lab_tools;
 use crate::WasmSimulator;
 use labwired_config::{CosimAdapter, CosimModelConfig, SystemManifest};
 use labwired_core::cosim::{CosimAdvanceError, CosimSession};
-use labwired_core::{AdvanceReport, AdvanceRequest, SimulationError};
+use labwired_core::{AdvanceReport, AdvanceRequest, AdvanceStop, SimulationError};
 use wasm_bindgen::prelude::*;
 
 /// Why a browser build refuses `adapter: external_process`.
@@ -29,6 +29,10 @@ pub(crate) const EXTERNAL_PROCESS_IN_BROWSER: &str =
 /// Why a browser build refuses an analog model whose netlist is a file path.
 pub(crate) const NETLIST_FILE_IN_BROWSER: &str =
     "the browser has no filesystem; put the netlist inline as netlist_text";
+
+/// Why a browser build refuses an analog model that selects another solver.
+pub(crate) const ANALOG_SOLVER_IN_BROWSER: &str =
+    "config.solver: ngspice needs the browser ngspice callback; without one, use `solver: in_core`";
 
 /// Refuse the model shapes a browser cannot run, naming the model.
 ///
@@ -46,24 +50,6 @@ pub(crate) fn check_browser_models(
             ));
         }
         if model.adapter == CosimAdapter::Ngspice {
-            if let Some(value) = model.config.get("trace_volts") {
-                let list = value.as_sequence().ok_or_else(|| {
-                    format!(
-                        "co-sim model {} config.trace_volts must be a list of output names",
-                        model.id
-                    )
-                })?;
-                for entry in list {
-                    let name = entry.as_str().filter(|name| !name.is_empty()).ok_or_else(|| format!("co-sim model {} config.trace_volts entries must be non-empty names", model.id))?;
-                    let node = model.config.get("output_nodes").and_then(|v| v.get(name));
-                    if !model.outputs.contains_key(name) && node.is_none() {
-                        return Err(format!(
-                            "co-sim model {} config.trace_volts references unknown output {}",
-                            model.id, name
-                        ));
-                    }
-                }
-            }
             for path in model.inputs.values().chain(model.outputs.values()) {
                 if ["pwm.duty:", "adc.input_mv:", "gpio.pad:", "gpio.input:"]
                     .iter()
@@ -75,6 +61,7 @@ pub(crate) fn check_browser_models(
                     ));
                 }
             }
+            labwired_core::cosim::ngspice::validate_browser_config(model)?;
         }
         let refusal = match model.adapter {
             CosimAdapter::ExternalProcess => Some(EXTERNAL_PROCESS_IN_BROWSER),
@@ -90,6 +77,12 @@ pub(crate) fn check_browser_models(
                     && !model.config.contains_key("netlist_text") =>
             {
                 Some(NETLIST_FILE_IN_BROWSER)
+            }
+            CosimAdapter::Analog
+                if !has_ngspice_callback
+                    && labwired_core::cosim::analog_ngspice::selects_ngspice(model)? =>
+            {
+                Some(ANALOG_SOLVER_IN_BROWSER)
             }
             CosimAdapter::Analog
             | CosimAdapter::Behavior
@@ -270,32 +263,44 @@ impl WasmSimulator {
         &mut self,
         request: AdvanceRequest,
     ) -> Result<AdvanceReport, AdvanceFailure> {
+        if let Some(code) = self.firmware_exit_code {
+            return Ok(AdvanceReport::without_progress(AdvanceStop::FirmwareExit {
+                code,
+            }));
+        }
         let machine = self
             .machine
             .as_mut()
             .expect("a constructed simulator always has a machine");
-        let Some(session) = self.cosim.as_mut() else {
-            return machine.advance(request).map_err(AdvanceFailure::Machine);
-        };
-        if let Some(message) = session.failure() {
-            return Err(AdvanceFailure::Cosim(message.to_string()));
-        }
-        match session.advance_budget(machine, request) {
-            Ok(advance) => {
-                for error in &advance.new_routing_errors {
-                    warn(&error.to_string());
+        let report = if let Some(session) = self.cosim.as_mut() {
+            if let Some(message) = session.failure() {
+                return Err(AdvanceFailure::Cosim(message.to_string()));
+            }
+            match session.advance_budget(machine, request) {
+                Ok(advance) => {
+                    for error in &advance.new_routing_errors {
+                        warn(&error.to_string());
+                    }
+                    advance.report
                 }
-                Ok(advance.report)
+                Err(CosimAdvanceError::Machine(error)) => {
+                    return Err(AdvanceFailure::Machine(error))
+                }
+                Err(CosimAdvanceError::Model { error, .. }) => {
+                    let message = format!(
+                        "Co-sim Error: model step failed at cycle {}: {error}",
+                        machine.total_cycles
+                    );
+                    session.latch_failure(message.clone());
+                    return Err(AdvanceFailure::Cosim(message));
+                }
             }
-            Err(CosimAdvanceError::Machine(error)) => Err(AdvanceFailure::Machine(error)),
-            Err(CosimAdvanceError::Model { error, .. }) => {
-                let message = format!(
-                    "Co-sim Error: model step failed at cycle {}: {error}",
-                    machine.total_cycles
-                );
-                session.latch_failure(message.clone());
-                Err(AdvanceFailure::Cosim(message))
-            }
+        } else {
+            machine.advance(request).map_err(AdvanceFailure::Machine)?
+        };
+        if let AdvanceStop::FirmwareExit { code } = report.stop {
+            self.firmware_exit_code = Some(code);
         }
+        Ok(report)
     }
 }

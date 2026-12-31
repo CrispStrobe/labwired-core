@@ -100,7 +100,11 @@ interconnects:
       peripheral: can1
 ```
 
-An environment assertion must be a node-qualified `memory_value` assertion.
+An environment assertion must be a node-qualified `memory_value` assertion. In
+`result.json` each one carries `evidence: {"type": "memory_value", "observed": N}`:
+the value read from that node before the mask, or `null` when the address
+could not be read. A world prints no per-assertion "expected/got" line, so
+this is where a failing assertion says what the memory held.
 v0.19 environment worlds are Cortex-M-only: each resolved node chip must
 resolve to `arch: arm` and explicitly declare `core: cortex-m*`. Its firmware
 must be an `EM_ARM` ELF with a valid Cortex-M Thumb reset vector at
@@ -175,6 +179,7 @@ assertions:
   - digital_edges: { port: user_led_state, count: 2 }     # exact captured edges
   - digital_edges: { port: user_led_state, times_ns: [4001000, 4002000] }
   - digital_edges: { port: user_led_state, count: 1, from_ns: 4001500, to_ns: 4002000 }
+  - digital_edges: { port: user_led_state, min: 2, to_ns: 4002000 }  # at least 2 edges
   - analog_sample: { port: sensor_v, at_ns: 350000, min: 2.033, max: 2.034 }
   - analog_window: { port: sensor_v, from_ns: 2000000, min: 2.395, max: 2.398 }
   - analog_crossings: { port: sensor_v, level: 2.001, direction: rising, times_ns: [350000] }
@@ -185,7 +190,7 @@ assertions:
 |---|---|---|
 | `entry_result` | The i32 result of a firmware call | It equals `equals`. |
 | `port_value` | A read port after the last step | It is `equals`, or inside `min`..`max`. |
-| `digital_edges` | One logic-analyzer channel: `port` (a Boolean port) or `signal` (a traced model signal with no port). `from_ns` and `to_ns` limit it to the edges with `from_ns <= time <= to_ns`; the default is the whole run. | The edge `count` matches, every edge time matches `times_ns` in order, or both. |
+| `digital_edges` | One logic-analyzer channel: `port` (a Boolean port) or `signal` (a traced model signal with no port). `from_ns` and `to_ns` limit it to the edges with `from_ns <= time <= to_ns`; the default is the whole run. | The edge `count` matches, every edge time matches `times_ns` in order, or both. Alternatively, the edge count is inside the inclusive range `min..=max` (at least one bound; not with `count` or `times_ns`). |
 | `analog_sample` | One oscilloscope channel: `port` (a numeric read port) or `channel` (a channel name with no port) | The last sample at or before `at_ns` is `equals`, or inside `min`..`max`, in the channel's unit. |
 | `analog_window` | Every value of one oscilloscope channel with `from_ns <= time <= to_ns`, and the value the channel holds at `from_ns`. The default is the whole run. | The lowest value is at or above `min` and the highest is at or below `max`. |
 | `analog_crossings` | The times one oscilloscope channel crosses `level` in one `direction`: `rising` (from below to at or above) or `falling` (from above to at or below). `from_ns` and `to_ns` limit it as for `digital_edges`. | The crossing `count` matches, every crossing time matches `times_ns` in order, or both. |
@@ -213,20 +218,27 @@ analyzer records them. The count and the `times_ns` comparison are exact for a
 run of any length. The capture itself keeps the newest 65,536 edges of all
 channels: after a longer run, `flex-trace.json` and `--vcd` hold those edges,
 and `traces.digital_dropped` in `result.json` is the number of older edges
-they do not hold. `observed_times_ns` lists at most the first 4,096 edge times
+they do not hold. When `digital_dropped` is not zero, the `--vcd` file starts
+every channel as unknown (`x`) until its first retained edge, and carries a
+comment with the drop count; it never draws the pre-run level through the gap.
+`observed_times_ns` lists at most the first 4,096 edge times
 of a window, or one more than `times_ns` expects if that is larger;
 `observed_times_truncated: true` marks a shortened list.
 
 The analog assertions use the same method. The runner reads each sample when
 the oscilloscope records it, so `analog_sample`, `analog_window` and
 `analog_crossings` are exact for a run of any length. The oscilloscope capture
-keeps the newest 20,000 samples (or the model's `trace_samples`);
-`traces.analog_dropped` is the number of older samples that `flex-trace.json`
-and `--analog-trace` do not hold. `flex-trace.json` also holds `analog_series`,
+keeps the newest 20,000 samples; a model's `trace_samples` may raise that ring
+depth, and every analog model on the run shares the one ring, so a smaller
+value does not shrink it. `traces.analog_dropped` is the number of older
+samples that `flex-trace.json` and `--analog-trace` do not hold. When that
+count is not zero, `--vcd` states it in a comment and writes no analog value
+before the oldest retained sample, so a viewer does not draw a flat line
+through history the run never kept. `flex-trace.json` also holds `analog_series`,
 the run-long change-point series of every channel that the detailed path
 writes to `result.json`: a point is written when a value leaves the series
 deadband (the larger of 0.5 % of the held value and 0.001 in the channel
-unit; 1e-5 for `A`, 1 for `rpm`), up to 65,536 points per
+unit; 1e-5 for `A`, 1 for `rpm`; always 1 for `us`), up to 65,536 points per
 channel. When the capture dropped samples, `traces.analog_series_points` and
 `traces.analog_series_dropped` tell whether that series still holds the whole
 run. The browser runtime gives the same series from `analog_series()`.
@@ -273,11 +285,17 @@ its observed value, and `run_report`: the execution path
 named ports, the model configuration, and the manifest's `assumptions` and
 `unsupported_checks`. `config.firmware_sha256` pins the firmware bytes.
 `flex-trace.json` holds the logic-analyzer edges and oscilloscope samples in
-nanoseconds with their port names. `--vcd` writes the digital edges and
-`--analog-trace` writes the analog samples (`.csv` or `.vcd`), both in
-nanoseconds. Options that need a target machine, such as `--system`,
+nanoseconds with their port names. `--vcd` writes one waveform file with both
+instruments: the digital edges under scope `flex` and the analog samples under
+scope `analog`, each variable named for its port and unit. `--analog-trace`
+writes the analog samples alone (`.csv` or `.vcd`). Both use nanoseconds.
+Options that need a target machine, such as `--system`,
 `--breakpoint`, `--max-cycles` and `--trace`, are rejected with a
 configuration error.
+
+If the run passes and a requested artifact cannot be written, the CLI reports
+the failed path and exits `3`. It still writes the artifacts it can, and
+`result.json`, when available, records the simulation verdict.
 
 A pass shows that this firmware module satisfied the assertions against the
 declared model. It is not evidence for original target firmware, MCU
@@ -387,7 +405,8 @@ co-simulation model's `config.device_type` or a sink `type` that names a pack
 is modelled from the pack, before the catalog; replacing a catalog part needs
 `overrides:`. A generated part model (an `i2c_device`, `spi_device`,
 `display`, `analog_source`, `gpio_device`, `onewire_device` or `led_strip`
-pack) runs with no engine code. Packs are inline: a Flex manifest has no
+pack) runs with no engine code. A part that needs code carries it in the pack
+([`wasm_block`](part-packs.md#parts-that-are-code)). Packs are inline: a Flex manifest has no
 `path:` entries.
 
 ```yaml
@@ -587,6 +606,11 @@ node-qualified `memory_value` assertion and support `max_steps`, `max_cycles`,
 `stop_when_assertions_pass_min_steps` limits. They reject
 `limits.no_progress_steps` and single-machine-only controls such as
 `--breakpoint`.
+
+In a world, `max_steps` counts world rounds. It may be at most 50,000,000
+(500,000,000 when a node boots a ROM from a flash image), unless the script sets
+`limits.wall_time_ms`; then up to 20,000,000,000 rounds are allowed, as for a
+single-machine script, and the wall-clock cap bounds the run.
 
 ### Deprecated Legacy Schema (v1)
 

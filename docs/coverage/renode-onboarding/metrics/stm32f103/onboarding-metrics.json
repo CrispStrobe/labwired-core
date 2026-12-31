@@ -14,24 +14,33 @@
   "target_triple": "thumbv7m-none-eabi",
   "script": "examples/renode-onboarding/stm32f103-i2c-smoke.yaml",
   "system": "configs/systems/onboarding/stm32f103.yaml",
+  "descriptor_fingerprint": {
+    "sha256": "20526edd57fdfbe8b1f0938385ada5dde6a52b6a91d8b8843c64b598dd95e60e",
+    "files": [
+      "configs/chips/onboarding/stm32f103.yaml",
+      "configs/systems/onboarding/stm32f103.yaml"
+    ]
+  },
   "profile": "release",
-  "started_at_utc": "2026-11-20T23:51:17Z",
-  "finished_at_utc": "2026-11-20T23:58:38Z",
-  "elapsed_seconds": 442,
-  "elapsed_ms": 441263,
+  "cli_source": "source-build",
+  "cli_artifact_sha256": null,
+  "started_at_utc": "2026-12-08T21:55:43Z",
+  "finished_at_utc": "2026-12-08T21:56:02Z",
+  "elapsed_seconds": 19,
+  "elapsed_ms": 18320,
   "failure_stage": "",
   "first_error_signature": "",
   "failure_hint": "",
   "threshold_seconds": 3600,
   "threshold_met": true,
   "stages_seconds": {
-    "build_cli": 381.678,
-    "build_firmware": 29.615,
-    "run_smoke": 29.898
+    "build_cli": 5.131,
+    "build_firmware": 0.907,
+    "run_smoke": 12.24
   },
   "stages_ms": {
-    "build_cli": 381678,
-    "build_firmware": 29615,
-    "run_smoke": 29898
+    "build_cli": 5131,
+    "build_firmware": 907,
+    "run_smoke": 12240
   }
 }

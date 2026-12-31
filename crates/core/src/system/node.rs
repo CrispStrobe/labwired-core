@@ -273,7 +273,7 @@ fn check_profile(
 ) -> anyhow::Result<()> {
     match profile {
         NodeProfile::ArduinoEsp32 => {
-            if family != MachineFamily::Xtensa || is_esp32s3(chip) {
+            if family != MachineFamily::Xtensa || is_esp32s3(chip) || chip.is_esp8266() {
                 anyhow::bail!(
                     "node '{id}': profile '{}' is the classic-ESP32 (Xtensa LX6) Arduino fast \
                      boot, and chip '{}' is not a classic ESP32",
@@ -332,11 +332,7 @@ fn build_avr_node(
     // SPI kits stay on the bus parking controller (SPDR clocks via
     // SystemBus::clock_parking_spi) so inspect can see the panel. I²C
     // slaves still move onto the CPU TWI model.
-    for name in ["i2c", "i2c0", "twi"] {
-        for dev in bus.take_i2c_slaves(name) {
-            cpu.push_i2c_slave(dev);
-        }
-    }
+    cpu.take_bus_i2c_slaves(&mut bus);
     let mut machine = Machine::new(cpu, bus);
     // Same run setting the C3 rom-boot / CLI hosted-fast paths apply: widen
     // to the bus's max-safe interval once residents are walk-free (e.g.
@@ -490,12 +486,15 @@ fn build_cortex_m_node(
         .with_context(|| format!("node '{id}': build bus"))?;
     let (cpu, _nvic) = crate::system::cortex_m::configure_cortex_m(&mut bus);
     let mut machine = Machine::new(cpu, bus);
+    // `load_firmware` leaves the core at the image's boot entry, as the
+    // single-machine builder (`system/builder/arm.rs`) uses it: the vector
+    // table at the flash base or at `reset_vector_offset`, or an i.MX RT IVT
+    // entry. A `reset()` on top of that re-entered through the vectors at
+    // address 0 instead, which on the RP2350 is the boot-ROM window (the core
+    // parked in `rom_park`) and on the i.MX RT is empty ITCM.
     machine
         .load_firmware(&image)
         .map_err(|e| anyhow::anyhow!("node '{id}': load firmware: {e:?}"))?;
-    machine
-        .reset()
-        .map_err(|e| anyhow::anyhow!("node '{id}': reset: {e:?}"))?;
     Ok(Box::new(machine))
 }
 
@@ -601,7 +600,12 @@ fn build_riscv_node(
             if faithful_c3_rom {
                 crate::boot::esp32c3_rom::prepare_fast_boot_cpu(&mut cpu);
             }
-            let mut machine = Machine::new(cpu, bus);
+            let mut machine = crate::system::riscv_smp::machine_for_chip(
+                cpu,
+                bus,
+                &chip.name,
+                std::convert::identity,
+            );
             machine
                 .load_firmware(&image)
                 .map_err(|e| anyhow::anyhow!("node '{id}': load firmware: {e:?}"))?;
@@ -619,7 +623,15 @@ fn build_riscv_node(
             // HP SRAM (esp32c6_rom::APP_SRAM_END).
             let sp_top =
                 crate::boot::esp32c6_rom::finish_elf_fast_boot(&mut machine.bus, chip, &bytes)
-                    .unwrap_or((chip.ram.base + chip.ram.size) as u32);
+                    .unwrap_or_else(|| crate::boot::esp32s31_rom::stack_or_ram_top(chip));
+            if chip.name.eq_ignore_ascii_case("esp32s31") {
+                if let Some(bin) = blobs.get("app_bin") {
+                    crate::boot::esp32s31_rom::map_app_header(&mut machine.bus, &bytes, bin)?;
+                    if let Some(table) = blobs.get("partition_table") {
+                        crate::boot::esp32s31_flash::install(&mut machine.bus, bin, table)?;
+                    }
+                }
+            }
             machine.cpu.set_sp(sp_top & !0xF);
             machine.cpu.set_pc(image.entry_point as u32);
             Ok(Box::new(machine))
@@ -645,6 +657,10 @@ fn build_xtensa_node(
             chip.name
         );
     };
+    if chip.is_esp8266() {
+        let (bus, cpu) = crate::boot::esp8266_arduino::boot_elf(chip, system, &bytes)?;
+        return Ok(Box::new(Machine::new(cpu, bus)));
+    }
     let image =
         parse_elf_image(&bytes).with_context(|| format!("node '{id}': parse firmware ELF"))?;
 
@@ -656,7 +672,11 @@ fn build_xtensa_node(
     // second core starts halted until PRO releases it — the same construction
     // the single-chip ESP32 path uses.
     let mut bus = crate::bus::SystemBus::new();
-    let pro_cpu = crate::system::xtensa::configure_xtensa_esp32(&mut bus);
+    bus.cpu_hz = system.cpu_hz.filter(|&hz| hz > 0).unwrap_or(chip.cpu_hz);
+    let pro_cpu = crate::system::xtensa::configure_xtensa_esp32_for_system(&mut bus, system)?;
+    // The programmatic bank bypasses `from_config`, so copy the pad supply and
+    // input thresholds explicitly or every volts-driven pin route is refused.
+    bus.attach_chip_io_levels(chip);
     crate::system::xtensa::attach_esp32_external_devices(&mut bus, system)
         .with_context(|| format!("node '{id}': attach external devices"))?;
     // Debugger register names still come from the chip YAML even though the
@@ -693,10 +713,6 @@ fn build_xtensa_node(
 /// symbols resolved by `arduino_esp32_symbols`, the same set the CLI's
 /// `profile: arduino-esp32` resolves. Real dual core: Arduino's `loopTask` is
 /// pinned to core 1, and the firmware drives the APP_CPU rendezvous itself.
-///
-/// The profile's helpers keep a little state per thread (the APP_CPU boot
-/// mailbox, `pxCurrentTCB`), and a world steps every node on one thread, so a
-/// world admits one node on this profile; `World::from_resolved` enforces it.
 fn build_esp32_arduino_node(
     id: &str,
     chip: &ChipDescriptor,
@@ -707,16 +723,24 @@ fn build_esp32_arduino_node(
     use crate::boot::esp32_arduino::{
         arduino_esp32_symbols, build_arduino_elf_machine, ArduinoElfBootOpts,
     };
-    // Start from a clean slate of the profile's per-thread state, exactly as
-    // the single-chip engines do before installing it.
-    crate::peripherals::esp_xtensa_common::rom_thunks::reset_esp32_session_state();
-    let mut built = build_arduino_elf_machine(
+    use crate::peripherals::esp_xtensa_common::rom_thunks::Esp32SessionState;
+    // Install clean slots, then capture the ELF-specific state and return
+    // the thread's previous slots even if the build failed.
+    let mut session = Esp32SessionState::new();
+    session.swap();
+    let built = build_arduino_elf_machine(
         image,
         arduino_esp32_symbols(elf),
         system,
-        &ArduinoElfBootOpts::default(),
-    )
-    .map_err(|e| anyhow::anyhow!("node '{id}': Arduino-ESP32 boot: {e}"))?;
+        &ArduinoElfBootOpts {
+            chip_cpu_hz: Some(chip.cpu_hz),
+            ..ArduinoElfBootOpts::default()
+        },
+    );
+    session.swap();
+    let mut built = built.map_err(|e| anyhow::anyhow!("node '{id}': Arduino-ESP32 boot: {e}"))?;
+    built.machine.cpu.world_session = Some(session);
+    built.machine.bus.attach_chip_io_levels(chip);
     built.machine.bus.attach_debug_schemas(chip, system);
     built.machine.bus.refresh_peripheral_index();
     Ok(Box::new(built.machine))
@@ -752,12 +776,13 @@ fn build_esp32s3_node(
         NodeFirmware::FlashImage(bytes) => Some(bytes.clone()),
         NodeFirmware::Elf(_) => None,
     };
-    // The chip descriptor is authoritative, exactly as on the single-chip
-    // engine (`builder::xtensa`, the browser's S3 constructors): its `cpu_hz`
-    // clocks the SYSTIMER, and on the flash path its flash size is the part's
-    // capacity the model reports over RDID — a 16 MiB module booted on a
-    // 4 MiB backing fails `esp_flash`'s size check before `app_main`.
-    let base = Esp32s3Opts::for_chip(chip);
+    // The manifest override or chip descriptor is authoritative, exactly as on
+    // the single-chip engine (`builder::xtensa`, the browser's S3 constructors):
+    // its `cpu_hz` clocks both the SYSTIMER and `bus.cpu_hz`, and on the flash
+    // path its flash size is the part's capacity the model reports over RDID —
+    // a 16 MiB module booted on a 4 MiB backing fails `esp_flash`'s size check
+    // before `app_main`.
+    let base = Esp32s3Opts::default();
     let opts = match &flash_image {
         Some(image) => Esp32s3Opts {
             real_reset_boot: true,
@@ -782,10 +807,12 @@ fn build_esp32s3_node(
             },
             ..base
         },
-    };
+    }
+    .try_with_system(Some(chip), system)?;
 
     let mut bus = crate::bus::SystemBus::new();
     let wiring = configure_xtensa_esp32s3(&mut bus, &opts);
+    bus.attach_chip_io_levels(chip);
     // Devices the board manifest wires (an OLED on i2c0, a panel on SPI) — the
     // same factory the single-chip S3 paths call; a node without it silently
     // dropped every `external_devices` entry.
@@ -1132,7 +1159,18 @@ fn validate_cortex_m_firmware(
         && reset_target.is_some_and(|target| {
             target >= chip.flash.base && target < chip.flash.base.saturating_add(flash_size)
         });
-    if !valid_stack || !valid_reset {
+    // i.MX RT serial-NOR boot (FlexSPI): `flash.base + reset_vector_offset`
+    // holds an Image Vector Table, not a vector table (IMXRT1060RM §9.7.1:
+    // header tag 0xD1, version 0x40..=0x43, then the entry address). The
+    // machine reset already enters such an image at the IVT entry (see
+    // `Machine::reset`); accept the same image here, with the entry in flash.
+    let ivt_entry_in_flash = chip.reset_vector_offset != 0
+        && stack_pointer
+            .is_some_and(|header| header & 0xFF == 0xD1 && (0x40..=0x43).contains(&(header >> 24)))
+        && reset_target.is_some_and(|target| {
+            target >= chip.flash.base && target < chip.flash.base.saturating_add(flash_size)
+        });
+    if (!valid_stack || !valid_reset) && !ivt_entry_in_flash {
         anyhow::bail!(
             "node '{node_id}': firmware does not contain a valid Cortex-M Thumb reset vector for chip '{}'",
             chip.name

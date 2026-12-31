@@ -8,6 +8,7 @@ pub mod adc;
 pub mod afio;
 pub mod analog_comparator;
 pub mod apollo4;
+pub mod apollo4_adc;
 pub mod arm_sp804;
 pub mod armv7;
 pub mod avr_adc;
@@ -43,6 +44,8 @@ pub mod esp32c61;
 pub mod esp32h2;
 pub mod esp32p4;
 pub mod esp32s3;
+pub mod esp32s31;
+pub mod esp8266;
 pub(crate) mod esp_gdma;
 pub mod esp_gpio_net;
 pub(crate) mod esp_gpspi_net;
@@ -52,11 +55,14 @@ pub(crate) mod esp_i2c_net;
 pub mod esp_ledc_wave;
 pub mod esp_rtc_io;
 pub mod esp_systimer;
+pub mod esp_twai;
 pub mod esp_uart;
 pub mod esp_xtensa_common;
+pub mod ethos_u55;
 pub mod exti;
 pub mod fdcan;
 pub mod flash;
+pub mod flexcan;
 pub mod fmc;
 pub mod ft9001_sys;
 pub mod generic_factory;
@@ -88,6 +94,7 @@ pub mod imxrt;
 pub mod itm;
 pub mod iwdg;
 pub mod jpeg_baseline;
+pub mod kinetis_adc16;
 pub mod kinetis_rnga;
 pub mod kit;
 pub mod litex_control_status;
@@ -118,6 +125,7 @@ pub mod npcx_twd;
 pub mod nrf52;
 pub mod nrf54l;
 pub mod nvic;
+pub mod nxp_lpadc;
 pub mod pad_claims;
 pub mod pad_lines;
 pub mod pad_routing;
@@ -171,6 +179,9 @@ pub mod spi_loopback;
 pub mod spi_waveform;
 pub mod stm32f0_adc;
 pub mod stm32f4_dma;
+pub mod stm32h7_eth;
+pub mod stm32l1_adc;
+pub mod stm32n6;
 pub mod stm32u5_sysmem;
 pub mod stub;
 pub mod syscfg;
@@ -231,38 +242,7 @@ pub fn can_trace_snapshot(
     bus: &str,
     peripheral: &str,
 ) -> Vec<fdcan::FdcanTraceFrame> {
-    use crate::bus::bus_trace::{BusDir, BusPayload};
-    trace
-        .snapshot()
-        .into_iter()
-        .filter(|e| e.bus == bus)
-        .filter_map(|e| match e.payload {
-            BusPayload::Can {
-                direction,
-                id,
-                data,
-                extended,
-                fd,
-                bitrate_switch,
-                remote,
-            } => Some(fdcan::FdcanTraceFrame {
-                seq: e.seq,
-                peripheral: peripheral.to_string(),
-                direction: match direction {
-                    BusDir::Tx => "tx",
-                    BusDir::Rx => "rx",
-                }
-                .to_string(),
-                id,
-                data,
-                extended,
-                fd,
-                bitrate_switch,
-                remote,
-            }),
-            _ => None,
-        })
-        .collect()
+    trace.can_frames(Some((bus, peripheral)))
 }
 
 /// Every CAN frame in a bus-trace snapshot, from every controller, in one flat
@@ -275,36 +255,45 @@ pub fn can_trace_snapshot(
 pub fn can_trace_snapshot_all(
     events: &[crate::bus::bus_trace::BusTraceEvent],
 ) -> Vec<fdcan::FdcanTraceFrame> {
-    use crate::bus::bus_trace::{BusDir, BusPayload};
     events
         .iter()
-        .filter_map(|e| match &e.payload {
-            BusPayload::Can {
-                direction,
-                id,
-                data,
-                extended,
-                fd,
-                bitrate_switch,
-                remote,
-            } => Some(fdcan::FdcanTraceFrame {
-                seq: e.seq,
-                peripheral: e.bus.clone(),
-                direction: match direction {
-                    BusDir::Tx => "tx",
-                    BusDir::Rx => "rx",
-                }
-                .to_string(),
-                id: *id,
-                data: data.clone(),
-                extended: *extended,
-                fd: *fd,
-                bitrate_switch: *bitrate_switch,
-                remote: *remote,
-            }),
-            _ => None,
-        })
+        .filter_map(|event| can_trace_frame(event, &event.bus))
         .collect()
+}
+
+pub(crate) fn can_trace_frame(
+    event: &crate::bus::bus_trace::BusTraceEvent,
+    peripheral: &str,
+) -> Option<fdcan::FdcanTraceFrame> {
+    use crate::bus::bus_trace::{BusDir, BusPayload};
+    let BusPayload::Can {
+        direction,
+        id,
+        data,
+        extended,
+        fd,
+        bitrate_switch,
+        remote,
+    } = &event.payload
+    else {
+        return None;
+    };
+    Some(fdcan::FdcanTraceFrame {
+        seq: event.seq,
+        cycle: event.cycle,
+        peripheral: peripheral.to_owned(),
+        direction: match direction {
+            BusDir::Tx => "tx",
+            BusDir::Rx => "rx",
+        }
+        .to_owned(),
+        id: *id,
+        data: data.clone(),
+        extended: *extended,
+        fd: *fd,
+        bitrate_switch: *bitrate_switch,
+        remote: *remote,
+    })
 }
 
 /// Notified when an LEDC (LED PWM) channel commits a new duty via the

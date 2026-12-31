@@ -144,13 +144,22 @@ assert.equal(a, b, 'same inputs, same report');
 const report = JSON.parse(a);
 assert.equal(report.verdict, 'output_changed');
 assert.equal(report.first_divergence.registers[0].register, 'R0');
-const crash = JSON.parse(sim.fault_experiment(JSON.stringify({
+const pcFault = at_cycle => ({ at_cycle, kind: 'register_bit_flip', register: 'pc', bit: 28 });
+const runFetchFaults = (...cycles) => JSON.parse(sim.fault_experiment(JSON.stringify({
   until_cycle: 20_000,
-  faults: [{ at_cycle: 500, kind: 'register_bit_flip', register: 'pc', bit: 28 }],
+  faults: cycles.map(pcFault),
 }), true));
+const handled = runFetchFaults(500);
+assert.equal(handled.verdict, 'output_changed');
+assert.equal(handled.faulted.pc, 0x40);
+assert.equal(handled.faulted.stopped, null);
+const crash = runFetchFaults(500, 510);
+assert.equal(crash.injected.length, 2);
+assert.equal(crash.injected[1].pc, 0x40);
 assert.equal(crash.verdict, 'crashed');
+assert.match(crash.faulted.stopped, /Memory access violation/);
 assert.throws(() => sim.fault_experiment('{"until_cycle":10,"faults":[{"at_cycle":1,"kind":"bus_nack"}]}', true), /unknown variant/);
-console.log(`[lab-tools] faults: R0 flip -> ${report.verdict}; PC flip -> ${crash.verdict}`);
+console.log(`[lab-tools] faults: R0 flip -> ${report.verdict}; PC flip -> ${handled.verdict}, nested PC flip -> ${crash.verdict}`);
 
 // 3. coverage.
 const cov = open();
