@@ -60,6 +60,7 @@ pub const MODEL_TYPES: &[&str] = &[
     "adc",
     "pio",
     "declarative",
+    "factory_image",
     "strict_ir",
     "strict_ir_internal",
     "pwr",
@@ -461,6 +462,11 @@ pub const MODEL_TYPES: &[&str] = &[
     "nrf54l_rramc",
     "nrf54l_wdt",
     "efr32s2_busalloc",
+    "efr32s2_rac_sr",
+    "efr32s2_rac_scratch6",
+    "efr32s2_rac_sytrim1",
+    "efr32s2_chiprev",
+    "efr32mg22_vcorange",
     "efr32s2_radio_enable",
     "efr32s2_cmu",
     "efr32s2_gpio_head",
@@ -553,6 +559,7 @@ pub const MODEL_TYPES: &[&str] = &[
     "imx_iomuxc",
     "ethos_u55",
     "stm32n6_sau_registers",
+    "stm32n6_npu",
     "stm32n6_rcc",
     "stm32n6_pwr",
     "stm32n6_syscfg",
@@ -1544,6 +1551,13 @@ pub fn try_build(
         // radio register anywhere gets a declared simulator device instead of
         // an invented register map that would read as silicon in an inspector.
         "virtual_ble" => Box::new(crate::peripherals::virtual_ble::VirtualBle::new_default()),
+        "efr32s2_rac_sr" | "efr32s2_rac_scratch6" => {
+            Box::new(crate::peripherals::efr32::Storage::new(u32::MAX))
+        }
+        "efr32s2_rac_sytrim1" => Box::new(crate::peripherals::efr32::Storage::sytrim1()),
+        "efr32s2_chiprev" | "efr32mg22_vcorange" => {
+            Box::new(crate::peripherals::efr32::Storage::new(0x000f_ffff))
+        }
         "efr32s2_radio_enable" => Box::new(crate::peripherals::efr32::RadioEnable {
             version: efr32_ipversion(p_cfg)?
                 .ok_or_else(|| anyhow::anyhow!("{} needs ipversion", p_cfg.id))?,
@@ -3723,6 +3737,7 @@ pub fn try_build(
         }
         "ethos_u55" => Box::new(crate::peripherals::ethos_u55::EthosU55::default()),
         "stm32n6_sau_registers" => Box::new(crate::peripherals::stm32n6::SauRegisters::default()),
+        "stm32n6_npu" => Box::<crate::peripherals::stm32n6::stream::Npu>::default(),
         "stm32n6_rcc" => Box::new(crate::peripherals::stm32n6::Control::Rcc([0; 128])),
         "stm32n6_pwr" => Box::new(crate::peripherals::stm32n6::Control::Pwr([0; 12])),
         "stm32n6_syscfg" => Box::new(crate::peripherals::stm32n6::Control::Syscfg([0; 104])),

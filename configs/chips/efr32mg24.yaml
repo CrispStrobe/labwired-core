@@ -48,6 +48,12 @@ ram:
   size: "256KB"
 
 peripherals:
+  # SiSDK v2025.6.3 DEVINFO_BASE and sizeof(DEVINFO_TypeDef).
+  # Supply the raw factory bytes under this ID. Unmapped when absent.
+  - id: efr32mg24_devinfo
+    type: factory_image
+    base_address: 0x0fe08000
+    size: "932B"
   # Radio IPVERSION and EN only. No RF datapath.
   - id: "frc"
     type: "efr32s2_radio_enable"
@@ -74,11 +80,41 @@ peripherals:
     base_address: 0xa8018000
     size: "8B"
     config: { ipversion: 2 }
+  # EFR32MG24 BUFC and PROTIMER headers. Only IPVERSION and EN.
+  - id: "protimer"
+    type: "efr32s2_radio_enable"
+    base_address: 0xa801c000
+    size: "8B"
+    config: { ipversion: 2 }
+  - id: "bufc"
+    type: "efr32s2_radio_enable"
+    base_address: 0xaa000000
+    size: "8B"
+    config: { ipversion: 4 }
   - id: "rac"
     type: "efr32s2_radio_enable"
     base_address: 0xa8020000
     size: "8B"
     config: { ipversion: 3 }
+  # Simplicity SDK v2025.6.3 RAC_NS.SYTRIM1 register storage only.
+  - id: "rac_sytrim1"
+    type: "efr32s2_rac_sytrim1"
+    base_address: 0xa8020178
+    size: "4B"
+  # Simplicity SDK v2025.6.3 RAC_NS.SCRATCH6 register storage only.
+  - id: "rac_scratch6"
+    type: "efr32s2_rac_scratch6"
+    base_address: 0xa80203f8
+    size: "4B"
+  - id: "rac_sr"
+    type: "efr32s2_rac_sr"
+    base_address: 0xa8020044
+    size: "16B"
+  # SYSCFG.CHIPREV starts at reset. No factory revision programmed.
+  - id: "syscfg_chiprev"
+    type: "efr32s2_chiprev"
+    base_address: 0x4007c018
+    size: "4B"
 
   - id: "usart0"
     type: "efr32s2_usart"
