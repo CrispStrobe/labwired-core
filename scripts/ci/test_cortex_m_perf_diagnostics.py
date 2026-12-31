@@ -56,6 +56,30 @@ STREAMING_5863BA67 = 'scripts/ci/fixtures/cortex_m_perf_successor_5863ba67.json'
 STM32_2D395D00 = 'scripts/ci/fixtures/cortex_m_perf_successor_2d395d00.json'
 
 
+
+SYNC_20A3A33F = 'scripts/ci/fixtures/cortex_m_perf_successor_20a3a33f.json'
+
+
+def reverse_dec30_additions(root):
+    """Check the six new chip profiles and recover the exact earlier file."""
+    data = (root / SYNC_20A3A33F).read_bytes()
+    if hashlib.sha256(data).hexdigest() != '66bbb35682538b0544d2b549e891182c1fb3378ce3f17a33e2a9bba8ecda7f0d':
+        raise AssertionError('20a3a33f reference provenance')
+    record = json.loads(data)
+    path = 'scripts/perf/baselines.json'
+    current = (root / path).read_bytes()
+    if hashlib.sha256(current).hexdigest() != record['successor_sha256']:
+        raise AssertionError(path)
+    added = record['added_references']
+    suffix = b',\n' + json.dumps(added, indent=2).encode()[2:-2] + b'\n}\n'
+    if not current.endswith(suffix):
+        raise AssertionError(path)
+    previous = current[:-len(suffix)] + b'\n}\n'
+    if hashlib.sha256(previous).hexdigest() != record['predecessor_sha256']:
+        raise AssertionError(path)
+    return previous.decode()
+
+
 def reverse_stm32_additions(root):
     """Check both initial STM32 readings and recover the exact earlier file."""
     data = (root / STM32_2D395D00).read_bytes()
@@ -63,7 +87,7 @@ def reverse_stm32_additions(root):
         raise AssertionError('STM32 reference provenance')
     record = json.loads(data)
     path = 'scripts/perf/baselines.json'
-    current = (root / path).read_bytes()
+    current = reverse_dec30_additions(root).encode()
     if hashlib.sha256(current).hexdigest() != record['successor_sha256']:
         raise AssertionError(path)
     added = record['added_references']
@@ -786,16 +810,45 @@ class DiagnosticsControls(unittest.TestCase):
                  'scripts/ci/fixtures/cortex_m_perf_successor_7afe07eb.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_f9ad21ad.json',
                  'scripts/ci/fixtures/cortex_m_perf_successor_b2c3e197.json',
-                 RELOCK_E3FA50BB, SYNC_7A608457, STREAMING_5863BA67, STM32_2D395D00)
+                 RELOCK_E3FA50BB, SYNC_7A608457, STREAMING_5863BA67, STM32_2D395D00, SYNC_20A3A33F)
         for path in paths:
             target = cold / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, target)
         return cold
 
+    def test_first_dec30_readings_preserve_every_existing_mode(self):
+        before = json.loads(reverse_dec30_additions(ROOT))
+        after = json.loads((ROOT / 'scripts/perf/baselines.json').read_bytes())
+        added = json.loads((ROOT / SYNC_20A3A33F).read_bytes())['added_references']
+        self.assertEqual(set(added), {'efr32mg22', 'mps3-an547', 'mps4-corstone320', 'stm32h755zit6', 'stm32l052r8h6', 'stm32n657x0'})
+        self.assertTrue(before.keys().isdisjoint(added))
+        self.assertEqual(after, {**before, **added})
+        for modes in added.values():
+            self.assertEqual(set(modes), {'step', 'batch'})
+            self.assertGreater(modes['step'], modes['batch'])
+            self.assertGreater(modes['batch'], 0)
+
+    def test_dec30_rejects_relabelled_or_changed_readings(self):
+        cold = self.preservation_copy()
+        target = cold / 'scripts/perf/baselines.json'
+        original = target.read_bytes()
+        rows = json.loads(original)
+        rows['stm32n657x0']['step'] += 1
+        target.write_text(json.dumps(rows, indent=2) + '\n')
+        with self.assertRaisesRegex(AssertionError, 'scripts/perf/baselines.json'):
+            self.assert_preservation(cold)
+        target.write_bytes(original)
+        fixture = cold / SYNC_20A3A33F
+        record = json.loads(fixture.read_bytes())
+        record['head'] = '0' * 40
+        fixture.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+        with self.assertRaisesRegex(AssertionError, '20a3a33f reference provenance'):
+            self.assert_preservation(cold)
+
     def test_first_stm32_readings_preserve_every_existing_mode(self):
         before = json.loads(reverse_stm32_additions(ROOT))
-        after = json.loads((ROOT / 'scripts/perf/baselines.json').read_bytes())
+        after = json.loads(reverse_dec30_additions(ROOT))
         added = json.loads((ROOT / STM32_2D395D00).read_bytes())['added_references']
         self.assertEqual(set(added), {'stm32h750zbt6', 'stm32l475vet6'})
         self.assertTrue(before.keys().isdisjoint(added))

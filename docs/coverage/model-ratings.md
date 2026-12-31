@@ -109,7 +109,7 @@ same fields but never their source, chip YAML, binary or build paths.
 | stm32l073 | open | L2 | 42 | 697.7 | 1.6 | ≥1× (CI) | — |
 | stm32l432kc | open | L0 | 42 | 694.6 | 1.6 | ≥1× (CI) | [doc](docs/boards/stm32l432kc.md) |
 | stm32l031k6 | open | L0 | 18 | 695.9 | 1.3 | ≥1× (CI) | — |
-| stm32l052r8h6 | open | L0 | 3 | — | — | ≥1× (CI) | — |
+| stm32l052r8h6 | open | L0 | 3 | 609.2 | 1.3 | ≥1× (CI) | — |
 | stm32l475vet6 | open | L0 | 3 | 609.2 | 1.3 | ≥1× (CI) | — |
 | stm32l476 | open | L1 | 59 | 695.1 | 1.6 | ≥1× (CI) | — |
 | stm32wb55 | open | L1 | 22 | 694.5 | 1.5 | ≥1× (CI) | [doc](docs/boards/stm32wb55.md) |
@@ -174,7 +174,7 @@ same fields but never their source, chip YAML, binary or build paths.
 | rp2350-feather | open | L0 | 29 | 679.4 | 1.7 | ≥1× (CI) | — |
 | stm32h723zg | open | L0 | 43 | 693.3 | 1.5 | ≥1× (CI) | — |
 | stm32h750zbt6 | open | L0 | 3 | 609.3 | 1.3 | ≥1× (CI) | — |
-| stm32h755zit6 | open | L0 | 3 | — | — | ≥1× (CI) | — |
+| stm32h755zit6 | open | L0 | 3 | 609.2 | 1.3 | ≥1× (CI) | — |
 | stm32h753zi | open | L0 | 45 | 693.4 | 1.3 | ≥1× (CI) | — |
 | esp32c6fh4 | open | L0 | 69 | — | 3.8 | ≥1× (CI) | — |
 | k32w041z (closed) | closed | L2 | 9 | 987.8 | 1.6 | 6.50× | [doc](docs/boards/k32w041amdk6.md) |
