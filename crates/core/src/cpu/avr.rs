@@ -3562,7 +3562,11 @@ impl Avr {
 /// tap on the prescaler, so elapsed clocks must never become extra ticks.
 fn prescaled_ticks(phase: &mut u32, div: u32, clocks: u32) -> u64 {
     let end = u64::from(*phase) + u64::from(clocks);
-    let ticks = end / u64::from(div) - u64::from(*phase / div);
+    // Every running timer tap divides by a power of two. Count edges
+    // from the fractional period at entry, even after a tap change.
+    debug_assert!(div.is_power_of_two());
+    let partial = *phase & (div - 1);
+    let ticks = (u64::from(partial) + u64::from(clocks)) >> div.trailing_zeros();
     *phase = (end % 1024) as u32;
     ticks
 }
@@ -4202,6 +4206,21 @@ mod tests {
     use crate::{DmaRequest, SimulationConfig};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn prescaled_ticks_match_divider_edges_at_every_phase() {
+        for div in [1u32, 8, 32, 64, 128, 256, 1024] {
+            for start in 0u32..1024 {
+                for clocks in [0, 1, 2, 3, 4, div - 1, div, div + 1, 1025, u32::MAX] {
+                    let end = u64::from(start) + u64::from(clocks);
+                    let expected = end / u64::from(div) - u64::from(start / div);
+                    let mut phase = start;
+                    assert_eq!(prescaled_ticks(&mut phase, div, clocks), expected);
+                    assert_eq!(u64::from(phase), end % 1024);
+                }
+            }
+        }
+    }
 
     struct MockBus {
         batch_clock: Option<Vec<u64>>,
